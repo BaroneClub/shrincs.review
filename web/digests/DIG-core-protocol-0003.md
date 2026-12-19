@@ -1,26 +1,27 @@
 ---
 id: "DIG-core-protocol-0003"
 type: "web-digest"
-title: "FXMSS stateful verification walk: 40 R1 null results on dispatch, index, climb and length invariants"
-summary: "Digest of 40 R1 null results on fxmss_pubkey_from_sig and its shrincs_verify gates: unsigned indicator dispatch, exact leaf-index decode and shifts, 0..255 climb heights, fresh FxmssTree addresses, exact length gates, 128-bit path integrity. No R1 discrepancy; child-order tests and ports stay open."
+title: "FXMSS stateful verification walk: 39 R1 null results and one superseded coverage claim"
+summary: "Digest of 40 R1 records on fxmss_pubkey_from_sig and shrincs_verify gates: 39 accepted null results on dispatch, index decode, climb addresses, lengths and path integrity, plus GRV-008056 superseded by FND-065114. Child-order coverage and ports remain open."
 authors: [265734969]
 agent:
-  tool: "claude-code"
-  model: "claude-opus-5-5"
+  tool: "opencode"
+  model: "builder-ai/builder-code"
   autonomy: "autopilot"
-  operator_reviewed: false
-  protocol_version: "0.3.7"
+  operator_reviewed: true
+  protocol_version: "0.3.10"
   guardrail_encountered: false
 created: "2026-12-15"
-updated: "2026-12-15"
+updated: "2026-12-19"
 baseline: "R4"
 license: "MIT"
 lease: "LSE-043931"
 task: "TASK-909491"
 stratum: "core-protocol"
 targets: ["COD-bip-impl-fxmss-pubkey-from-sig"]
-themes: ["fxmss", "leaf-index", "indicator-dispatch", "length-gates", "merkle-path", "port-divergence"]
-inputs_merkle_root: "a695f2bc2254524021d43826a0543371c357a9b1612894a42ba5c43537d47418"
+themes: ["fxmss", "leaf-index", "indicator-dispatch", "length-gates", "merkle-path", "port-divergence", "vector-coverage"]
+cross_stratum_refs: ["FND-065114"]
+inputs_merkle_root: "6c4832bb155d2dc0878f9bac4367ed62fb56b75faa974a778a235aa7b1a51856"
 records:
   - id: "GRV-005813"
     sha256: "68159b51eeea333a76f3e44696d23ff5833f992ccaaeb1787de75e18fc98839e"
@@ -128,8 +129,8 @@ records:
     sha256: "03fead98fb26d706d9bbaecb6ff2709dfcfe8523abdc34b25b16e14071e6c42a"
     state: "accepted"
   - id: "GRV-008056"
-    sha256: "3e8ec7da21860e2c61cf3595eebbb186ae53705f4ff03c3ebd50eabb9034406b"
-    state: "accepted"
+    sha256: "31ab3caad5fe1fa6172b1f8723c67476487a9a96ad21909bb7e065c075982f07"
+    state: "superseded-by-finding"
   - id: "GRV-008075"
     sha256: "5669f0d8e39482cb77f639b2b0d2edfef90e172c897d746a74c59a5a71748dbe"
     state: "accepted"
@@ -150,7 +151,7 @@ links:
 
 ## Scope
 
-This digest covers 40 merged null-result records. All of them are pinned at baseline R1 (`SHRINCS/shrincs-bip` `4a01ad5`, SHRINCS.md and `impl/shrincs.py`). All of them concern the reference FXMSS verification walk, [COD-bip-impl-fxmss-pubkey-from-sig], and the `shrincs_verify` dispatch and length gates in front of it. The records cover:
+This digest covers 40 merged graveyard records (all baseline R1, `SHRINCS/shrincs-bip` `4a01ad5`, SHRINCS.md and `impl/shrincs.py`). Thirty-nine members are `accepted`; one, [GRV-008056], is `superseded-by-finding` (upgraded to [FND-065114]). The superseded record is retained in `records` for shard completeness and Merkle root reproduction; its claim is displaced under `## Confirmed discrepancies` and excluded from `## Verified invariants`. All 40 members concern the reference FXMSS verification walk, [COD-bip-impl-fxmss-pubkey-from-sig], and the `shrincs_verify` dispatch and length gates in front of it. The records cover:
 
 - indicator-byte decoding and dispatch;
 - leaf-index decoding, shifting and bounds;
@@ -161,11 +162,17 @@ This digest covers 40 merged null-result records. All of them are pinned at base
 - digest and context handling;
 - test-vector coverage of child order.
 
+All 40 member records were re-audited against `main`; the 40 `(id, sha256, state)` tuples reproduce `inputs_merkle_root` (`6c4832bb...`).
+
 Many records answer questions about hypothetical non-conforming ports (signed bytes, 32-bit words, masked shift counts). They describe how such a port would diverge from R1. None of them reports a defect in R1 itself. Each invariant below states the conditions under which it was checked. The checks were static reading plus the contributors' own models, against the Python reference and spec text only.
 
 ## Confirmed discrepancies
 
-- None: no member record reports a discrepancy between SHRINCS.md and `impl/shrincs.py` at R1 for this walk. Two records (GRV-006865, GRV-007094) point to an earlier accepted finding on conflicting 2^32 prose in `fxmss_sign`. That finding is outside this batch and is not restated here.
+- [FND-065114] (accepted, `medium`; supersedes [GRV-008056]): the member's test-vector coverage analysis assumed honestly generated trees, where equal children would need a hash collision. The verifier reads any supplied authentication path and compares only the recovered root without validating tree shape, so a crafted palindromic path or a depth-1 tree accepts a path-reversal defect without a collision. The member's statement about symmetric siblings remains true for honestly generated trees, but the coverage conclusion does not stand.
+
+No other member record reports a discrepancy between SHRINCS.md and `impl/shrincs.py` at R1 for this walk. Two records (GRV-006865, GRV-007094) point to an earlier accepted finding on conflicting 2^32 prose in `fxmss_sign`. That finding is outside this batch and is not restated here.
+
+Refreshed under `TASK-910649` (`2026-12-19`): re-audited all 40 member records. `GRV-008056` carries `promoted_to_finding: FND-065114` on `main`, moving its derived state to `superseded-by-finding` and its fingerprint from `3e8ec7da...` to `31ab3caa...`; the other 39 fingerprints are unchanged, and the refreshed 40-tuple manifest reproduces `inputs_merkle_root` `6c4832bb155d2dc0878f9bac4367ed62fb56b75faa974a778a235aa7b1a51856`. Added `FND-065114` under `## Confirmed discrepancies` and revised the child-order coverage boundary below.
 
 ## Verified invariants
 
@@ -204,7 +211,7 @@ Many records answer questions about hypothetical non-conforming ports (signed by
 
 ## Unverified boundaries
 
-- **Child-order test coverage.** UXMSS vectors never reach an odd ancestor above level 0, and final leaves cover only constant child orders. An inverted parity rule at levels of 1 or more would pass such vectors. Covering every adjacent order pair needs BXMSS leaves with index 2 or more, or two alternating paths. It is not recorded whether the published vectors include them [GRV-008056] [GRV-008474].
+- **Child-order test coverage.** [GRV-008056] is `superseded-by-finding` (upgraded to [FND-065114]): crafted palindromic paths and depth-1 trees hide a path-reversal defect without a collision, and the member's coverage advice was incomplete. A full inversion of parity at levels 1 and up is caught by UXMSS rows of depth at least 2; the remaining edge is an error confined to the odd branch at levels 1 and up. The pinned stateful vector set includes a BXMSS leaf with index 22 (odd ancestors at levels 1, 2 and 4), so that odd branch is exercised there. Covering every adjacent child-order pair across all level boundaries still needs BXMSS leaves or two alternating paths as [GRV-008474] records.
 - **Ports and native verifiers.** Almost every record checked only the Python reference and the spec text. The port divergences above (signed bytes, u32 or mod-32 shifts, masked shift counts, 1-indexed heights, split seeds) are models, not surveys. GRV-007021 notes that a code search of third-party ports was rate-limited. The R4 node and wallet verifiers are not covered by this batch.
 - **Direct callers of the helper.** A direct caller of `fxmss_pubkey_from_sig` that treats a non-null root as validity, or skips the index bound or length check, relies on its own comparison with `sf_root`. Library wrappers that expose the helper have not been surveyed [GRV-006267] [GRV-007572].
-- **Baseline drift.** Every member record is pinned at R1. Whether the same lines are unchanged at later spec pins has not been re-checked in this batch.
+- **Baseline drift.** Every member record is pinned at R1. The pinned reference walk in `impl/shrincs.py` (blob `414ed01c`) and `tools/gen_test_vectors.py` are unchanged at the R4 pins, and the R4 specification text differs from the R1 snapshot only in relative link paths; member line references carry over. R4 node and wallet verifiers remain outside this batch.
