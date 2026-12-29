@@ -412,6 +412,14 @@ describe("workflow files", () => {
     // Same commit with a new digest republishes; behind/diverged never does.
     expect(script).toContain('if [ "$prev" = "$GITHUB_SHA" ]');
     expect(script).toContain('if [ "$status" != "ahead" ]');
+    // 2026-12-28 20:42Z: the step failed with the error that an empty HTTP 500 answer from the compare API prints,
+    // and that build was never published.
+    // The check now tries 5 times and fails closed (scripts/test/pointer-diagnostic.test.ts runs it). The waits
+    // (195 s) and 5 attempts of at most 30 s fit in the job's 20 minutes with the slowest publish seen (8 min 41 s).
+    expect(script).toContain("for delay in 15 30 60 90 0; do");
+    expect(script).toContain('timeout 30 gh api "repos/$REPO/compare/$prev...$GITHUB_SHA" --jq .status');
+    expect(script).toContain('case "$status" in ahead | behind | diverged | identical) break ;; esac');
+    expect(pub["timeout-minutes"]).toBe(20);
     expect(script).toContain('"$GITHUB_RUN_ID" -le "$prev_run"');
     expect(script).not.toContain("site-current.json --output previous.json --clobber || true");
     // Ruleset T1-protected-tags-site-current has maintainers as its only bypass (ADR 5091): the job changes release

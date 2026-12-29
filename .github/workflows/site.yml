@@ -171,7 +171,9 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # 20, not 10: the slowest recent publish took 8 min 41 s (2026-12-28 12:47Z, 7 min 53 s of it in the release step), and the
+    # compare retry below can add up to about 6 minutes.
+    timeout-minutes: 20
     concurrency:
       group: site-publish
       cancel-in-progress: false
@@ -233,7 +235,29 @@ jobs:
                   exit 0
                 fi
               else
-                status="$(gh api "repos/$REPO/compare/$prev...$GITHUB_SHA" --jq .status)"
+                # GitHub's compare API can fail for minutes at a time. On 2026-12-28 this step failed at 20:42Z with
+                # "unexpected end of JSON input" and that build was never published; from 22:18Z to 22:21Z the call
+                # answered HTTP 500 with an empty body, which prints that error. So try 5 times, 15, 30, 60 and 90 s
+                # apart, each attempt cut at 30 s. Only a status GitHub documents ends the loop. Anything else is no
+                # answer, and with no answer the step fails and publishes nothing.
+                status=""
+                attempt=0
+                for delay in 15 30 60 90 0; do
+                  attempt=$((attempt + 1))
+                  if status="$(timeout 30 gh api "repos/$REPO/compare/$prev...$GITHUB_SHA" --jq .status)"; then
+                    case "$status" in ahead | behind | diverged | identical) break ;; esac
+                    cause="unexpected status '$status'"
+                  else
+                    cause="gh api exited $?"
+                  fi
+                  status=""
+                  if [ "$delay" -eq 0 ]; then
+                    echo "::error::cannot tell whether $GITHUB_SHA is ahead of published $prev: the GitHub compare API gave no answer in $attempt attempts (last: $cause); not publishing. The next scheduled build tries again, or dispatch site.yml"
+                    exit 1
+                  fi
+                  echo "::warning::GitHub compare API attempt $attempt for $prev...$GITHUB_SHA failed ($cause); retrying in ${delay}s"
+                  sleep "$delay"
+                done
                 if [ "$status" != "ahead" ]; then
                   echo "::notice::$GITHUB_SHA is $status relative to published $prev; not publishing"
                   exit 0
