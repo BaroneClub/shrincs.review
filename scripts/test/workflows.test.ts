@@ -27,6 +27,8 @@ const PINS: Record<string, { sha: string; version: string }> = {
 const ELEVATED: Record<string, Record<string, string>> = {
   "site.yml#site-publish": { contents: "write", "id-token": "write", attestations: "write" },
   "issue-hygiene-guard.yml#enforce": { contents: "read", issues: "write" },
+  // Read-only: lists runs of site.yml and ci.yml and downloads site build logs (scripts/ops/limits-report.ts).
+  "limits.yml#report": { contents: "read", actions: "read" },
 };
 
 type Step = { uses?: string; run?: string; with?: Record<string, unknown>; [k: string]: unknown };
