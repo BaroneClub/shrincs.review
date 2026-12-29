@@ -2,6 +2,8 @@
 // Every GitHub call goes through `broker-reconciler` (BROKER_MODE=reconciler), which returns results only: the hook
 // delivery listing and redeliveries (App JWT) and the lease-unverified PR listing (an internal read-only
 // installation token that never leaves the broker). ADR 5035, 5061.
+// Each run first publishes the two flow metrics of `flow-metrics.ts` (content-sync import age, auto-review waiting),
+// whatever happens to the rest of the run.
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
@@ -25,6 +27,7 @@ import {
   reconcileOnce,
   type ReconcilerResult,
 } from "./handler.ts";
+import { FLOW_STATE_KEY, probeFlow } from "./flow-metrics.ts";
 import { RedeliveryRefusedError, type HookDelivery, type MissingGatePull, type ReconcilerDeps } from "./ports.ts";
 
 export const REQUIRED_ENV = [
@@ -89,6 +92,8 @@ export interface ReconcilerPorts {
   sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
   logger?: Logger;
+  /** Where the flow metrics' EMF line goes (stdout in Lambda). */
+  emit?: (line: string) => void;
 }
 
 interface BrokerDeliveries {
@@ -200,6 +205,18 @@ export function makeReconcilerHandlerEffect(env: Record<string, string | undefin
         now: invocationNow,
         retries: 0,
       });
+      // Public reads, one attempt each and a short timeout: the probe runs first and must not hold up the run.
+      const flowApi = new TaskApiClient({ base: e.TASK_API_BASE, secret: async () => "", fetch: ports.fetch, now: invocationNow, retries: 0, timeoutMs: 5_000 });
+      yield* Effect.promise(() => probeFlow({
+        getJson: (path) => runHttpClient(flowApi.publicGetEffect<unknown>(path)),
+        loadState: async () => (await ports.store.get(e.CHECKPOINT_BUCKET, FLOW_STATE_KEY))?.toString("utf8"),
+        saveState: (body) => ports.store.put(e.CHECKPOINT_BUCKET, FLOW_STATE_KEY, body, { contentType: "application/json" }),
+        now: invocationNow,
+        emit: ports.emit ?? ((line) => console.log(line)),
+        warn: (m, d) => log.warn(m, d),
+        info: (m, d) => log.info(m, d),
+      }).catch((error: unknown) => log.warn("reconciler.flow-failed", { error: String(error).slice(0, 200) })));
+
       const t = invocationNow();
       const since = new Date(t.getTime() - config.lookbackHours * 3_600_000).toISOString();
 

@@ -9,6 +9,7 @@ Monitoring, all of it alerting to one SNS topic with an owner-confirmed email su
   - Orchestrator passes per day above 48.
 - **Runner alarms** on the reaper-published metrics `Shrincs/Runners`: running job VMs above the cap, and any job VM older than its maximum age.
 - **Cost-flood alarms**: CloudWatch Logs ingested bytes per day, and artifacts CloudFront bytes downloaded per day.
+- **Content-sync import age** (`content-sync-age.tf`), on `Shrincs/Flow` `ContentSyncImportAgeSeconds`, which the reconciler publishes every run from the public audit log: no import of main for over 30 minutes in two runs in a row. Missing data is breaching. It needs nothing from the API host; `modules/auto-reviewer/idle-alarm.tf` uses the same reconciler for the panel. `tests/policy/flow-alarms.test.ts` pins both.
 - **Edge origin 5xx and API host saturation alarms** (all ALARM-only, `treat_missing_data = "notBreaching"`, count-guarded on their target IDs):
   - CloudFront `503ErrorRate` and `504ErrorRate` on the site distribution (> 1% for 3 of 5 one-minute periods, backed by `aws_cloudfront_monitoring_subscription.site`).
   - API host EC2 `CPUUtilization` (> 85% for 3 consecutive five-minute periods) and `StatusCheckFailed_Instance` (>= 1 for 2 consecutive minutes).
