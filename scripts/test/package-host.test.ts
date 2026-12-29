@@ -235,7 +235,7 @@ describe("host release", () => {
     expect(readFileSync(join(rel, "bin/litestream-writer"))).toEqual(writer);
     expect(spawnSync("test", ["-x", join(rel, "bin/litestream-writer")]).status).toBe(0);
     for (const p of ["bin/bun", "bin/litestream", "bin/shrincs-api", "app/hostctl.js", "host/shrincs-admin.sh", "host/shrincs-release.sh", "content/config/project.json", "content/policy/rates.yaml",
-      "content/protocol/protocol.txt", "host/install.sh", "host/pins.json", "host/litestream.yml.tmpl", "host/systemd/shrincs-api.service", "release.json", "SHA256SUMS"]) {
+      "content/protocol/protocol.txt", "host/install.sh", "host/pins.json", "host/litestream.yml.tmpl", "host/systemd/shrincs-api.service", "host/systemd/shrincs-alert-shipper.service", "host/shrincs-alert-shipper.py", "release.json", "SHA256SUMS"]) {
       expect(existsSync(join(rel, p)), p).toBe(true);
     }
     expect(existsSync(join(rel, "content/config/fifo-test.json"))).toBe(false);

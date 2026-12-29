@@ -42,10 +42,11 @@ const HARDENING: Record<string, string> = {
 
 describe("systemd units", () => {
   it("has the expected set", () => {
-    expect(Object.keys(units)).toEqual(["litestream.service", "shrincs-api.service", "shrincs-export.service", "shrincs-export.timer", "shrincs-snapshot.service", "shrincs-snapshot.timer"]);
+    expect(Object.keys(units)).toEqual(["litestream.service", "shrincs-alert-shipper.service", "shrincs-api.service", "shrincs-export.service", "shrincs-export.timer", "shrincs-snapshot.service", "shrincs-snapshot.timer"]);
   });
 
-  it.each(services)("%s is hardened and only writes the data dir", (name) => {
+  // shrincs-alert-shipper.service is not part of the API: a user of its own, no data dir, a program beside the release (host-alert-shipper.test.ts).
+  it.each(services.filter((n) => n !== "shrincs-alert-shipper.service"))("%s is hardened and only writes the data dir", (name) => {
     const s = units[name]!.unit.Service!;
     for (const [k, v] of Object.entries(HARDENING)) expect(s[k], `${name} ${k}`).toEqual([v]);
     expect(s.MemoryMax?.[0]).toMatch(/^\d+[MG]$/);

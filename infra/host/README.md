@@ -66,6 +66,7 @@ that fails goes back to the release before by itself. By hand: `sudo shrincs-rel
 | `litestream.service` | `litestream-writer replicate`, 60 s sync to `s3://$BACKUP_BUCKET/backups/web-wal/` (`max-checkpoint-page-count: 0` selects `PASSIVE`). Only the sequence write after a passive checkpoint retries SQLite busy, with 25 ms backoff and a 40 s context deadline. A persistent lock remains an error. |
 | `shrincs-snapshot.timer/.service` | every 15 min: `VACUUM INTO` + `integrity_check` + zstd → `s3://$BACKUP_BUCKET/backups/web-snapshots/YYYY/MM/DD/api-<ts>.sqlite.zst` with a 30-day Governance Object Lock, `If-None-Match: *`; hardened with `MemoryMax=12G`, `TimeoutStartSec=2400` |
 | `shrincs-export.timer/.service` | every 15 min (offset 7 min): `shrincs-api ctl export` writes the files (streaming audit and ledger rows to disk), `hostctl export` sends them → `s3://$SITE_BUCKET/data/api/<kind>-<sha256>.json` (immutable), then `data/api-manifest.json` last, then deletes up to 2,000 `data/api/` exports that neither that manifest nor the one before it names and that are over 1 h old (the bucket is versioned: noncurrent versions expire after `site_noncurrent_retention_days`); hardened with `MemoryMax=8G`, `TimeoutStartSec=600` |
+| `shrincs-alert-shipper.service` | follows the journal and sends the six fixed `ALERT` markers and a heartbeat every five minutes to CloudWatch Logs, through the proxy ([below](#api-worker-and-shutdown-alarms)). It runs `/usr/local/sbin/shrincs-alert-shipper`, which `install.sh` copies out of the release, as a user of its own that can read the journal (`DynamicUser`); `MemoryMax=128M`, `Restart=always` |
 
 Uploads from the host: `app/hostctl.js` is a small Bun program with a hand-written SigV4 signer (tested against the
 AWS published vectors) and `fetch`; credentials come from the instance role over IMDSv2. No AWS CLI or SDK is
@@ -98,6 +99,7 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 | `ADMIN_HTTP_CONTROLS` | no | `1` serves `POST /api/v1/admin/control` and `GET /api/v1/admin/controls` over HTTP; default off (ADR 0030) |
 | `BROKER_REPORTER_FUNCTION_NAME`, `ISSUE_FILER` | no | Bug reports file through `<prefix>-broker-reporter` (bot App, `{issues: write}`); `ISSUE_FILER=0` turns filing off (manual fallback). Unset name: manual fallback |
 | `AUTO_REVIEW_FUNCTION_NAME`, `AUTO_REVIEW_MODELS`, `AUTO_REVIEW_MODEL`, `AUTO_REVIEW` | no | Automatic review (ADR 0035): `<prefix>-auto-reviewer` (tofu output `auto_reviewer_function_name`; added by hand, not by user data). `AUTO_REVIEW_MODELS` (comma-separated panel) wins over `AUTO_REVIEW_MODEL`. `AUTO_REVIEW=0` turns it off. Unset name: off |
+| `ALERT_LOG_GROUP` | no | Log group of the alert shipper. `shrincs-alert-shipper.service` defaults to `/shrincs-review/api-host`, the group of `modules/web-host` under the default name prefix. Cloud-init does not write this key: add it by hand on a host with another prefix |
 | `RELEASE_VERSION`, `RELEASE_FILE` | no | Release shown in bug reports; the unit sets `RELEASE_FILE=/opt/shrincs/current/release.json` |
 | `PROTOCOL_VERSION`, `MINISIGN_PUBKEY`, `JOB_QUOTA_PER_DAY` (5), `SNAPSHOT_LOCK_DAYS` (30), `SECRETS_FETCH_ATTEMPTS` (8; backoff 2, 4, 8, 16, 30 s ...) | no | Overrides |
 
@@ -117,13 +119,44 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 
 ### API worker and shutdown alarms
 
-`shrincs-api.service` writes to the systemd journal. **Check delivery first:** the stock host provisions
-`/<name_prefix>/api-host` and grants the instance role log writes. `modules/web-host/cloud-init.yaml.tftpl` installs
-`/usr/local/sbin/shrincs-alert-shipper` (`shrincs-alert-shipper.service`), which follows `_SYSTEMD_UNIT=shrincs-api.service`
-across restarts and ships only the six sanitized markers watched by CloudWatch metric filters to that group through the
-egress proxy, keeping all error details local: `ALERT api-worker-failed`, `ALERT api-shutdown-failed`,
-`ALERT content-sync-failed`, `ALERT bug-report-record-failed`, `ALERT auto-review-failed`, and
-`ALERT auto-review-budget-exhausted`.
+`shrincs-api.service` writes to the systemd journal. The stock host provisions `/<name_prefix>/api-host` and grants the
+instance role log writes. `shrincs-alert-shipper.service` runs `/usr/local/sbin/shrincs-alert-shipper`
+(`host/shrincs-alert-shipper.py`), follows `_SYSTEMD_UNIT=shrincs-api.service` across restarts and ships only the six
+sanitized markers watched by CloudWatch metric filters to that group through the egress proxy, keeping all error
+details local: `ALERT api-worker-failed`, `ALERT api-shutdown-failed`, `ALERT content-sync-failed`,
+`ALERT bug-report-record-failed`, `ALERT auto-review-failed`, and `ALERT auto-review-budget-exhausted`.
+
+**The shipper comes with the release.** `install.sh` installs the program and the unit and starts the shipper again at
+every release. (Until 2026-12-28 only the boot configuration installed it, and a host reads that once: the production
+host never ran it, the log group held 0 bytes, and the six alarms could not fire.)
+
+**Check delivery first.** No marker is the normal state, so the six alarms cannot tell a healthy API from a path that
+delivers nothing. Three things show that it delivers:
+
+- **The heartbeat.** At its start and then every five minutes the shipper prints `HEARTBEAT api-alert-shipper`, reads it
+  back from the journal like an `ALERT` line, and sends it. The alarm `<name_prefix>-api-alert-shipper-silent`
+  (`modules/observability/api-shipper-heartbeat.tf`) treats missing data as breaching: it goes to ALARM when no
+  heartbeat has arrived for about 15 minutes (three five-minute periods), and stays there (one email) until one arrives.
+- **The installer.** After the release is healthy it reads the shipper's journal and logs either
+  `alert shipper: CloudWatch Logs accepted a marker ...` or `WARNING: THE ALERT SHIPPER DELIVERS NOTHING ...`. The
+  warning does not fail the install and does not start the way back: the API runs, only its alarms do not. The shipper
+  starts before the API does, and the API imports the content before it listens, so this adds no wait as a rule. It
+  looks until at most 30 seconds after the shipper's start (`SHRINCS_ALERT_PROOF_SECONDS`); one look is cut off after
+  10 seconds.
+- **By hand.** `journalctl -u shrincs-alert-shipper -b --no-pager | grep -E 'CloudWatch Logs accepted|send attempt' | tail -n 3`.
+  The shipper prints `CloudWatch Logs accepted "..." in <group> <stream>` only at its first delivery and at the first
+  one after a failure, and a heartbeat line every five minutes in between, so look for these two lines, not at the
+  newest ones. Delivery works when the last line is the accepted one and the heartbeat alarm is OK. No line: nothing
+  was delivered since the host booted. A `send attempt N failed: ...` line last: delivery stopped, and that line names
+  the cause (`403` from the proxy: its allow-list lacks `logs.<region>.amazonaws.com`; `AccessDeniedException`: the
+  instance role; `ResourceNotFoundException`: the log group). A marker is given up after five attempts.
+
+The log group is `/shrincs-review/api-host` unless `ALERT_LOG_GROUP` in `api.env` names another. `shrincs-release back`
+to a release that has no shipper leaves the shipper running: the program is not part of `/opt/shrincs/current`, and the
+installer of that release does not know it. To stop it: `sudo systemctl disable --now shrincs-alert-shipper` (the
+heartbeat alarm then goes to ALARM, and the next install enables it again).
+
+A host can use another shipper in its place.
 For example, with Fluent Bit's systemd input and a writable cursor directory (substitute the actual prefix):
 
 ```ini

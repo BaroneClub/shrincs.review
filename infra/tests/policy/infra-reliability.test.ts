@@ -185,17 +185,18 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
 
     const ci = read(join(INFRA, "modules/web-host/cloud-init.yaml.tftpl"));
     expect(ci).toContain("systemctl mask fwupd-refresh.timer fwupd-refresh.service");
-    expect(ci).toContain("path: /usr/local/sbin/shrincs-alert-shipper");
-    expect(ci).toContain("path: /etc/systemd/system/shrincs-alert-shipper.service");
-    expect(ci).toContain("_SYSTEMD_UNIT=shrincs-api.service");
-    expect(ci).toContain("^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|content-sync-failed|bug-report-record-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)");
-    expect(ci).toContain("ALERT api-worker-failed");
-    expect(ci).toContain("ALERT api-shutdown-failed");
-    expect(ci).toContain("ALERT content-sync-failed");
-    expect(ci).toContain("ALERT bug-report-record-failed");
-    expect(ci).toContain("ALERT auto-review-failed");
-    expect(ci).toContain("ALERT auto-review-budget-exhausted");
-    expect(ci).toContain("shrincs-alert-shipper.service");
+    // The alert shipper comes with the release (host/install.sh installs and starts it), not with the boot configuration: a
+    // host reads that once, so a shipper that was added there later never reached the running host.
+    expect(stripComments(ci)).not.toContain("shrincs-alert-shipper");
+    const shipper = read(join(INFRA, "host/shrincs-alert-shipper.py"));
+    const shipperUnit = read(join(INFRA, "host/systemd/shrincs-alert-shipper.service"));
+    const install = read(join(INFRA, "host/install.sh"));
+    expect(install).toMatch(/^UNITS=\(.* shrincs-alert-shipper\.service\)$/m);
+    expect(install).toContain('"$DEST/host/shrincs-alert-shipper.py" "$SBIN_DIR/shrincs-alert-shipper"');
+    expect(shipperUnit).toMatch(/^ExecStart=\/usr\/local\/sbin\/shrincs-alert-shipper$/m);
+    expect(shipper).toContain('API_UNIT = "shrincs-api.service"');
+    expect(shipper).toContain('f"_SYSTEMD_UNIT={API_UNIT}"');
+    expect(shipper).toContain("^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|content-sync-failed|bug-report-record-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)");
 
     const edgeLogs = block("modules/web-host/main.tf", "aws_cloudwatch_log_group", "edge_not_found");
     expect(edgeLogs).toMatch(/name\s*=\s*"\/aws\/lambda\/us-east-1\.\$\{local\.edge_nf_fn\}"/);
@@ -211,11 +212,8 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
       expect(budget).toContain(`"${sku}"`);
     }
 
-    // Extract the embedded Python script and syntax-check it when python3 is available.
-    const m = /path: \/usr\/local\/sbin\/shrincs-alert-shipper\n[\s\S]*?content: \|\n([\s\S]*?)\n  - path: \/etc\/systemd\/system\/shrincs-alert-shipper\.service/.exec(ci);
-    expect(m).not.toBeNull();
-    const pyScript = (m?.[1] ?? "").replace(/^      /gm, "");
-    const check = spawnSync("python3", ["-c", "import ast, sys; ast.parse(sys.stdin.read())"], { input: pyScript, encoding: "utf8" });
+    // Syntax-check the shipper when python3 is available.
+    const check = spawnSync("python3", ["-c", "import ast, sys; ast.parse(sys.stdin.read())"], { input: shipper, encoding: "utf8" });
     if (check.error === undefined) {
       expect(check.status, check.stderr).toBe(0);
     }
