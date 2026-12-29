@@ -47,8 +47,6 @@ pins:
 links:
   - type: "about"
     target: "COD-net-node-p2mr-extract-destination"
-  - type: "about"
-    target: "TASK-996950"
   - type: "cites"
     target: "FND-248946"
 follow_ups:
