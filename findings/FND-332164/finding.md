@@ -59,8 +59,6 @@ pins:
 links:
   - type: "about"
     target: "COD-net-node-p2mr-extract-destination"
-  - type: "about"
-    target: "TASK-996959"
   - type: "cites"
     target: "GRV-087010"
 follow_ups:
