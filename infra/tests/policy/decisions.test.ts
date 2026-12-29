@@ -501,7 +501,9 @@ describe("first-boot apt is bounded and skips unneeded indexes without touching 
 
 describe("SQS visibility timeouts, dispatcher ESM batch failures, orchestrator DLQ/kill-switch, and observability queue wiring (#61421, #61531, #61669)", () => {
   it("discussions, mirror feedback, and mirror sync SQS queues enforce 6x Lambda timeout margins", () => {
-    expect(block("modules/github-app-broker/main.tf", "aws_sqs_queue", "discussions")).toMatch(/visibility_timeout_seconds\s*=\s*3600\b/);
+    expect(block("modules/github-app-broker/main.tf", "aws_sqs_queue", "discussions")).toMatch(/visibility_timeout_seconds\s*=\s*5400\b/);
+    // Parity: hygiene reads that queue, so a change to its timeout must move the queue too.
+    expect(6 * Number(/hygiene\s*=\s*\{[^}]*timeout\s*=\s*(\d+)/.exec(code("modules/github-app-broker/main.tf"))?.[1])).toBe(5400);
     expect(block("modules/mirror-bridge/main.tf", "aws_sqs_queue", "feedback")).toMatch(/visibility_timeout_seconds\s*=\s*360\b/);
     expect(block("modules/mirror-bridge/main.tf", "aws_sqs_queue", "sync")).toMatch(/visibility_timeout_seconds\s*=\s*5400\b/);
   });

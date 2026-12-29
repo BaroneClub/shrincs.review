@@ -28,7 +28,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
 
     // A reservation is also a cap, and the gate peaked at 188 concurrent runs: it stays unreserved.
     expect(variableDefault(gabVars, "hygiene_reserved_concurrency")).toBe("50");
-    expect(gabMain).toMatch(/hygiene\s*=\s*\{\s*memory\s*=\s*10240,\s*timeout\s*=\s*600,\s*reserved\s*=\s*var\.hygiene_reserved_concurrency\s*\}/);
+    expect(gabMain).toMatch(/hygiene\s*=\s*\{\s*memory\s*=\s*10240,\s*timeout\s*=\s*900,\s*reserved\s*=\s*var\.hygiene_reserved_concurrency\s*\}/);
 
     const brokerDefault = Number(variableDefault(gabVars, "broker_reserved_concurrency"));
     expect(brokerDefault).toBeGreaterThanOrEqual(1);
@@ -330,6 +330,8 @@ describe("billing cost guardrails (right-sizing, S3 lifecycle, async retries, co
     expect(variableDefault(gabVars, "train_verdict_memory_mb")).toBe("1536");
     const tv = block(gabMain, "aws_lambda_function", "train_verdict");
     expect(tv).toMatch(/memory_size\s*=\s*var\.train_verdict_memory_mb\b/);
+    // Its own limit, not the gate's 900 s: it loads no tree and the train waits 330 s for a verdict.
+    expect(tv).toMatch(/\btimeout\s*=\s*600\b/);
     expect(tv).toMatch(/ephemeral_storage\s*\{\s*size\s*=\s*2048\s*\}/);
     expect(block(gabMain, "aws_lambda_function", "fn")).toMatch(/ephemeral_storage\s*\{\s*size\s*=\s*lookup\(\{ hygiene = 10240, sweeper = 6144 \}/);
     expect(code(gabMain)).toMatch(/sweeper\s*=\s*\{\s*memory\s*=\s*5120,\s*timeout\s*=\s*600,\s*reserved\s*=\s*1\s*\}/);

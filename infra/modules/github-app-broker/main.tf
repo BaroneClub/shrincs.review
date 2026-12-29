@@ -169,7 +169,13 @@ locals {
     # invocation used 1,900 MB and some reached 3,070/3,072 MB and died with Runtime.OutOfMemory; the train then
     # parks those PRs for two minutes, and verdicts took one to two minutes. Not capped by default: it reached 188
     # concurrent runs on 2026-12-17. The brokers it waits on have their own reservations, so it cannot starve them.
-    hygiene       = { memory = 10240, timeout = 600, reserved = var.hygiene_reserved_concurrency }
+    # hygiene has 900 s, Lambda's maximum, since 2026-12-28: a cold instance loads all of main before it answers.
+    # In one sampled hour a run with that load took 428 s on average (p90 581 s, longest 594 s), and 224 runs that
+    # day ended at the 600 s limit with no gate posted; 218 of them were below 10,000 MB, so they ran out of time,
+    # not memory. No higher value exists. Two numbers follow this one: QUEUE_LEASE_TTL_MS in hygiene/queue-attempt.ts
+    # (longer than it) and the discussions queue's visibility timeout below (6x it). The train-verdict function
+    # keeps its own 600 s.
+    hygiene       = { memory = 10240, timeout = 900, reserved = var.hygiene_reserved_concurrency }
     "merge-queue" = { memory = 512, timeout = 300, reserved = var.merge_queue_reserved_concurrency }
     reconciler    = { memory = 512, timeout = 300, reserved = 1 }
     # sweeper derives every finding outcome (`deriveAll`) from main's records after unpacking the tarball: at 1024 MB it
@@ -477,7 +483,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "audit" {
 
 resource "aws_sqs_queue" "discussions" {
   name                       = "${var.name_prefix}-discussions"
-  visibility_timeout_seconds = 3600 # 6x the hygiene timeout (600 s)
+  visibility_timeout_seconds = 5400 # 6x the hygiene timeout (900 s)
   sqs_managed_sse_enabled    = true
 }
 
@@ -773,7 +779,7 @@ resource "aws_lambda_function" "train_verdict" {
   runtime                        = "nodejs22.x"
   architectures                  = ["arm64"]
   memory_size                    = var.train_verdict_memory_mb
-  timeout                        = local.fn_settings["hygiene"].timeout
+  timeout                        = 600 # not the gate's 900 s: it loads no tree, and the train waits 330 s for a verdict
   reserved_concurrent_executions = var.train_verdict_reserved_concurrency
 
   ephemeral_storage {
@@ -852,7 +858,7 @@ resource "aws_lambda_function_event_invoke_config" "reconciler" {
 
 # These functions acknowledge transient/superseded work cleanly or recover on the next scheduled run
 # (reconciler, sweeper); their large async retries would only amplify error storms.
-# Retries stay 0 for hygiene: a run costs up to 600 s at 10 GiB, and the reconciler resync and the merge-queue gate
+# Retries stay 0 for hygiene: a run costs up to 900 s at 10 GiB, and the reconciler resync and the merge-queue gate
 # backstop already re-request it. But a failed event must not vanish silently: on 2026-12-24/25 hygiene dropped 178
 # async events in 6 h (AsyncEventsDropped = Errors, OOMs and timeouts) and merge-queue failed 109 times, with no record.
 # The failure queues keep each event for triage and alarm on the first one.
