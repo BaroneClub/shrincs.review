@@ -41,6 +41,19 @@ export class S3OperationError extends Schema.TaggedError<S3OperationError>()(
   },
 ) {}
 
+/**
+ * Cause of a `batch_delete_failed` error: S3 answered one DeleteObjects call but reported errors for some keys.
+ * `failedKeys` are the keys of that call that were not deleted; the other keys of the call were. `errorCount` can
+ * exceed their number when an error entry names no key. A caller that needs an exact account passes at most 1,000
+ * keys, so the whole request is one call.
+ */
+export class DeleteObjectsKeyError extends Error {
+  constructor(message: string, readonly failedKeys: readonly string[], readonly errorCount: number) {
+    super(message);
+    this.name = "DeleteObjectsKeyError";
+  }
+}
+
 /** Classifies an S3 SDK error by HTTP status code and error name. */
 export function classifyS3Error(error: unknown): S3ErrorKind {
   const status = httpStatus(error);
@@ -380,7 +393,11 @@ export function makeS3ObjectStoreEffect(client: SdkClient = new S3Client({})): S
           return yield* toS3OperationError(
             "S3ObjectStore.deleteBatch",
             bucket,
-            new Error(`s3: DeleteObjects failed for ${errors.length} key(s): ${sample}`),
+            new DeleteObjectsKeyError(
+              `s3: DeleteObjects failed for ${errors.length} key(s): ${sample}`,
+              errors.flatMap((e) => (e.Key === undefined ? [] : [e.Key])),
+              errors.length,
+            ),
             undefined,
             "batch_delete_failed",
           );
