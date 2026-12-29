@@ -17,7 +17,7 @@ use crate::{
         finding_scope::is_points_excluded_meta_graveyard_finding, locus::{named_pin_key, strip_pin}, model::{FindingBundle, RecordFile, RepoContent},
         points::{LedgerDraft, PointsPolicy, round_half_even, split_half_even}, text::locale_cmp,
     },
-    context::Ctx, db::{Args, number}, guardrail::held_from_agent, implementers::contributor_text, js, leases::{LeaseRow, lease_row, parse_agent}, linked_accounts::{LinkedAccounts, linked_accounts}, ops::{LedgerInput, post_ledger},
+    context::Ctx, db::{Args, number}, guardrail::held_from_agent, implementers::contributor_text, js, leases::{LeaseRow, lease_row, parse_agent}, linked_accounts::{LinkedAccounts, linked_accounts}, ops::{LedgerBatch, LedgerInput, ledger_batch, post_ledger},
     people::{require_person, sync_exception}, tasks::{Restore, SynthSpec, TaskRow, bump_counter, ensure_synthetic, next_id, task_row, unique_pin_ids}, throughput::{SCHNITZEL_ID, is_schnitzel},
     util::{Category, Error, HOUR, Ms, Object, Res, fail, invalid, iso, not_found, numbers, parse_id_number, parse_json, parse_json_or, strings},
 };
@@ -1029,12 +1029,15 @@ pub fn submit_mission_verdicts(ctx: &Ctx, person: i64, body: &Object, request_id
     let parsed = raw.iter().map(|v| parse_one_verdict(ctx, v)).collect::<Res<Vec<_>>>()?;
     let grv = repo_graveyard_map(ctx);
     let cp = centipoints(ctx, &["graveyard_mission_check", "review_matched_object"], 25.0);
-    ctx.db.tx(|| {
+    let settle = |ledger: Option<&LedgerBatch>| -> Res<Value> {
         sweep_expired_mission_leases(ctx, request_id)?;
         let now = ctx.now_iso();
-        let results = parsed.iter().map(|v| settle_verdict(ctx, v, &grv, cp, &now, request_id)).collect::<Res<Vec<_>>>()?;
+        let results = parsed.iter().map(|v| settle_verdict(ctx, v, &grv, cp, &now, request_id, ledger)).collect::<Res<Vec<_>>>()?;
         Ok(json!({ "processed": results.len(), "verdicts": results }))
-    })
+    };
+    // Every verdict pays the same account. A call with several recomputes its tier once, at its end, not once per verdict. A call
+    // with one has nothing to save and posts as before, so its audit entries keep their order.
+    if parsed.len() == 1 { ctx.db.tx(|| settle(None)) } else { ledger_batch(ctx, request_id, |ledger| settle(Some(ledger))) }
 }
 
 fn verdict_lease(ctx: &Ctx, v: &ParsedVerdict) -> Res<MissionLeaseRow> {
@@ -1052,7 +1055,7 @@ fn verdict_lease(ctx: &Ctx, v: &ParsedVerdict) -> Res<MissionLeaseRow> {
     match held { Some(l) => Ok(l), None => invalid(format!("no active lease held for {grv}")) }
 }
 
-fn settle_verdict(ctx: &Ctx, v: &ParsedVerdict, grv: &GraveyardById, cp: f64, now: &str, request_id: &str) -> Res<Value> {
+fn settle_verdict(ctx: &Ctx, v: &ParsedVerdict, grv: &GraveyardById, cp: f64, now: &str, request_id: &str, ledger: Option<&LedgerBatch>) -> Res<Value> {
     let l = verdict_lease(ctx, v)?;
     let item = mission_item(ctx, &l.grv_id)?.ok_or_else(|| not_found(&l.grv_id))?;
     if l.state == "fulfilled" && item.verdict.as_deref() == Some(v.decision) && item.verdict_lease.as_ref() == Some(&l.id) {
@@ -1069,7 +1072,10 @@ fn settle_verdict(ctx: &Ctx, v: &ParsedVerdict, grv: &GraveyardById, cp: f64, no
     let mut paid = 0.0;
     if cp > 0.0 && !posted(ctx, SCHNITZEL_ID, MISSION_CHECK_EVENT, &item.grv_id)? {
         let entry = LedgerInput { person: SCHNITZEL_ID, centipoints: cp, event: MISSION_CHECK_EVENT.into(), subject: item.grv_id.clone(), agent, reversal_reason: None };
-        post_ledger(ctx, &entry, "system:mission", request_id, None)?;
+        match ledger {
+            Some(batch) => batch.post(ctx, &entry, "system:mission", request_id, None)?,
+            None => post_ledger(ctx, &entry, "system:mission", request_id, None)?,
+        };
         paid = cp;
     }
     let actor = format!("u{SCHNITZEL_ID}");

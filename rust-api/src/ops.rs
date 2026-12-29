@@ -15,10 +15,11 @@ use crate::{
         ApiError, Category, DAY, Error, HOUR, Object, Res, aliased, canonical, invalid, iso, not_found, parse_object, sha256, string_array, strings, tier_rank, utc_day,
     },
 };
+use indexmap::IndexSet;
 use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::sync::LazyLock;
+use std::{cell::RefCell, sync::LazyLock};
 
 /// Fields the capability profile no longer accepts (ADR 0019: no employer, funder or author-tie self-declarations).
 const DROPPED_PROFILE_FIELDS: [&str; 3] = ["employers", "funders", "shrincs_author_ties"];
@@ -195,6 +196,11 @@ pub struct LedgerInput {
 
 /// Post one ledger entry. SEAM: amounts come from the outcome engine (checker points rules) via /internal/events.
 pub fn post_ledger(ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, reverses: Option<i64>) -> Res<i64> {
+    post_ledger_in(ctx, e, actor, request_id, reverses, None)
+}
+
+/// `post_ledger`. In a `batch` the recipient's tier is left to the end of the batch.
+fn post_ledger_in(ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, reverses: Option<i64>, batch: Option<&LedgerBatch>) -> Res<i64> {
     ctx.db.tx(|| {
         if e.centipoints.fract() != 0.0 {
             return invalid("centipoints must be an integer");
@@ -220,15 +226,58 @@ pub fn post_ledger(ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, re
             request_id: request_id.into(), data, ..Default::default()
         })?;
         if person_row(ctx, e.person)?.is_some() {
-            let t = refresh_tier(ctx, e.person, None, "system")?;
-            if t.prior != t.tier {
-                append_audit(ctx, AuditInput {
-                    at, actor: "system:tier".into(), op: "person.tier", object: format!("u{}", e.person), prior_state: Some(t.prior), new_state: Some(t.tier),
-                    reason: Some("outcome".into()), request_id: request_id.into(), data: json!({ "inputs": t.inputs }),
-                })?;
+            match batch {
+                Some(batch) => {
+                    batch.recipients.borrow_mut().insert(e.person);
+                }
+                None => refresh_recipient_tier(ctx, e.person, at, request_id)?,
             }
         }
         Ok(seq)
+    })
+}
+
+/// Recompute the tier of somebody whose ledger changed, with the `person.tier` audit entry when it changed.
+fn refresh_recipient_tier(ctx: &Ctx, person: i64, at: String, request_id: &str) -> Res {
+    let t = refresh_tier(ctx, person, None, "system")?;
+    if t.prior != t.tier {
+        append_audit(ctx, AuditInput {
+            at, actor: "system:tier".into(), op: "person.tier", object: format!("u{person}"), prior_state: Some(t.prior), new_state: Some(t.tier),
+            reason: Some("outcome".into()), request_id: request_id.into(), data: json!({ "inputs": t.inputs }),
+        })?;
+    }
+    Ok(())
+}
+
+/// Ledger posts of one transaction that recompute each recipient's tier once, at its end. Only `ledger_batch` makes one.
+pub struct LedgerBatch {
+    /// In the order of their first post: the order of their `person.tier` audit entries.
+    recipients: RefCell<IndexSet<i64>>,
+}
+
+impl LedgerBatch {
+    /// `post_ledger`, with the recipient's tier left to the end of the batch.
+    pub fn post(&self, ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, reverses: Option<i64>) -> Res<i64> {
+        post_ledger_in(ctx, e, actor, request_id, reverses, Some(self))
+    }
+}
+
+/// Runs `f` in one transaction, then recomputes the tier of everybody `f` posted to through the batch, once each and in the same
+/// transaction. `post_ledger` recomputes it after every post, and that reads the recipient's whole ledger: 216 to 223 ms a post
+/// for the account with 161,000 entries, seven times in a call with seven mission verdicts (production, 2026-12-28).
+///
+/// The rows are the same at the end as after `post_ledger` for every entry. Between a recipient's first post and the end of `f`,
+/// their `people.tier` and `tier_inputs` are those from before the batch. So this is only for an `f` that reads no tier, limit or
+/// probation of a recipient after posting to them. A tier that changes is audited once, after the entries of `f`, with the inputs
+/// at the end of the batch and `request_id`; one that changes and changes back in the batch is not audited.
+pub fn ledger_batch<T>(ctx: &Ctx, request_id: &str, f: impl FnOnce(&LedgerBatch) -> Res<T>) -> Res<T> {
+    ctx.db.tx(|| {
+        let batch = LedgerBatch { recipients: RefCell::default() };
+        let out = f(&batch)?;
+        for person in batch.recipients.take() {
+            refresh_recipient_tier(ctx, person, ctx.now_iso(), request_id)?;
+        }
+        Ok(out)
     })
 }
 
