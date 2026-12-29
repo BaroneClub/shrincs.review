@@ -53,8 +53,6 @@ pins:
 links:
   - type: "about"
     target: "COD-net-node-p2mr-func-setup"
-  - type: "about"
-    target: "TASK-996970"
   - type: "cites"
     target: "FND-275541"
 follow_ups:
