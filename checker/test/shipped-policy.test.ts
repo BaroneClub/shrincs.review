@@ -28,7 +28,7 @@ describe("the shipped policy", () => {
 
   it("offers work: the window, the pool of questions, review debt, and who repeats what", () => {
     expect(policy.dispatch).toMatchObject({
-      version: "dispatch-17", allow_backlog_claim: true, question_pick_delay_minutes: 120, already_reported_retire_after: 3, deprioritize_already_reported: true,
+      version: "dispatch-18", allow_backlog_claim: true, question_pick_delay_minutes: 120, already_reported_retire_after: 3, deprioritize_already_reported: true,
       mcp_validate_draft_task_targets: true,
       active_window: {
         enabled: true, size: 1000, refill_below: 500, kinds: ["lead-research"], check_interval_seconds: 15,
@@ -61,6 +61,16 @@ describe("the shipped policy", () => {
     const kinds: string[] = policy.dispatch.single_answer_kinds;
     expect(kinds).toEqual(["lead-research", "proof-new", "proof-recheck", "crosstest-adapter", "model-section", "explainer-module", "graph-curation", "triage", "baseline-update"]);
     for (const k of [...policy.leases.review_kinds, "area-review", "reproduce", "crosstest-vectors", "refute-attempt", "unsolicited-finding"]) expect(kinds).not.toContain(k);
+  });
+
+  it("does not offer a task again to the person who released it as done, doubtful, out of scope, blocked or other (issue 173903)", () => {
+    const reasons: string[] = policy.dispatch.no_reoffer_release_reasons;
+    expect(reasons).toEqual(["already-reported", "premise-doubtful", "out-of-scope", "other", "blocked-tool", "blocked-knowledge"]);
+    // A reason that is not a release reason would match no lease.
+    for (const r of reasons) expect(policy.leases.release_reasons, r).toContain(r);
+    // Not the holder's verdict on the task: the sweep's own reasons, and time-exhausted, which the sweeper also sets when
+    // it closes a stale pull request (infra/lambdas/sweeper/handler.ts). A task released that way is offered again.
+    for (const r of [...policy.leases.system_release_reasons, "time-exhausted"]) expect(reasons, r).not.toContain(r);
   });
 
   it("asks for two reviews of the swarm before the automatic one", () => {
