@@ -1,9 +1,10 @@
 // Fast static site builder:
 // 1. Pre-parses CONTENT_ROOT once under Bun (using native Bun.YAML.parse) into a temporary JSON file so Node
 //    Astro workers load 60k+ records via JSON.parse in <1s instead of 50s+ of single-threaded JS YAML parsing.
-// 2. For full production builds, shards heavy O(N) static routes (/node/[id]/, /findings/[id]/, /questions/[id]/, /leads/[id]/, /people/[key]/, /activity/page/[page]/)
+// 2. For full production builds, shards heavy O(N) static routes (/findings/[id]/, /questions/[id]/, /leads/[id]/, /people/[key]/, /activity/page/[page]/)
 //    across isolated parallel Astro workspace roots (each with its own private .astro/ and .vite-cache/ directories
 //    so concurrent ContentLayer and Vite dependency optimizers never race on atomic renames), then merges outputs.
+//    /node/[id]/ is not one of them: rust-api serves it (ADR 0050), and shard 0 alone renders a fixed sample of it.
 // 3. Honors SITE_SAMPLE_ROUTES=1 (single-worker stratified live-corpus verification build for merge-group CI).
 import { spawn, type ChildProcess } from "node:child_process";
 import {
@@ -32,11 +33,10 @@ const SITE_DIR = join(REPO_ROOT, "site");
 const ASTRO_BIN = join(SITE_DIR, "node_modules", ".bin", "astro");
 
 /** Output subdirectories merged back from shards 1..N-1 into shard 0 (must cover every `partitionShardedRoute` page). */
-export const SHARD_MERGE_DIRS = ["node", "findings", "questions", "leads", "people", join("activity", "page")] as const;
+export const SHARD_MERGE_DIRS = ["findings", "questions", "leads", "people", join("activity", "page")] as const;
 
 /** Exact sharded pages copied into worker shards (k >= 1), avoiding atlas/export/graph-data imports in workers. */
 export const SHARD_WORKER_PAGES = [
-  "node/[id].astro",
   "findings/[id].astro",
   "questions/[id].astro",
   "leads/[id].astro",
@@ -112,7 +112,7 @@ function prepareShardRoot(shardIndex: number): string {
       cpSync(src, join(shardRoot, entry), { recursive: true });
     }
   }
-  // Copy `src/` without `src/pages/`, then copy ONLY the 6 sharded routes into `src/pages/` so workers never
+  // Copy `src/` without `src/pages/`, then copy ONLY the 5 sharded routes into `src/pages/` so workers never
   // import/evaluate non-sharded index, Atlas, Graph, or bulk-export modules.
   const srcDir = join(SITE_DIR, "src");
   const dstSrcDir = join(shardRoot, "src");
