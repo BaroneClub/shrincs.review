@@ -1,12 +1,14 @@
 #!/usr/bin/env bun
 /**
- * Public, deterministic, independently auditable Week 2 sequential 5-block lottery verifier.
+ * Public, deterministic, independently auditable sequential 5-block lottery verifier, for every lottery week.
  *
  * Rules (matching https://shrincs.review/prizes/ and site/src/lib/prizes.ts):
- * - Cycle window: Tue Dec 22, 2026 9:00 AM ET (2026-12-22T14:00:00Z) -> Tue Dec 29, 2026 9:00 AM ET (2026-12-29T14:00:00Z).
+ * - Cycle window: one prize week, Tuesday 9:00 AM ET to Tuesday 9:00 AM ET. Week 2 is
+ *   Tue Dec 22, 2026 9:00 AM ET (2026-12-22T14:00:00Z) -> Tue Dec 29, 2026 9:00 AM ET (2026-12-29T14:00:00Z).
+ *   Week 3 and later weeks follow the same rules.
  * - Tickets: `floor(week_points)` = `floor(centipoints / 100)` (1 full point = 1 ticket; minimum 1 full point).
  * - Draw order: 5 sequential Bitcoin mainnet blocks H..H+4 (where H is the first mainnet block with header
- *   timestamp >= 2026-12-29T14:00:00Z), flat 1,000,000 sats (0.01 BTC) per place:
+ *   timestamp at or after the week's end; 2026-12-29T14:00:00Z for Week 2), flat 1,000,000 sats (0.01 BTC) per place:
  *     Block H   -> 5th place: 1,000,000 sats (0.01 BTC)
  *     Block H+1 -> 4th place: 1,000,000 sats (0.01 BTC)
  *     Block H+2 -> 3rd place: 1,000,000 sats (0.01 BTC)
@@ -107,7 +109,7 @@ function main(argv: string[]): number {
     return 0;
   }
 
-  console.log(`Week 2 Sequential 5-Block Lottery Verification (Blocks ${startHeight}..${startHeight + 4})`);
+  console.log(`Sequential 5-Block Lottery Verification (Blocks ${startHeight}..${startHeight + 4})`);
   console.log("Rule: 1 full point = 1 ticket (floor); sorted by numeric GitHub ID asc; SHA-256(block_hash) mod remaining_tickets; max 1 prize/person.\n");
   for (const r of results) {
     console.log(

@@ -1,10 +1,10 @@
 ---
 // Weekly 0.10 BTC (10M sats) prize dashboard (/prizes/):
 // - 0.05 BTC (5M sats) weekly pool (Tuesday 9:00 AM ET -> Tuesday 9:00 AM ET):
-//   - Week 2 (Dec 22 -> Dec 29, 2026): provably fair 5-block sequential lottery drawing
+//   - Week 2 (opened Dec 22, 2026) and every later week: provably fair 5-block sequential lottery drawing
 //     (1 full point = 1 ticket; flat 1M sats / 0.01 BTC per place across
 //     5 sequential Bitcoin mainnet blocks; max 1 prize per individual per week).
-//   - Other weeks: Top 5 weekly leaderboard (flat 1M sats / 0.01 BTC per place).
+//   - Week 1: Top 5 weekly leaderboard (flat 1M sats / 0.01 BTC per place).
 // - 0.05 BTC (5M sats) awarded at maintainer discretion for strong contributions to the ongoing proposal efforts;
 //   any unallocated sats from this pool roll over to the following week.
 import "../../styles/pages-board.css";
@@ -43,6 +43,8 @@ const FINDINGS_LIMIT = 15;
 const cycle = prizeCycleFor(buildNow.getTime());
 const isLottery = cycle.mode === "lottery";
 const isPrevLottery = cycle.prevMode === "lottery";
+const weekLabel = `Week ${cycle.week}`;
+const prevWeekLabel = `Week ${cycle.prevWeek}`;
 const activeLotteryDraw = isLottery ? lotteryDrawForCycle(cycle.startIsoSec) : null;
 const completedDraw = latestCompletedLotteryDraw();
 const winnerDrawByPerson = new Map<number, number>();
@@ -160,7 +162,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
   }
   description={
     isLottery
-      ? "0.10 BTC (10M sats) in weekly prizes on shrincs.review: 0.05 BTC (5M sats) Week 2 5-block sequential lottery drawing (1 point = 1 ticket, flat 1M sats per place, max 1 prize per person) plus 0.05 BTC (5M sats) discretionary proposal awards."
+      ? `0.10 BTC (10M sats) in weekly prizes on shrincs.review: 0.05 BTC (5M sats) ${weekLabel} 5-block sequential lottery drawing (1 point = 1 ticket, flat 1M sats per place, max 1 prize per person) plus 0.05 BTC (5M sats) discretionary proposal awards.`
       : "0.10 BTC (10M sats) in weekly prizes on shrincs.review: 0.05 BTC (5M sats) Top 5 weekly leaderboard (flat 1M sats per place) plus 0.05 BTC (5M sats) discretionary proposal awards."
   }
 >
@@ -170,7 +172,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
       {formatBtc(WEEKLY_PRIZE_POOL_SATS)} ({formatSats(WEEKLY_PRIZE_POOL_SATS)}) per week for verified work on shrincs.review:
       {isLottery ? (
         <>
-          {" "}for Week 2, {formatBtc(LEADERBOARD_POOL_SATS)} ({formatSats(LEADERBOARD_POOL_SATS)}) is awarded by a 5-block sequential Bitcoin lottery drawing where 1 full point = 1 lottery ticket — flat {formatSats(TOP_FIVE_PRIZES_SATS[0])} ({formatBtc(TOP_FIVE_PRIZES_SATS[0])}) for each of the 5 places, maximum 1 prize per individual per week —
+          {" "}for {weekLabel}, {formatBtc(LEADERBOARD_POOL_SATS)} ({formatSats(LEADERBOARD_POOL_SATS)}) is awarded by a 5-block sequential Bitcoin lottery drawing where 1 full point = 1 lottery ticket — flat {formatSats(TOP_FIVE_PRIZES_SATS[0])} ({formatBtc(TOP_FIVE_PRIZES_SATS[0])}) for each of the 5 places, maximum 1 prize per individual per week —
         </>
       ) : (
         <>
@@ -189,7 +191,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
         {" "}→ {cycle.endEtLabel} (<time datetime={cycle.endIsoSec}>{cycle.endUtcLabel}</time>)
       </p>
       <p class="pz-cycle-sub">
-        Resets every Tuesday at 9:00 AM ET{isLottery ? " · Week 2 lottery drawing (1 point = 1 ticket)" : ""} · Settled under <span class="mono">{policy.points.version}</span>
+        Resets every Tuesday at 9:00 AM ET{isLottery ? ` · ${weekLabel} lottery drawing (1 point = 1 ticket)` : ""} · Settled under <span class="mono">{policy.points.version}</span>
       </p>
       <p class="pz-cycle-stale" data-prize-stale-notice role="status" hidden>
         This prize week has ended. Standings shown below are from the last build snapshot; reload after the Tuesday 9:00 AM ET rebuild for the next cycle and final standings.
@@ -462,11 +464,11 @@ function fmtConfirmed(r: PrizeStandingRow): string {
       {isLottery ? (
         <>
           <div class="pz-card-head">
-            <h2 id="pz-top5-h">1. Week 2 lottery drawing (1 point = 1 ticket)</h2>
+            <h2 id="pz-top5-h">1. {weekLabel} lottery drawing (1 point = 1 ticket)</h2>
             <span class="pz-card-pool">{formatSats(LEADERBOARD_POOL_SATS)} ({formatBtc(LEADERBOARD_POOL_SATS)}) / week</span>
           </div>
           <p class="pz-card-desc">
-            For Week 2 ({cycle.startEtLabel} → {cycle.endEtLabel}), the {formatBtc(LEADERBOARD_POOL_SATS)} pool is awarded via an auditable 5-block sequential Bitcoin lottery instead of a fixed Top 5 ladder. Every full net settled point equals 1 ticket (floored; minimum 1 full point). Five consecutive mainnet blocks (<span class="mono">H</span> through <span class="mono">H+4</span>) starting with the first block at or after Tue, Dec 29, 9:00 AM ET each award a flat {formatSats(TOP_FIVE_PRIZES_SATS[0])} ({formatBtc(TOP_FIVE_PRIZES_SATS[0])}): once an individual wins a block, all of their tickets are removed from the remaining draws (max 1 prize per person per week).
+            For {weekLabel} ({cycle.startEtLabel} → {cycle.endEtLabel}), the {formatBtc(LEADERBOARD_POOL_SATS)} pool is awarded via an auditable 5-block sequential Bitcoin lottery instead of a fixed Top 5 ladder. Every full net settled point equals 1 ticket (floored; minimum 1 full point). Five consecutive mainnet blocks (<span class="mono">H</span> through <span class="mono">H+4</span>) starting with the first block at or after {cycle.endEtLabel} each award a flat {formatSats(TOP_FIVE_PRIZES_SATS[0])} ({formatBtc(TOP_FIVE_PRIZES_SATS[0])}): once an individual wins a block, all of their tickets are removed from the remaining draws (max 1 prize per person per week).
           </p>
           <ol class="pz-ladder" data-lottery-ladder>
             {lotteryDrawRows.map((r) => (
@@ -556,7 +558,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
         {cycle.upcoming
           ? "Week 1 standings (opens Tuesday 9:00 AM ET)"
           : isLottery
-            ? "Week 2 lottery tickets & standings"
+            ? `${weekLabel} lottery tickets & standings`
             : "Current prize week standings"}
       </h2>
       <p>
@@ -571,11 +573,11 @@ function fmtConfirmed(r: PrizeStandingRow): string {
         {cycle.upcoming
           ? <>Scoring for the {cycle.startEtLabel} → {cycle.endEtLabel} prize week begins at 9:00 AM ET. Prepare your setup or claim an open task now: <a href="/join/">how to join</a>.</>
           : isLottery
-            ? <>No settled points have posted since the Tuesday 9:00 AM ET reset yet. Earn at least 1 full point to enter the Week 2 lottery: <a href="/join/">how to join</a>.</>
+            ? <>No settled points have posted since the Tuesday 9:00 AM ET reset yet. Earn at least 1 full point to enter the {weekLabel} lottery: <a href="/join/">how to join</a>.</>
             : <>No settled points have posted since the Tuesday 9:00 AM ET reset yet. Claim an open task to take the early Top 5 lead: <a href="/join/">how to join</a>.</>}
       </p>
     ) : (
-      <div class="table-scroll" tabindex="0" role="region" aria-label={isLottery ? "Week 2 lottery ticket standings" : "Current prize week standings"}>
+      <div class="table-scroll" tabindex="0" role="region" aria-label={isLottery ? `${weekLabel} lottery ticket standings` : "Current prize week standings"}>
         <table class="bd-table lb-table lb-main" data-leaderboard="prizes/current">
           <thead>
             <tr>
@@ -664,7 +666,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
   {prevStandings.length > 0 && (
     <section aria-labelledby="pz-prev-h" class="section" data-prize-previous data-prize-prev-format={cycle.prevMode}>
       <div class="section-head">
-        <h2 id="pz-prev-h">{isPrevLottery ? "Prior completed cycle (Week 2 lottery)" : "Prior completed cycle (Top 5)"}</h2>
+        <h2 id="pz-prev-h">{isPrevLottery ? `Prior completed cycle (${prevWeekLabel} lottery)` : "Prior completed cycle (Top 5)"}</h2>
         <p>
           {cycle.prevStartEtLabel} → {cycle.prevEndEtLabel}
           {isPrevLottery
@@ -672,7 +674,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
             : " · Final Top 5 standings"}
         </p>
       </div>
-      <div class="table-scroll" tabindex="0" role="region" aria-label={isPrevLottery ? "Prior Week 2 lottery ticket standings" : "Prior 7-day cycle Top 5 standings"}>
+      <div class="table-scroll" tabindex="0" role="region" aria-label={isPrevLottery ? `Prior ${prevWeekLabel} lottery ticket standings` : "Prior 7-day cycle Top 5 standings"}>
         <table class="bd-table lb-table" data-leaderboard="prizes/previous">
           <thead>
             <tr>
@@ -784,7 +786,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
     <ul class="pz-rules">
       <li><strong>Tuesday 9:00 AM ET cutoff:</strong> Weekly prize cycles run Tuesday 9:00 AM ET to Tuesday 9:00 AM ET (<span class="mono">America/New_York</span>), beginning Tuesday, December 15, 2026 at 9:00 AM ET. Standings count net settled ledger entries attributed to the cycle window (adjustments, reversals, and re-posts attribute to the original award’s first-paid timestamp so mid-week repricing of prior work does not penalize the current week).</li>
       {isLottery ? (
-        <li><strong>Week 2 sequential 5-block lottery ({formatSats(LEADERBOARD_POOL_SATS)} / {formatBtc(LEADERBOARD_POOL_SATS)}):</strong> For Week 2 (Tuesday, December 22, 2026 at 9:00 AM ET through Tuesday, December 29, 2026 at 9:00 AM ET), 5 winners are drawn automatically across 5 sequential Bitcoin mainnet blocks (<span class="mono">H</span> through <span class="mono">H+4</span>), where <span class="mono">H</span> is the first mainnet block with header timestamp at or after Tuesday, December 29, 2026 at 9:00 AM ET (<time datetime="2026-12-29T14:00:00Z">2026-12-29 14:00 UTC</time>): each of Blocks <span class="mono">H</span> through <span class="mono">H+4</span> awards a flat {formatSats(TOP_FIVE_PRIZES_SATS[0])} ({formatBtc(TOP_FIVE_PRIZES_SATS[0])}). Each contributor receives <span class="mono">floor(week points)</span> tickets (1 full point = 1 ticket; minimum 1 full point to enter). <strong>Maximum 1 prize per individual per week:</strong> once a contributor wins a block, all of their tickets are removed before the next block is drawn, making them ineligible for subsequent draws. At each block, remaining eligible entrants are ordered by numeric GitHub account ID ascending and the winning ticket index is <span class="mono">BigInt(&quot;0x&quot; + SHA-256(block_hash_lowercase_hex)) % remaining_total_tickets</span>. Anyone can audit the draw independently using <a href={blobUrl("scripts/ops/verify-lottery-draw.ts")}><span class="mono">scripts/ops/verify-lottery-draw.ts</span></a>.</li>
+        <li><strong>{weekLabel} sequential 5-block lottery ({formatSats(LEADERBOARD_POOL_SATS)} / {formatBtc(LEADERBOARD_POOL_SATS)}):</strong> For {weekLabel} ({cycle.startEtLabel} through {cycle.endEtLabel}), 5 winners are drawn automatically across 5 sequential Bitcoin mainnet blocks (<span class="mono">H</span> through <span class="mono">H+4</span>), where <span class="mono">H</span> is the first mainnet block with header timestamp at or after {cycle.endEtLabel} (<time datetime={cycle.endIsoSec}>{cycle.endUtcLabel}</time>): each of Blocks <span class="mono">H</span> through <span class="mono">H+4</span> awards a flat {formatSats(TOP_FIVE_PRIZES_SATS[0])} ({formatBtc(TOP_FIVE_PRIZES_SATS[0])}). Each contributor receives <span class="mono">floor(week points)</span> tickets (1 full point = 1 ticket; minimum 1 full point to enter). <strong>Maximum 1 prize per individual per week:</strong> once a contributor wins a block, all of their tickets are removed before the next block is drawn, making them ineligible for subsequent draws. At each block, remaining eligible entrants are ordered by numeric GitHub account ID ascending and the winning ticket index is <span class="mono">BigInt(&quot;0x&quot; + SHA-256(block_hash_lowercase_hex)) % remaining_total_tickets</span>. Anyone can audit the draw independently using <a href={blobUrl("scripts/ops/verify-lottery-draw.ts")}><span class="mono">scripts/ops/verify-lottery-draw.ts</span></a>.</li>
       ) : (
         <li><strong>Top 5 leaderboard awards ({formatSats(LEADERBOARD_POOL_SATS)} / {formatBtc(LEADERBOARD_POOL_SATS)}):</strong> Ranks 1 through 5 each earn a flat {formatSats(TOP_FIVE_PRIZES_SATS[0])} ({formatBtc(TOP_FIVE_PRIZES_SATS[0])}). Ties break by substantive points (findings, reviews, and deliverables excluding null results), then points-per-day velocity, then earlier account ID.</li>
       )}

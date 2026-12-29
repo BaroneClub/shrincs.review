@@ -635,6 +635,70 @@ test.describe("leaderboard", () => {
     await expect(page.locator("[data-lb-prizes]")).toContainText("Week 2 lottery: 5M sats drawn across 5 sequential Bitcoin blocks (flat 1M sats each");
   });
 
+  test("/prizes/ and /leaderboards/ render Week 3 as another lottery under Week 2's rules, with the Week 2 lottery as the prior cycle", async ({ page }) => {
+    test.skip(test.info().project.name !== "chromium", "one isolated fixture build for the Week 3 lottery");
+    test.setTimeout(240_000);
+    const snapshot = JSON.parse(readFileSync(resolve("tests/fixtures/api-snapshot.json"), "utf8"));
+    snapshot.generated_at = "2026-12-31T15:00:00Z";
+    const baseSeq = (snapshot.ledger as Array<{ seq: number }>).reduce((m, e) => Math.max(m, e.seq), 0);
+    const mkEntry = (offset: number, person: number, centipoints: number, event: string, subject: string, at: string) => ({
+      seq: baseSeq + offset,
+      person,
+      centipoints,
+      event,
+      subject,
+      policy_version: "points-12",
+      at,
+      agent: null,
+      reverses: null,
+    });
+    snapshot.ledger.push(
+      // Week 2 (Dec 22 14:00Z -> Dec 29 14:00Z): Bob 25.00 pts
+      mkEntry(1, 9000002, 2500, "finding-accepted", "FND-900001", "2026-12-23T12:00:00Z"),
+      // Week 3 (Dec 29 14:00Z -> Jan 5 14:00Z): Bob 12.50 pts -> 12 tickets, Carol 4.00 pts -> 4 tickets
+      mkEntry(2, 9000002, 1250, "finding-accepted", "FND-900002", "2026-12-30T12:00:00Z"),
+      mkEntry(3, 9000003, 400, "review-matched", "FND-900002", "2026-12-30T13:00:00Z"),
+    );
+
+    const input = test.info().outputPath("week3-lottery.json");
+    const out = test.info().outputPath("dist-week3-lottery");
+    writeFileSync(input, JSON.stringify(snapshot));
+    buildIsolatedFixtureSite(test.info().outputPath("site-week3-lottery"), out, { API_SNAPSHOT: input });
+
+    await page.setContent(readFileSync(join(out, "prizes/index.html"), "utf8"));
+    await expect(page.locator("[data-prize-cycle]")).toHaveAttribute("data-prize-mode", "lottery");
+    await expect(page.locator("[data-prize-cycle]")).toContainText("Week 3 lottery drawing (1 point = 1 ticket)");
+    const bucket = page.locator("[data-prize-bucket='leaderboard']");
+    await expect(bucket).toHaveAttribute("data-prize-format", "lottery");
+    await expect(bucket).toContainText("Week 3 lottery drawing (1 point = 1 ticket)");
+
+    // Current Week 3 table: every net point of the week is a ticket, as in Week 2 (12 + 4 = 16 tickets)
+    await expect(page.locator("[data-prize-standings]")).toContainText("Week 3 lottery tickets & standings");
+    await expect(page.locator("[data-prize-standings]")).toContainText("16 tickets across 2 eligible entrants");
+    await expect(page.locator("tr[data-lb-row='9000002'] [data-lottery-tickets]")).toHaveText("12");
+    await expect(page.locator("tr[data-lb-row='9000002'] [data-lottery-share]")).toHaveText("75.0%");
+    await expect(page.locator("tr[data-lb-row='9000003'] [data-lottery-tickets]")).toHaveText("4");
+
+    // Prior completed cycle is the Week 2 lottery
+    const prev = page.locator("[data-prize-previous]");
+    await expect(prev).toHaveAttribute("data-prize-prev-format", "lottery");
+    await expect(prev).toContainText("Prior completed cycle (Week 2 lottery)");
+    await expect(prev.locator("tr[data-prev-row='9000002']")).toHaveCount(1);
+
+    // The draw rule names this week and its own closing time, not Week 2's
+    const rules = page.locator("[data-prize-rules]");
+    await expect(rules).toContainText("Week 3 sequential 5-block lottery");
+    await expect(rules.locator("time[datetime='2027-01-05T14:00:00Z']")).toHaveText("2027-01-05 14:00 UTC");
+    expect(await page.locator("main").innerText()).not.toContain("Week 2 lottery drawing");
+    await expect(rules.locator("time[datetime='2026-12-29T14:00:00Z']")).toHaveCount(0);
+    await expect(bucket.locator(".pz-card-desc").first()).toContainText("starting with the first block at or after Tue, Jan 5, 2027, 9:00 AM EST each award");
+    expect(await page.locator("main").innerText()).not.toContain("at or after Tue, Dec 29");
+
+    await page.setContent(readFileSync(join(out, "leaderboards/index.html"), "utf8"));
+    await expect(page.locator("[data-lb-rules]")).toContainText("Week 3 5-block sequential lottery drawing (1 full point = 1 ticket, flat 1M sats per place, max 1 prize per person)");
+    await expect(page.locator("[data-lb-prizes]")).toContainText("Week 3 lottery: 5M sats drawn across 5 sequential Bitcoin blocks (flat 1M sats each");
+  });
+
   test("/prizes/ displays self-evident auditable Week 2 draw results, static JSON proofs, and passes in-browser WebCrypto audit", async ({ page }) => {
     test.skip(test.info().project.name !== "chromium", "one isolated fixture build for post-cutoff Week 2 draw results");
     test.setTimeout(240_000);

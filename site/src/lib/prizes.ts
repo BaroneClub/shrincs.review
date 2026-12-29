@@ -20,7 +20,7 @@ export interface LotteryDrawSlot {
 }
 
 /**
- * Week 2 sequential 5-block lottery draw order: flat 1M sats (0.01 BTC) for each of the 5 places (5th -> 1st).
+ * Sequential 5-block lottery draw order (Week 2 on): flat 1M sats (0.01 BTC) for each of the 5 places (5th -> 1st).
  * Each sequential Bitcoin mainnet block H..H+4 determines one winner; max 1 prize per contributor per week.
  */
 export const LOTTERY_DRAW_ORDER: readonly LotteryDrawSlot[] = [
@@ -41,6 +41,9 @@ export interface PrizeCycle {
   upcoming: boolean;
   mode: PrizeCycleMode;
   prevMode: PrizeCycleMode;
+  /** 1-based prize week number (Week 1 opened Tue Dec 15, 2026 at 9:00 AM ET). */
+  week: number;
+  prevWeek: number;
   startMs: number;
   endMs: number;
   startIso: string;
@@ -156,9 +159,12 @@ export const INAUGURAL_CYCLE_START_MS = nyWallToUtcMs(2026, 12, 15, PRIZE_RESET_
 export const WEEK_2_CYCLE_START_MS = nyWallToUtcMs(2026, 12, 22, PRIZE_RESET_HOUR_ET, 0, 0);
 export const WEEK_2_CYCLE_END_MS = nyWallToUtcMs(2026, 12, 29, PRIZE_RESET_HOUR_ET, 0, 0);
 
-/** Prize format for a cycle starting at `startMs`: Week 2 runs as a lottery drawing; all other weeks use the Top 5 ladder. */
+/**
+ * Prize format for a cycle starting at `startMs`: Week 1 used the Top 5 ladder. Week 2 and every later week run as a
+ * lottery drawing under Week 2's rules (owner, 2026-12-29: Week 3 is another lottery draw like Week 2).
+ */
 export function prizeCycleModeForStart(startMs: number): PrizeCycleMode {
-  return startMs === WEEK_2_CYCLE_START_MS ? "lottery" : "top5";
+  return startMs >= WEEK_2_CYCLE_START_MS ? "lottery" : "top5";
 }
 
 /** Whole lottery tickets for net settled centipoints (1 full point = 100 centipoints = 1 ticket; floored, minimum 1 full point). */
@@ -480,6 +486,8 @@ export function prizeCycleFor(nowMs: number): PrizeCycle {
       upcoming: true,
       mode: prizeCycleModeForStart(startMs),
       prevMode: prizeCycleModeForStart(prevStartMs),
+      week: lotteryWeekNumberForStart(startMs),
+      prevWeek: lotteryWeekNumberForStart(prevStartMs),
       startMs,
       endMs,
       startIso: new Date(startMs).toISOString(),
@@ -530,6 +538,8 @@ export function prizeCycleFor(nowMs: number): PrizeCycle {
     upcoming: false,
     mode: prizeCycleModeForStart(startMs),
     prevMode: prizeCycleModeForStart(prevStartMs),
+    week: lotteryWeekNumberForStart(startMs),
+    prevWeek: lotteryWeekNumberForStart(prevStartMs),
     startMs,
     endMs,
     startIso: new Date(startMs).toISOString(),

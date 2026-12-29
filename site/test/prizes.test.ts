@@ -24,6 +24,7 @@ import {
   formatTicketShare,
   lotteryCyclesAsOf,
   lotteryTicketsForCentipoints,
+  lotteryWeekNumberForStart,
   prizeCycleFor,
   prizeCycleModeForStart,
   resolvePartialSequentialBlockLottery,
@@ -105,16 +106,23 @@ describe("weekly 0.10 BTC (10M sats) prize schedule & rolling Tuesday 9:00 AM ET
     expect(week2Start.prevEndIso).toBe("2026-12-22T14:00:00.000Z");
     expect(week2Start.mode).toBe("lottery");
     expect(week2Start.prevMode).toBe("top5");
+    expect([week2Start.week, week2Start.prevWeek]).toEqual([2, 1]);
 
-    // Week 1 & pre-launch are top5; Week 3 reverts to top5 with prevMode="lottery"; Week 4 is top5/top5
+    // Week 1 & pre-launch are top5; Week 3 is another lottery like Week 2, and so is every later week
     expect(preLaunch.mode).toBe("top5");
     expect(week1Start.mode).toBe("top5");
     const week3Start = prizeCycleFor(Date.parse("2026-12-29T14:00:00.000Z"));
-    expect(week3Start.mode).toBe("top5");
+    expect(week3Start.mode).toBe("lottery");
     expect(week3Start.prevMode).toBe("lottery");
+    expect([week3Start.week, week3Start.prevWeek]).toEqual([3, 2]);
+    expect(week3Start.endIso).toBe("2027-01-05T14:00:00.000Z");
     const week4Start = prizeCycleFor(Date.parse("2027-01-05T14:00:00.000Z"));
-    expect(week4Start.mode).toBe("top5");
-    expect(week4Start.prevMode).toBe("top5");
+    expect(week4Start.mode).toBe("lottery");
+    expect(week4Start.prevMode).toBe("lottery");
+    expect([week4Start.week, week4Start.prevWeek]).toEqual([4, 3]);
+    expect([week1Start.week, week1Start.prevWeek]).toEqual([1, 0]);
+    // Week numbers hold across the change to summer time (a 167-hour week): Tue Jul 13, 2027 9:00 AM EDT opens Week 31
+    expect(lotteryWeekNumberForStart(Date.parse("2027-07-13T13:00:00.000Z"))).toBe(31);
 
     // Summer EDT (UTC-4): Tuesday Jul 13, 2027 9:00 AM EDT = 2027-07-13T13:00:00Z
     const summerBefore = prizeCycleFor(Date.parse("2027-07-13T12:45:00.000Z"));
@@ -141,7 +149,8 @@ describe("weekly 0.10 BTC (10M sats) prize schedule & rolling Tuesday 9:00 AM ET
 
     expect(prizeCycleModeForStart(INAUGURAL_CYCLE_START_MS)).toBe("top5");
     expect(prizeCycleModeForStart(WEEK_2_CYCLE_START_MS)).toBe("lottery");
-    expect(prizeCycleModeForStart(WEEK_2_CYCLE_END_MS)).toBe("top5");
+    expect(prizeCycleModeForStart(WEEK_2_CYCLE_END_MS)).toBe("lottery");
+    expect(prizeCycleModeForStart(WEEK_2_CYCLE_START_MS - 1)).toBe("top5");
 
     // 1 full point (100 centipoints) = 1 ticket, floored, minimum 1 full point
     expect(lotteryTicketsForCentipoints(-500)).toBe(0);
