@@ -64,8 +64,6 @@ links:
   - type: "cites"
     target: "FND-330078"
   - type: "cites"
-    target: "FND-330078"
-  - type: "cites"
     target: "GRV-183800"
   - type: "cites"
     target: "GRV-206072"
