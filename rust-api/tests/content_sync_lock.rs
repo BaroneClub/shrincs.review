@@ -749,4 +749,27 @@ fn shared_atlas_cache_is_single_flight_zero_pin_policy_aware_and_lazy_built_at()
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(weak_v1.strong_count(), 0, "shared atlas cache must hold zero strong RepoContent pins after publish + drop_stale_atlas");
+
+    // 6. Each build is counted under what made it necessary, for the live status: the four above, then the new content, a promoted
+    //    misalignment, and a designation and a promotion at once.
+    {
+        let ctx = env.app.ctx(Db::hold(&writer));
+        let _ = prepare_lease_atlas(&ctx).unwrap().unwrap();
+        let promote = |n: u8| ctx.db.run(
+            "INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, promoted_at)
+             VALUES (?1, ?2, 'MLS-000001', 88001, 't', 'p', 'TASK-999999', 'promoted', ?3, ?3)",
+            [format!("MIS-00000{n}"), format!("GRV-99999{n}"), ctx.now_iso()],
+        ).unwrap();
+        promote(1);
+        assert!(!lease_atlas_ready(&ctx).unwrap(), "a promoted misalignment must invalidate the atlas");
+        let _ = prepare_lease_atlas(&ctx).unwrap().unwrap();
+        promote(2);
+        ctx.db.run("UPDATE designations SET verdict = 'accept' WHERE object = 'FND-000001'", []).unwrap();
+        let _ = prepare_lease_atlas(&ctx).unwrap().unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 7);
+    }
+    let counted = env.app.atlas_build_stats();
+    let causes: Vec<(&str, u64)> = counted["24h"].as_array().unwrap().iter().map(|b| (b["cause"].as_str().unwrap(), b["count"].as_u64().unwrap())).collect();
+    assert_eq!(causes, [("designation", 2), ("designation+promotion", 1), ("import", 1), ("policy", 1), ("promotion", 1), ("start", 1)], "{counted}");
+    assert_eq!(counted["1h"], counted["24h"]);
 }

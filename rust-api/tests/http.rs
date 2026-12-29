@@ -694,6 +694,17 @@ fn write_overload_counters_and_incidents_are_additive() {
     assert_eq!(st3["components"][0]["state"], "ok");
     let (_, live3) = api.get(&Who::Nobody, "/api/v1/status/live");
     assert!(live3["service"].get("write_overload").is_none(), "{live3}");
+
+    // The day keeps what `write_overload` has forgotten: all 17, without a class, as SQLite was busy under a request that had its turn.
+    assert!(live0["service"].get("write_refusals").is_none(), "{live0}");
+    let all = json!([{ "reason": "sqlite-busy", "count": 17 }]);
+    assert_eq!(live3["service"]["write_refusals"], json!({ "1h": all, "24h": all }), "{live3}");
+    api.pass(62 * 60_000);
+    let (_, live4) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert_eq!(live4["service"]["write_refusals"], json!({ "1h": [], "24h": all }), "{live4}");
+    api.pass(24 * 60 * 60_000);
+    let (_, live5) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert!(live5["service"].get("write_refusals").is_none(), "{live5}");
 }
 
 #[test]

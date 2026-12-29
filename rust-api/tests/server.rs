@@ -856,6 +856,68 @@ async fn live_status_shows_who_held_the_writer() {
     api.stop().await;
 }
 
+/// The live status says what assignments waited for: their turn at the writer, or the knowledge atlas, which is built again after
+/// each promoted misalignment. It counts those builds by cause, and the refused writes of a day by class and reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_status_says_what_assignments_waited_for() {
+    use shrincs_api::turns::Class;
+    let mut api = Start::new(1).go().await;
+    let token = api.sign_in().await;
+    claim(&api, &token, 0).await;
+    let server = api.server.upgrade().unwrap();
+    let other = rusqlite::Connection::open(api.tmp.join("api.sqlite")).unwrap();
+    other.busy_timeout(Duration::from_secs(5)).unwrap();
+    let next = || api.post("/api/v1/leases/next", Some(&token), json!({ "agent": agent("")["agent"] }));
+    let mut tries = 0;
+    let live = loop {
+        // A promotion changes the stamp of the atlas, so the next assignment finds it out of date: it gives the writer back, waits
+        // for the build and takes the writer again. Only a sweep that prepares between the two lines leaves it nothing to wait for.
+        other.execute(
+            "INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, promoted_at)
+             VALUES (?1, ?2, 'MLS-000001', 1, 't', 'p', 'TASK-999999', 'promoted', ?3, ?3)",
+            rusqlite::params![format!("MIS-00000{tries}"), format!("GRV-99999{tries}"), shrincs_api::util::iso(shrincs_api::aws::system_now())],
+        ).unwrap();
+        let (status, body) = next().await;
+        assert_ne!(status, 503, "{body}");
+        // A refusal, which also makes the live status anew within its two seconds.
+        let slots: Vec<_> = std::iter::from_fn(|| server.turns.admit(Class::Assign)).collect();
+        let (status, body) = next().await;
+        assert_eq!((status, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
+        drop(slots);
+        tries += 1;
+        let (_, live) = answer(api.get("/api/v1/status/live").await).await;
+        if live.pointer("/service/writer/assign_5m/prepare_wait/count").and_then(Value::as_u64).unwrap_or_else(|| panic!("no prepare_wait: {live}")) > 0 { break live }
+        assert!(tries < 5, "no assignment waited for the atlas: {live}");
+    };
+    let n = |v: &Value, at: &str| v.pointer(at).and_then(Value::as_u64).unwrap_or_else(|| panic!("{at}: {v}"));
+    let writer = &live["service"]["writer"];
+    for window in ["assign_1m", "assign_5m"] {
+        let a = &writer[window];
+        // The claim and each `next` that was answered took the writer for a first time, and once more after each wait for the atlas.
+        assert!(n(a, "/requests") > tries, "{a}");
+        assert_eq!(n(a, "/rounds"), n(a, "/requests") + n(a, "/prepare_wait/count"), "{a}");
+        for wait in ["turn_wait", "prepare_wait"] {
+            assert!(n(a, &format!("/{wait}/max_ms")) <= n(a, &format!("/{wait}/total_ms")), "{a}");
+        }
+    }
+    // `waits_5m` has an entry for each round, as before.
+    let rounds = writer["waits_5m"].as_array().unwrap().iter().find(|w| w["label"] == "assign").map(|w| n(w, "/count"));
+    assert_eq!(rounds, Some(n(writer, "/assign_5m/rounds")), "{writer}");
+    // One atlas at the start, and one or more for the promotions. An hour holds what a day holds.
+    let builds = &live["service"]["atlas_builds"];
+    let built = |cause: &str| builds["24h"].as_array().unwrap().iter().find(|b| b["cause"] == cause).map_or(0, |b| n(b, "/count"));
+    assert_eq!(built("start"), 1, "{builds}");
+    assert!((1..=tries).contains(&built("promotion")), "{builds}");
+    assert_eq!(builds["1h"], builds["24h"]);
+    for b in builds["24h"].as_array().unwrap() {
+        assert!(n(b, "/max_ms") <= n(b, "/total_ms"), "{b}");
+    }
+    let refused = json!([{ "class": "assign", "reason": "class-full", "count": tries }]);
+    assert_eq!(live["service"]["write_refusals"], json!({ "1h": refused, "24h": refused }), "{live}");
+    drop(server);
+    api.stop().await;
+}
+
 /// Above the bound a write is refused at once and has done nothing. Reads and the others go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_queue_for_the_writer() {
@@ -1246,6 +1308,9 @@ async fn repeats_hold_no_place_at_the_writer() {
     assert_eq!((bodies.len(), other.await.unwrap().0, api.rows("SELECT 1 FROM notes").len()), (1, 409, 1));
     // The key is stored now: a late repeat gets the same.
     assert_eq!(send("Read the restore path.").await.unwrap().1.to_string(), *bodies.iter().next().unwrap());
+    // The live status keeps the one refusal under its reason. It had no class yet: it never came to the writer's queue.
+    let (_, live) = answer(api.get("/api/v1/status/live").await).await;
+    assert_eq!(live["service"]["write_refusals"]["24h"], json!([{ "reason": "repeat", "count": 1 }]), "{live}");
     drop(server);
     Arc::into_inner(api).unwrap().stop().await;
 }

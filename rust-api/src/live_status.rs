@@ -604,6 +604,12 @@ fn build_live_status(ctx: &Ctx, overload: WriteOverloadStats, write_errors: Writ
     // Only the server records holds, so replay and the in-process tests never see this field.
     if let Some(writer) = ctx.app.writer_hold_stats() {
         service["writer"] = writer;
+        // What `writer.assign_*.prepare_wait` waited for. Replay builds atlases too, so this goes with the field above.
+        service["atlas_builds"] = ctx.app.atlas_build_stats();
+    }
+    // The refused writes of the last day by class and reason. `write_overload` above is gone 30 s after the last of them.
+    if let Some(refused) = ctx.app.write_refusal_history() {
+        service["write_refusals"] = refused;
     }
     // Only the server starts the memory watch, so replay and the in-process tests never see this field either.
     if let Some(memory) = crate::memory_watch::status(&ctx.app) {

@@ -19,6 +19,13 @@ pub enum Class {
     Other,
 }
 const CLASSES: usize = 3;
+
+impl Class {
+    /// Its name in the live status.
+    pub fn label(self) -> &'static str {
+        match self { Class::Quick => "quick", Class::Assign => "assign", Class::Other => "other" }
+    }
+}
 /// One round: the first class in it that has somebody waiting goes next.
 const ROUND: [Class; 5] = [Class::Quick, Class::Other, Class::Quick, Class::Assign, Class::Quick];
 /// Of the open connections, how many may belong to each class: `n` of 8. Two of 8 always remain for reads.

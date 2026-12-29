@@ -160,7 +160,7 @@ impl App {
             answer(&ctx, &c, route)
         };
         let reply = if ctx.db.reacquire_timed_out() {
-            let (_, retry) = self.record_write_refusal_now();
+            let (_, retry) = self.record_write_refusal_now(Some(crate::turns::class_of(route.method, route.path)), "regain");
             refusal(&c, crate::turns::busy_with(retry).into())
         } else {
             let reply = finish(&c, out);

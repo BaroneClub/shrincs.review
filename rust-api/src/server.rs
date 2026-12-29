@@ -23,7 +23,7 @@
 //! connection of its own.
 use crate::{
     api_config::Settings, api_workers::{Fault, Hooks, Job, Jobs, Listener, Syncing, Work, start_api_workers}, app::{self, Call, Lane, Stopped, refusal}, autoreview, aws::{Lambda, system_now}, checker::loader,
-    contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, DbOptions, Shared, open_db_with, open_reader},
+    contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, AssignRound, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, DbOptions, Shared, open_db_with, open_reader},
     github::{GITHUB_TIMEOUT, HttpGitHubClient}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, RawRequest, Reply}, http_client::{Http, Stop},
     issuefiler::{Broker, BrokerIssueFiler, ISSUE_FILER_TIMEOUT, ReadCredential}, js, mutation_boundary::{Door, at_the_door}, leases::{self, apply_worker_outage_grace}, links, people::record_throughput_changes, pr_reconcile::{self, CheckedAt, GitHubPullReader, reconcile_prs},
     snapshot::export_data, snapshot_service::SnapshotService, tasks::import_repo, prepared, turns::{self, Class, Turns, class_of}, util::{ApiError, Category, Error, Res},
@@ -260,10 +260,13 @@ impl Server {
         refusal(&call.c, ApiError::new(Category::Unavailable, reason).into())
     }
 
-    /// The answer to a write that cannot wait any longer.
-    fn busy(&self, call: &Call) -> Reply {
+    /// The answer to a write that cannot wait any longer. For the live status, the `class` it waited in, if it came that far, and
+    /// `why`: "door" (no connection for the checks before the writer), "repeat" (too many repeats of its key wait, or the first of them
+    /// took too long), "class-full" (no place in its class), "turn" (no turn in time), "writer" (its turn came, but a job had the
+    /// writer, or its time was over before it could begin) or "prepare" (it waited for the knowledge atlas).
+    fn busy(&self, call: &Call, class: Option<Class>, why: &'static str) -> Reply {
         let p = self.turns.pressure();
-        let (_, retry) = self.app.record_write_refusal(p.saturated, p.waiting);
+        let (_, retry) = self.app.record_write_refusal_of(class, why, p.saturated, p.waiting);
         refusal(&call.c, turns::busy_with(retry).into())
     }
 
@@ -274,7 +277,7 @@ impl Server {
             None => tokio::time::Instant::now() + DOOR_TIME,
         };
         let permit = tokio::select! { biased; () = self.stop.wait() => return Err(self.aborted(&call, "request-aborted")), p = timeout_at(wait, self.at_doors.acquire()) => p };
-        let Ok(Ok(permit)) = permit else { return Err(self.busy(&call)) };
+        let Ok(Ok(permit)) = permit else { return Err(self.busy(&call, None, "door")) };
         permit.forget();
         let (this, permit) = (self.clone(), Permit(self.clone(), |s| &s.at_doors));
         let out = spawn_blocking(move || {
@@ -337,14 +340,14 @@ impl Server {
     /// Runs `github::startDeviceFlow` off-writer before entering `Class::Other` for the fast local insert (#131707).
     async fn device_start(self: &Arc<Self>, call: Call, active: Active, until: tokio::time::Instant) -> Reply {
         // Fail fast before calling GitHub when `Class::Other` admission is already saturated.
-        let Some(probe) = self.turns.admit(Class::Other) else { return self.busy(&call) };
+        let Some(probe) = self.turns.admit(Class::Other) else { return self.busy(&call, Some(Class::Other), "class-full") };
         drop(probe);
         let permit = tokio::select! {
             biased;
             () = self.stop.wait() => return self.aborted(&call, "request-aborted"),
             p = timeout_at(until, WritePermit::get(self)) => match p {
                 Ok(Some(p)) => p,
-                _ => return self.busy(&call),
+                _ => return self.busy(&call, Some(Class::Other), "turn"),
             },
         };
         let (app, request_id) = (self.app.clone(), call.c.request_id.clone());
@@ -372,10 +375,12 @@ impl Server {
     /// wait/prepare rounds so multi-round waits return `503 writes-overloaded` cleanly well below `IDLE` (#59497).
     async fn write(self: &Arc<Self>, class: Class, mut call: Call, mut active: Active, until: tokio::time::Instant) -> Reply {
         // Held until the answer, or until the client is gone: it counts whatever the request waits for.
-        let Some(admitted) = self.turns.admit(class) else { return self.busy(&call) };
+        let Some(admitted) = self.turns.admit(class) else { return self.busy(&call, Some(class), "class-full") };
         let admitted = Arc::new(admitted);
         let entered = std::time::Instant::now();
-        let wait_label = match class { Class::Quick => "quick", Class::Assign => "assign", Class::Other => "other" };
+        let wait_label = class.label();
+        // For the live status: when the present round began, and how long the request waited for `prepare` before it.
+        let (mut round_began, mut prepared_ms) = (entered, None);
         // Content that comes in while it waits has to be prepared again. After the last round the request does that itself.
         for round in 0.. {
             let waited = timeout_at(until, async {
@@ -391,7 +396,7 @@ impl Server {
                 () = self.stop.wait() => return self.aborted(&call, "request-aborted"),
                 w = waited => w,
             };
-            let Ok(Some((turn, permit))) = waited else { return self.busy(&call) };
+            let Ok(Some((turn, permit))) = waited else { return self.busy(&call, Some(class), "turn") };
             let lock_deadline = until.into_std();
             let (this, admitted) = (self.clone(), admitted.clone());
             let out = spawn_blocking(move || {
@@ -400,9 +405,10 @@ impl Server {
                 // Issue #118161: bound writer acquisition by the request deadline so a background writer stall
                 // never lets a write mutate the DB after the caller/CDN already timed out.
                 let held = Db::try_hold_in_turn_class(&this.writer, &this.turns, class, turn, lock_deadline);
-                this.app.note_writer_wait(wait_label, entered.elapsed().as_millis() as u64);
+                let assign = (class == Class::Assign && held.is_some()).then(|| AssignRound { turn_ms: round_began.elapsed().as_millis() as u64, prepare_ms: prepared_ms });
+                this.app.note_writer_wait(wait_label, entered.elapsed().as_millis() as u64, assign);
                 let Some(mut db) = held else {
-                    return Ok(this.busy(&call));
+                    return Ok(this.busy(&call, Some(class), "writer"));
                 };
                 if class == Class::Assign && round < 3 {
                     let ctx = this.app.ctx(db);
@@ -417,7 +423,7 @@ impl Server {
                     // A failure is left to the request, which then sweeps inline.
                     let swept = leases::sweep_ahead_of_request(&ctx, &make_reader).unwrap_or(false);
                     let held = started.elapsed().saturating_sub(ctx.db.released_duration()).as_millis() as u64;
-                    let Some(d) = ctx.into_db() else { return Ok(this.busy(&call)) };
+                    let Some(d) = ctx.into_db() else { return Ok(this.busy(&call, Some(class), "writer")) };
                     db = d;
                     if swept {
                         this.app.note_writer_hold("http-sweep", held);
@@ -425,7 +431,7 @@ impl Server {
                 }
                 if db.reacquire_timed_out() || std::time::Instant::now() >= lock_deadline {
                     drop(db);
-                    return Ok(this.busy(&call));
+                    return Ok(this.busy(&call, Some(class), "writer"));
                 }
                 let reply = this.app.answer_timed(call, db);
                 drop(active);
@@ -440,9 +446,11 @@ impl Server {
                 }
             }
             // It needs a reader. When the public reads have them all for that long, the client can come again.
+            let parked = std::time::Instant::now();
             if timeout_at(until, self.prepare()).await.is_err() {
-                return self.busy(&call);
+                return self.busy(&call, Some(class), "prepare");
             }
+            (round_began, prepared_ms) = (std::time::Instant::now(), Some(parked.elapsed().as_millis() as u64));
         }
         unreachable!()
     }
@@ -541,11 +549,11 @@ impl Server {
         }
         // A request that repeats another waits for that one here, without a place at the writer.
         while let (None, Some(who)) = (&call.c.claim, &call.identity) {
-            let repeat = match at_the_door(&self.app, &call.c, who) { Door::Open(claim) => { call.c.claim = claim; break } Door::Wait(repeat) => repeat, Door::Full => return sent(self.busy(&call)) };
+            let repeat = match at_the_door(&self.app, &call.c, who) { Door::Open(claim) => { call.c.claim = claim; break } Door::Wait(repeat) => repeat, Door::Full => return sent(self.busy(&call, None, "repeat")) };
             call.c.claim = tokio::select! {
                 biased;
                 () = self.stop.wait() => return sent(self.aborted(&call, "request-aborted")),
-                w = timeout_at(until, repeat.wait()) => match w { Ok(claim) => claim, Err(_) => return sent(self.busy(&call)) },
+                w = timeout_at(until, repeat.wait()) => match w { Ok(claim) => claim, Err(_) => return sent(self.busy(&call, None, "repeat")) },
             };
         }
         sent(if app::lane(&self.app, &call) == Lane::Write {
