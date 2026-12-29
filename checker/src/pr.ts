@@ -292,7 +292,7 @@ export function checkTitle(title: string, b: BranchInfo, opts: { taskKind?: Task
 /** REQ-711: branch, title prefix and form fields must agree on the task / lease / finding / review IDs. */
 export function checkPrNaming(branch: string, title: string, form: PrForm = {}, opts: { taskKind?: TaskKind } = {}): Issue[] {
   const b = parseBranch(branch);
-  if (!b) return [err("branch", "pr.branch", `branch ${branch} matches no row of the §7.2 naming table`)];
+  if (!b) return [err("branch", "pr.branch", `branch ${branch} matches no row of the naming table (protocol 6.4)`)];
   const out = checkTitle(title, b, { ...opts, subject: form.subject });
   const cmp = (field: keyof PrForm, want: string | undefined) => {
     const got = form[field];

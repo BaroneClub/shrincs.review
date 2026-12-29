@@ -240,7 +240,8 @@ const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, co
   for (const review of reviewRecordIds(contents)) {
     if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
   }
-  return { status: r.in_grace ? "grace" : "active", lease_state: leaseStateOf(r), lease: b.lease, owns_finding_id: b.finding ? true : undefined, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
+  // `task` is the lookup's own value, for the notice's expected title and `Task:` trailer (gate.ts `expectedValueNotes`).
+  return { status: r.in_grace ? "grace" : "active", lease_state: leaseStateOf(r), lease: b.lease, ...(typeof r.task === "string" ? { task: r.task } : {}), owns_finding_id: b.finding ? true : undefined, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
 });
 
 /** A task ID a `t/` branch can name (checker/src/pr.ts `BRANCHES`). Synthetic tasks (`<MIS-id>#misalignment`) cannot. */
@@ -488,7 +489,7 @@ export function prChecksDetailsUrl(repoUrl: string, prNumber: number): string | 
   return m ? `https://github.com/${m[1]}/pull/${prNumber}/checks` : undefined;
 }
 
-/** Check-run text is built only from structured fields (REQ-577): reason codes, rule IDs and paths. */
+/** Check-run text is built only from structured fields (REQ-577): reason codes, rule IDs, paths and the gate's fixed-format notes. */
 export function checkOutput(d: GateDecision): { title: string; summary: string } {
   const lines = [`status: ${d.summary.status}`, `reasons: ${d.summary.reasons.join(", ")}`, `errors: ${d.summary.error_count}`, `flags: ${d.summary.flag_count}`];
   for (const n of d.notes) lines.push(`note: ${n}`);
