@@ -83,6 +83,37 @@ fn real_addresses_are_refused() {
     assert!(s.issue_filer_absence.is_none() && s.content_sync.is_some() && matches!(s.outside.lambda.unwrap().keys, KeySource::Instance { .. }));
 }
 
+/// The stylesheet manifest of `/node/` pages: from the site bucket where SITE_BUCKET is set (the API host, whose egress proxy does not
+/// let it reach SITE_ORIGIN), from SITE_ORIGIN elsewhere, and from nowhere without ALLOW_REAL_CLIENTS=1 or with SSR_ASSETS_POLL=0.
+#[test]
+fn the_stylesheet_manifest_comes_from_the_site_bucket_on_the_host() {
+    use shrincs_api::node_ssr::{SSR_ASSETS_KEY, SsrAssetsSource};
+    let host = [("ALLOW_REAL_CLIENTS", "1"), ("SITE_ORIGIN", "https://shrincs.review"), ("SITE_BUCKET", "shrincs-review-site-123456789012"), ("AWS_REGION", "us-east-1"),
+        ("AWS_METADATA_BASE", "http://169.254.169.254")];
+    let Some(SsrAssetsSource::Bucket(o)) = load(checkout(), &host).unwrap().outside.ssr_assets else { panic!("not the bucket") };
+    assert_eq!((o.base.host(), o.key.as_str(), o.key.as_str(), o.region.as_str()), ("shrincs-review-site-123456789012.s3.us-east-1.amazonaws.com".to_owned(), SSR_ASSETS_KEY, "site/data/ssr-assets.json", "us-east-1"));
+    assert!(matches!(o.keys, KeySource::Instance { .. }));
+    // With the NO_PROXY of the host (infra/modules/web-host/main.tf, local.no_proxy) the bucket is reached directly, through the
+    // gateway endpoint. The site's own name goes to the egress proxy, whose list for the API host does not have it.
+    use shrincs_api::http_client::proxy_for;
+    let proxy = "http://10.42.0.10:3128";
+    let no_proxy = "169.254.169.254,169.254.169.123,localhost,127.0.0.1,.s3.us-east-1.amazonaws.com,s3.us-east-1.amazonaws.com,s3.amazonaws.com,.s3.amazonaws.com,dynamodb.us-east-1.amazonaws.com";
+    let env: std::collections::HashMap<String, String> = [("HTTPS_PROXY", proxy), ("NO_PROXY", no_proxy)].map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+    assert_eq!(proxy_for(&url::Url::parse(&o.base.at("/site/data/ssr-assets.json")).unwrap(), &env), None);
+    assert_eq!(proxy_for(&url::Url::parse("https://shrincs.review/data/ssr-assets.json").unwrap(), &env).as_deref(), Some(proxy));
+    let origin = load(checkout(), &host[..2]).unwrap().outside.ssr_assets;
+    assert!(matches!(origin, Some(SsrAssetsSource::Origin(b)) if b.host() == "shrincs.review"));
+    let off = [host.as_slice(), &[("SSR_ASSETS_POLL", "0")]].concat();
+    assert!(load(checkout(), &off).unwrap().outside.ssr_assets.is_none());
+    assert!(load(checkout(), &host[1..4]).unwrap().outside.ssr_assets.is_none(), "without ALLOW_REAL_CLIENTS=1");
+    for bad in ["shrincs.review.site", "Site", "-a-", "ab"] {
+        let more = [&host[..2], &[("SITE_BUCKET", bad)], &host[3..]].concat();
+        assert_eq!(error(load(checkout(), &more)), "invalid environment variable SITE_BUCKET", "{bad}");
+    }
+    assert_eq!(error(load(checkout(), &[&host[..3], &host[4..]].concat())), "missing required environment variable AWS_REGION");
+    assert_eq!(error(load(checkout(), &host[..4])), "missing required environment variable AWS_ACCESS_KEY_ID");
+}
+
 /// reqwest leaves out a proxy that it cannot read, and would connect directly.
 #[test]
 fn a_proxy_that_cannot_be_used_stops_the_start() {

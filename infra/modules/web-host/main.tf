@@ -1730,6 +1730,14 @@ data "aws_iam_policy_document" "api" {
       values   = ["data/api/"]
     }
   }
+  # The stylesheet manifest of /node/ pages (ADR 0050; rust-api/src/node_ssr.rs), read every 60 s through the S3 gateway
+  # endpoint. The egress proxy does not let the API host reach the site's own name, so it cannot read the manifest there.
+  # One public object, read only.
+  statement {
+    sid       = "SsrAssetsRead"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.site.arn}/site/data/ssr-assets.json"]
+  }
   # Keep the API host's `data/api/*.json` wildcards out of the merge-train's status prefix.
   statement {
     sid       = "DenyMergeTrainStatusOverwrite"

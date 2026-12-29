@@ -591,6 +591,10 @@ fn build_live_status(ctx: &Ctx, overload: WriteOverloadStats, write_errors: Writ
             "errors_5m": write_errors.errors_5m,
         });
     }
+    // Whether `/node/` pages have their stylesheets (ADR 0050). Only a server that reads the manifest has this field.
+    if let Some(ssr_assets) = crate::node_ssr::ssr_assets_status(&ctx.app) {
+        service["ssr_assets"] = ssr_assets;
+    }
     if mcp_health.is_degraded() {
         service["mcp"] = json!({
             "rebuilding": mcp_health.rebuilding,
