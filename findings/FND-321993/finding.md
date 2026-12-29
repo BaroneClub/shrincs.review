@@ -168,12 +168,6 @@ links:
   - type: "about"
     target: "TASK-163228"
   - type: "cites"
-    target: "LEAD-auto-GRV-119117-2"
-    note: "LEAD-auto-GRV-119117-2 is the nearest duplicate_check neighbour after the task (0.269), an open follow-up asking how OP_CODESEPARATOR across two 0xc2 checks sharing a SHRINCS key affects reuse. This record answers it from the pinned BIP text: codesep_pos differs per check, so the two msgs differ and each stateful signature needs its own position."
-  - type: "cites"
-    target: "LEAD-auto-GRV-121591-2"
-    note: "LEAD-auto-GRV-121591-2 asks whether 0xc2 test vectors cover a duplicated SHRINCS key with OP_CODESEPARATOR between checks. This record is about the signer state rule for that shape, not vector coverage."
-  - type: "cites"
     target: "GRV-003983"
     note: "GRV-003983 records two digests on one WOTS+C leaf from a per-ctx state_ctr. This record differs by locating the two-digest source inside one script, in the per-check codesep_pos field of the pinned BIP, against its rollback-only state guidance."
 follow_ups: []
