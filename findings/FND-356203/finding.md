@@ -52,8 +52,9 @@ claim: >-
   EXHAUSTIVE_TEST_ORDER off, a noinline wrapper int w1838_set_b66(p521_scalar
   *r, const unsigned char *b, int *ov) { p521_scalar_set_b66(r, b, ov); return
   0; } compiled with Ubuntu clang 18.1.3 (1ubuntu1) --target=s390x-linux-gnu
-  (default command line, identical to -march=z13) has 12, 29 and 39 conditional
-  branches at -O1, -O2 and -O3. At -O2: 1 at line 219 (the public overflow !=
+  (default command line, identical to -march=z13) tail-calls the out-of-line
+  body p521_scalar_set_b66, which has 12, 29 and 39 conditional branches at
+  -O1, -O2 and -O3. At -O2: 1 at line 219 (the public overflow !=
   NULL test), 26 at line 61 and 2 at line 63 (cgije 2, clgrjhe 1, jhe 1, jlh
   10, jnl 7, cgijlh 5, je 1, jl 2); at -O3: 1 at line 219, 35 at line 61 and 3
   at line 63. At -O1 the 12 are the loop latches at lines 213, 180, 189, 196, 76
@@ -92,10 +93,10 @@ evidence: >-
   164c97e260fc3186ec65b413963686a74d06971b,
   p521/src/modules/schnorrsig/main_impl.h
   1388b9f9aba2f0ae14d5b561a090cee6b1fba50e, p521/src/modules/silentpayments/main_impl.h
-  6c109d312c71c08a3f45acb6a9fe7493c84b7fb6. The noinline wrapper
-  w1838_set_b66 has 12 conditional branches at -O1, 29 at -O2 (1 at line 219,
-  26 at line 61, 2 at line 63) and 39 at -O3 (1 at line 219, 35 at line 61, 3
-  at line 63). Emulation of the -O1..-O3 objects with qemu-s390x-static 8.2.2 on
+  6c109d312c71c08a3f45acb6a9fe7493c84b7fb6. p521_scalar_set_b66, called by
+  the noinline wrapper w1838_set_b66, has 12 conditional branches at -O1, 29
+  at -O2 (1 at line 219, 26 at line 61, 2 at line 63) and 39 at -O3 (1 at line
+  219, 35 at line 61, 3 at line 63). Emulation of the -O1..-O3 objects with qemu-s390x-static 8.2.2 on
   ten 66-byte inputs returned r == bin mod n and ov == (bin >= n) exactly on
   every input; at -O2 16 of 29 branch sites took both directions and at -O3 14
   of 39; at -O1 no site took both directions in the sample. Evidence file

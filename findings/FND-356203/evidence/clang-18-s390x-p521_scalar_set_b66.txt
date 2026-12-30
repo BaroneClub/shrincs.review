@@ -12,61 +12,141 @@ Preprocessor: __SIZEOF_INT128__ 16, __ARCH__ 11 -> native-int128 arm lines 60-63
 Probe wrapper: int w1838_set_b66(p521_scalar *r, const unsigned char *b, int *ov) { p521_scalar_set_b66(r, b, ov); return 0; }
 Compile: clang-18 --target=s390x-linux-gnu <opt> -ffreestanding -g1 -S -I<root>/p521/src -I<root>/src -isystem <shim> -o s390x_scalar<opt>.s probe_scalar.c
 
-Branch counts in w1838_set_b66 (attributed by .loc):
-w1838_set_b66 -O1: total 0; by line {}; by opcode {}
+Branch counts in p521_scalar_set_b66, the body called by the noinline wrapper w1838_set_b66 (attributed by .loc):
+p521_scalar_set_b66 -O1: total 12; by line {'scalar_impl.h:213': 1, 'scalar_impl.h:76': 2, 'scalar_impl.h:63': 4, 'scalar_impl.h:219': 1, 'scalar_impl.h:180': 1, 'scalar_impl.h:189': 1, 'scalar_impl.h:196': 1, 'scalar_impl.h:96': 1}; by opcode {'cgijlh': 5, 'cgije': 3, 'jlh': 4}
+    scalar_impl.h:213 cgijlh %r1,
+    scalar_impl.h:76 cgije %r1,
+    scalar_impl.h:63 jlh .LBB1_3
+    scalar_impl.h:219 cgije %r4,
+    scalar_impl.h:63 jlh .LBB1_9
+    scalar_impl.h:180 cgijlh %r1,
+    scalar_impl.h:189 cgijlh %r1,
+    scalar_impl.h:196 cgijlh %r1,
+    scalar_impl.h:76 cgije %r1,
+    scalar_impl.h:63 jlh .LBB1_17
+    scalar_impl.h:63 jlh .LBB1_22
+    scalar_impl.h:96 cgijlh %r3,
 
-w1838_set_b66 -O2: total 0; by line {}; by opcode {}
+p521_scalar_set_b66 -O2: total 29; by line {'scalar_impl.h:219': 1, 'scalar_impl.h:61': 26, 'scalar_impl.h:63': 2}; by opcode {'cgije': 2, 'clgrjhe': 1, 'jlh': 10, 'jnl': 7, 'cgijlh': 5, 'je': 1, 'jl': 2, 'jhe': 1}
+    scalar_impl.h:219 cgije %r4,
+    scalar_impl.h:61 clgrjhe %r6,
+    scalar_impl.h:61 jlh .LBB1_7
+    scalar_impl.h:61 jnl .LBB1_9
+    scalar_impl.h:61 jlh .LBB1_12
+    scalar_impl.h:61 jnl .LBB1_14
+    scalar_impl.h:61 jlh .LBB1_17
+    scalar_impl.h:61 jnl .LBB1_19
+    scalar_impl.h:61 cgijlh %r2,
+    scalar_impl.h:61 cgijlh %r0,
+    scalar_impl.h:61 cgije %r13,
+    scalar_impl.h:61 je .LBB1_63
+    scalar_impl.h:61 jl .LBB1_28
+    scalar_impl.h:63 jlh .LBB1_30
+    scalar_impl.h:61 jhe .LBB1_33
+    scalar_impl.h:61 jlh .LBB1_36
+    scalar_impl.h:61 jnl .LBB1_38
+    scalar_impl.h:61 jlh .LBB1_41
+    scalar_impl.h:61 jnl .LBB1_43
+    scalar_impl.h:61 jlh .LBB1_46
+    scalar_impl.h:61 jnl .LBB1_48
+    scalar_impl.h:61 cgijlh %r10,
+    scalar_impl.h:61 cgijlh %r11,
+    scalar_impl.h:61 cgijlh %r14,
+    scalar_impl.h:61 jlh .LBB1_57
+    scalar_impl.h:61 jl .LBB1_59
+    scalar_impl.h:63 jlh .LBB1_61
+    scalar_impl.h:61 jlh .LBB1_26
+    scalar_impl.h:61 jnl .LBB1_27
 
-w1838_set_b66 -O3: total 0; by line {}; by opcode {}
+p521_scalar_set_b66 -O3: total 39; by line {'scalar_impl.h:219': 1, 'scalar_impl.h:61': 35, 'scalar_impl.h:63': 3}; by opcode {'cgije': 5, 'clgrjhe': 1, 'je': 9, 'jlh': 10, 'jnl': 7, 'cgijlh': 4, 'jhe': 1, 'jl': 2}
+    scalar_impl.h:219 cgije %r4,
+    scalar_impl.h:61 clgrjhe %r6,
+    scalar_impl.h:61 je .LBB1_5
+    scalar_impl.h:61 jlh .LBB1_6
+    scalar_impl.h:61 jnl .LBB1_8
+    scalar_impl.h:61 je .LBB1_9
+    scalar_impl.h:61 jlh .LBB1_10
+    scalar_impl.h:61 jnl .LBB1_12
+    scalar_impl.h:61 je .LBB1_13
+    scalar_impl.h:61 jlh .LBB1_14
+    scalar_impl.h:61 jnl .LBB1_16
+    scalar_impl.h:61 cgijlh %r2,
+    scalar_impl.h:61 cgijlh %r0,
+    scalar_impl.h:61 cgije %r13,
+    scalar_impl.h:61 je .LBB1_56
+    scalar_impl.h:61 jnl .LBB1_57
+    scalar_impl.h:63 jlh .LBB1_26
+    scalar_impl.h:61 jhe .LBB1_29
+    scalar_impl.h:61 je .LBB1_30
+    scalar_impl.h:61 jlh .LBB1_31
+    scalar_impl.h:61 jnl .LBB1_33
+    scalar_impl.h:61 je .LBB1_34
+    scalar_impl.h:61 jlh .LBB1_35
+    scalar_impl.h:61 jnl .LBB1_37
+    scalar_impl.h:61 je .LBB1_38
+    scalar_impl.h:61 jlh .LBB1_39
+    scalar_impl.h:61 jnl .LBB1_41
+    scalar_impl.h:61 cgije %r10,
+    scalar_impl.h:61 cgije %r11,
+    scalar_impl.h:61 cgije %r14,
+    scalar_impl.h:61 jlh .LBB1_47
+    scalar_impl.h:61 jl .LBB1_49
+    scalar_impl.h:63 jlh .LBB1_51
+    scalar_impl.h:61 cgijlh %r11,
+    scalar_impl.h:61 cgijlh %r14,
+    scalar_impl.h:61 je .LBB1_46
+    scalar_impl.h:61 jlh .LBB1_23
+    scalar_impl.h:61 jl .LBB1_24
+    scalar_impl.h:63 je .LBB1_25
 
-Controls for w1838_set_b66 (branch count):
+Controls for the same call (branch count inside p521_scalar_set_b66 or its inlined form in the wrapper; same probe compiled with variants):
   -O1: default 12; -march=z196 8; -march=z10 12; -march=z15 12; -DUSE_FORCE_WIDEMUL_INT128_STRUCT 3
   -O2: default 29; -march=z196 1; -march=z10 11; -march=z15 29; -DUSE_FORCE_WIDEMUL_INT128_STRUCT 1
   -O3: default 39; -march=z196 1; -march=z10 17; -march=z15 39; -DUSE_FORCE_WIDEMUL_INT128_STRUCT 1
   at -O2/-O3 the single remaining -march=z196 / forced-struct branch is the public overflow != NULL test at line 219.
   x86-64 clang-18 and gcc-13: 0 branches at -O1/-O2/-O3.
 
-Verbatim excerpt of w1838_set_b66 at -O2 (first 40 lines from s390x_scalar_-O2_21.s):
-  w1838_set_b66:                          # @w1838_set_b66
-  .Lfunc_begin0:
-  	.file	0 "/home/marian/.hermes/cache/scratch/w1863" "/home/marian/.hermes/cache/scratch/w1863/probe_scalar.c" md5 0x70abb4070dd9c713e2687b2754439c0b
-  	.file	1 "probe_scalar.c" md5 0x70abb4070dd9c713e2687b2754439c0b
-  	.loc	1 2 0                           # probe_scalar.c:2:0
-  	.cfi_sections .debug_frame
+Verbatim excerpt of p521_scalar_set_b66 at -O2 (first 40 lines from s390x_scalar_-O2_21.s; the w1838_set_b66 wrapper is at the top of the file and tail-calls it):
+  p521_scalar_set_b66:                    # @p521_scalar_set_b66
+  .Lfunc_begin1:
+  	.file	2 "/home/marian/.hermes/cache/scratch" "w1846/libsecp521r1-5576d1da62415864b2046e0e208ad63f89d95258/p521/src/scalar_impl.h" md5 0xcf64f709d9c35a033b414f3e6ab33ef2
+  	.loc	2 209 0 is_stmt 1               # w1846/libsecp521r1-5576d1da62415864b2046e0e208ad63f89d95258/p521/src/scalar_impl.h:209:0
   	.cfi_startproc
   # %bb.0:
-  	stmg	%r14, %r15, 112(%r15)
+  	stmg	%r6, %r15, 48(%r15)
+  	.cfi_offset %r6, -112
+  	.cfi_offset %r7, -104
+  	.cfi_offset %r8, -96
+  	.cfi_offset %r9, -88
+  	.cfi_offset %r10, -80
+  	.cfi_offset %r11, -72
+  	.cfi_offset %r12, -64
+  	.cfi_offset %r13, -56
   	.cfi_offset %r14, -48
   	.cfi_offset %r15, -40
-  	aghi	%r15, -160
-  	.cfi_def_cfa_offset 320
-  .Ltmp0:
-  	.loc	1 2 70 prologue_end             # probe_scalar.c:2:70
-  	brasl	%r14, p521_scalar_set_b66@PLT
-  .Ltmp1:
-  	.loc	1 2 101 is_stmt 0               # probe_scalar.c:2:101
-  	lghi	%r2, 0
-  	lmg	%r14, %r15, 272(%r15)
-  	br	%r14
-  .Ltmp2:
-  .Lfunc_end0:
-  	.size	w1838_set_b66, .Lfunc_end0-w1838_set_b66
-  	.cfi_endproc
-                                          # -- End function
-  	.section	.rodata.cst16,"aM",@progbits,16
-  	.p2align	3, 0x0                          # -- Begin function p521_scalar_set_b66
-  .LCPI1_0:
-  	.quad	0
-  	.quad	4302566813442262958
-  .LCPI1_1:
-  	.quad	0
-  	.quad	4302566813442262959
-  .LCPI1_2:
-  	.quad	0
-  	.quad	9208736750959699408
-  .LCPI1_3:
-  	.quad	0
-  	.quad	9208736750959699409
+  	aghi	%r15, -376
+  	.cfi_def_cfa_offset 536
+  .Ltmp3:
+  	.loc	2 216 23 prologue_end           # w1846/libsecp521r1-5576d1da62415864b2046e0e208ad63f89d95258/p521/src/scalar_impl.h:216:23
+  	llgc	%r9, 0(%r3)
+  	.loc	2 216 48 is_stmt 0              # w1846/libsecp521r1-5576d1da62415864b2046e0e208ad63f89d95258/p521/src/scalar_impl.h:216:48
+  	llgc	%r12, 1(%r3)
+  	stg	%r2, 360(%r15)                  # 8-byte Folded Spill
+  .Ltmp4:
+  	.file	3 "/home/marian/.hermes/cache/scratch" "w1846/libsecp521r1-5576d1da62415864b2046e0e208ad63f89d95258/src/util.h" md5 0x758585dcf058aa8ac281948328308fb6
+  	.loc	3 429 22 is_stmt 1              # w1846/libsecp521r1-5576d1da62415864b2046e0e208ad63f89d95258/src/util.h:429:22
+  	lg	%r6, 58(%r3)
+  	lg	%r7, 50(%r3)
+  	lg	%r8, 42(%r3)
+  	lg	%r10, 34(%r3)
+  	lg	%r11, 26(%r3)
+  	lg	%r13, 18(%r3)
+  	lg	%r0, 10(%r3)
+  	lg	%r2, 2(%r3)
+  	llihf	%r1, 3144660766
+  .Ltmp5:
+  	.loc	2 61 27                         # w1846/libsecp521r1-5576d1da62415864b2046e0e208ad63f89d95258/p521/src/scalar_impl.h:61:27
+  	vgbm	%v0, 0
 
 Emulation harness t_b66.c: ten 66-byte big-endian vectors (0, 1, n-1, n, n+1, 2^521-1, 2^521, 2^528-1, 0xaa.., 0x55..);
 struct { p521_scalar r; int ov; } out; noinline wrapper int w1863_b66(p521_scalar *r, const unsigned char *b, int *ov)
