@@ -187,12 +187,12 @@ links:
     note: "clang-18 18.1.3 MSP430 9x58 p521_fe_equal finding; same compiler, target and width, different function."
 follow_ups:
   - title: "clang 19.1.7 msp430 9x58 zero test: same nine jeq or fewer?"
-    question: "On 16-bit MSP430, does a forced 9x58 struct build with clang 19.1.7 turn normalizes_to_zero's fold chain into secret-dependent jeq sites, or stay branchless like x86-64?"
+    question: "For the 9x58 struct build on 16-bit MSP430 with clang 19.1.7, are the nine carry-propagation sites in normalizes_to_zero still secret-dependent jeq branches, or branchless like x86-64?"
     why: "FND-275867 is msp430-elf-gcc 9.3.1 and FND-298420 is clang-18 AVR; no record gives the clang 19.1.7 MSP430 9x58 normalizes_to_zero lowering, and clang 19 is not installed on this host."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
   - title: "clang 22.1.8 msp430 9x58 zero test: branches gone?"
-    question: "On 16-bit MSP430, does a forced 9x58 struct build with clang 22.1.8 turn normalizes_to_zero's fold chain into secret-dependent jeq sites, or stay branchless like x86-64?"
+    question: "With clang 22.1.8 on 16-bit MSP430 and the forced 9x58 struct backend, do normalizes_to_zero's nine carry edges still become secret-dependent jeq branches, or is the chain branchless?"
     why: "FND-343672 measures clang 18 and 22 for MSP430 modinv64 helpers and FND-353323-1 asks clang 22.1.8 for 9x58 normalize; no record covers clang 22 MSP430 9x58 normalizes_to_zero, and clang 22 is not installed on this host."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
