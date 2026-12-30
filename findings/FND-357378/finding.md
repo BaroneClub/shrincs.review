@@ -184,8 +184,8 @@ follow_ups:
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-scalar-group-ecmult"]
     severity_guess: low
   - title: "Does clang-18 18.1.3 --target=s390x-linux-gnu compile p521_fe_mul and p521_fe_sqr without secret branches?"
-    question: "With clang-18 18.1.3 --target=s390x-linux-gnu (default command line, native __int128) at -O1, -O2, -O3 and -Os (VERIFY off), do the 21x25 field helpers p521_fe_mul and p521_fe_sqr (p521/src/field_21x25_impl.h) compile without conditional branches on field limbs, and how many per level?"
-    why: "The s390x-linux-gnu clang-18 findings so far cover scalar helpers only; the 21x25 field multiply/square are the dominant secret-dependent field operations on this target and no record gives their branch counts there."
+    question: "With clang-18 18.1.3 --target=s390x-linux-gnu (default command line, native __int128) at -O1, -O2, -O3 and -Os (VERIFY off), do the 9x58 field helpers p521_fe_mul and p521_fe_sqr (p521/src/field_9x58_impl.h) compile without conditional branches on field limbs, and how many per level?"
+    why: "The s390x-linux-gnu clang-18 findings so far cover scalar helpers only; the 9x58 field multiply/square are the dominant secret-dependent field operations on this target and no record gives their branch counts there."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-scalar-group-ecmult"]
     severity_guess: low
 ---
