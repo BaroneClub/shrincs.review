@@ -173,12 +173,12 @@ links:
     note: "Merged clang-18 MSP430 9x58 p521_fe_impl_cmov finding; same compiler, target and width, different function."
 follow_ups:
   - title: "Does clang 19.1.7 msp430 9x58 weak normalization emit nine jeq?"
-    question: "With clang 19.1.7 --target=msp430 -DUSE_FORCE_WIDEMUL_INT128_STRUCT at -O1, -O2, -O3, -Os and -Oz (VERIFY off), does p521_fe_impl_normalize_weak (p521/src/field_9x58_impl.h:84-101) lower the bare uint64 additions at lines 89-97 to tst; jeq branches as clang 18.1.3 does, or does clang 19 avoid them?"
+    question: "On 16-bit MSP430, does a forced 9x58 struct build with clang 19.1.7 turn normalize_weak's weak fold chain into secret-dependent jeq sites, or stay branchless like x86-64?"
     why: "FND-284163 is msp430-elf-gcc 9.3.1 and FND-288549 is or1k-elf-gcc 13.2.0 on the same function; FND-171169 uses Clang 19.1.7 for MSP430 but on 21x25 mul/sqr only, and GRV-193669 left clang msp430 normalize_weak unmeasured. No record gives the clang 19.1.7 MSP430 9x58 normalize_weak lowering, and clang 19 is not installed on this host."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
   - title: "clang-18.1.3 msp430 9x58 sub_unchecked: secret borrow branches?"
-    question: "With clang-18 18.1.3 --target=msp430 -DUSE_FORCE_WIDEMUL_INT128_STRUCT at -O1, -O2, -O3, -Os and -Oz (VERIFY off), does p521_fe_impl_sub_unchecked (p521/src/field_9x58_impl.h:296-303) lower the immediate-m limb subtraction a->n[i] + c - b->n[i] to borrow/carry jeq branches on the secret limbs?"
+    question: "On 16-bit MSP430 with clang-18.1.3, does the forced 9x58 struct build lower sub_unchecked's immediate-m subtraction into secret borrow branches, or is it branchless like x86-64?"
     why: "FND-286344 reports 9x58 p521_fe_impl_sub_unchecked borrow branches for msp430-elf-gcc 9.3.1.11, and sibling clang-18 findings cover add, negate_unchecked, half, normalize and equal but not sub_unchecked; no record gives the clang-18 18.1.3 MSP430 9x58 sub_unchecked lowering."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
