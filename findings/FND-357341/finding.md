@@ -158,9 +158,9 @@ follow_ups:
     why: "This finding shows the clang-18 powerpc64 backend branches on a secret flag in p521_scalar_cond_negate; p521_scalar_cadd_bit contains the same flag-driven shift and carry loop and no record measures clang-18 18.1.3 --target=powerpc64 for it (the existing cadd_bit lowerings FND-352923 family and LEAD-auto-FND-354194-1 are msp430/sparc/avr)."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-scalar-group-ecmult"]
     severity_guess: low
-  - title: "Does clang 19.1.7 --target=powerpc64 lower the p521_scalar_cond_negate flag return to a branch?"
-    question: "With clang 19.1.7 --target=powerpc64-linux-gnu at -O1, -O2, -O3 and -Os (VERIFY off, default flags), does the return 2 * (flag == 0) - 1 at p521/src/scalar_impl.h:543 still lower to a compare and branch on the flag in p521_scalar_cond_negate, and is the line 543 branch the only conditional branch at -O2/-O3?"
-    why: "FND-354194 is clang 18.1.3 on SPARC V8, FND-147798 is clang 19.1.7 on SPARC V8 for a different helper, and this finding measures clang 18.1.3 on big-endian powerpc64; no record gives the clang 19.1.7 powerpc64 lowering of the line 543 return."
+  - title: "Does m68k-linux-gnu-gcc 13.3.0 lower the p521_scalar_cond_negate flag return to a branch?"
+    question: "With m68k-linux-gnu-gcc 13.3.0 at -O1, -O2, -O3 and -Os (VERIFY off, default flags), does p521_scalar_cond_negate (p521/src/scalar_impl.h:537-544) lower the return 2 * (flag == 0) - 1 to a conditional branch on the flag, and how does the wrapper body compare with the clang-18 --target=m68k lowering?"
+    why: "FND-350605 is m68k-linux-gnu-gcc 13.3.0 on the 9x58 p521_fe_impl_normalizes_to_zero equality and FND-322712 is m68k-elf-gcc 16.2.0 on int128_struct carries; no record gives the m68k GCC lowering of the p521_scalar_cond_negate flag return, which this record measures only for clang-18 --target=powerpc64."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-scalar-group-ecmult"]
     severity_guess: low
 ---
