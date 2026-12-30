@@ -1,6 +1,6 @@
 // Git plumbing on the bare mirror (ADR 5098). No working tree: merge commits are built with `merge-tree --write-tree`
 // and `commit-tree`, so what is pushed is fixed before any check reads PR content.
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -96,6 +96,8 @@ export interface GitRunOptions {
 }
 
 export const DEFAULT_GIT_TIMEOUT_MS = 180_000;
+/** Most stdout (or stderr) one git command may return before it is killed. */
+export const MAX_GIT_OUTPUT_BYTES = 256 * 1024 * 1024;
 
 export interface Interface {
   readonly run: (args: readonly string[], opts?: GitRunOptions) => Effect.Effect<GitResult, GitCommandError>;
@@ -121,19 +123,51 @@ export function make(dir: string, baseEnv: Record<string, string | undefined> = 
       const gitArgs = args.length === 1 && args[0] === "--version"
         ? ["--version"]
         : ["-C", dir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args];
-      const child = execFile(
-        "git",
-        gitArgs,
-        { env, maxBuffer: 256 * 1024 * 1024, encoding: "utf8", timeout, killSignal: "SIGKILL" },
-        (err, stdout, stderr) => {
-        const code = err ? (typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 1) : 0;
+      // `detached` makes git the leader of its own process group. git does its slow work in children (`remote-https`,
+      // `index-pack`, `pack-objects`, `multi-pack-index`), and a signal to git alone leaves them running: on 2026-12-30 a
+      // core of the train host stayed busy for over 20 minutes after a repack was killed at its timeout. `execFile` does
+      // not pass `detached` on, hence `spawn`.
+      const child = spawn("git", gitArgs, { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+      const killGroup = () => {
+        if (child.pid === undefined) return; // git never started
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL"); // ESRCH: the group is already gone
+        }
+      };
+      const chunks: { stdout: Buffer[]; stderr: Buffer[] } = { stdout: [], stderr: [] };
+      const bytes = { stdout: 0, stderr: 0 };
+      let stopped = "";
+      const stop = (reason: string) => {
+        if (stopped) return;
+        stopped = reason;
+        killGroup();
+      };
+      for (const name of ["stdout", "stderr"] as const) {
+        child[name].on("data", (chunk: Buffer) => {
+          if (stopped) return;
+          bytes[name] += chunk.length;
+          if (bytes[name] > MAX_GIT_OUTPUT_BYTES) return stop(`over ${MAX_GIT_OUTPUT_BYTES} bytes of ${name}`);
+          chunks[name].push(chunk);
+        });
+      }
+      const timer = setTimeout(
+        () => stop(`after the ${timeout >= 1000 ? `${Math.round(timeout / 1000)} s` : `${timeout} ms`} timeout`),
+        timeout,
+      );
+      let settled = false;
+      const settle = (exitCode: number | null, signal: NodeJS.Signals | null, spawnError = "") => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const stdout = Buffer.concat(chunks.stdout).toString("utf8");
+        const stderr = Buffer.concat(chunks.stderr).toString("utf8");
+        const code = stopped ? 1 : exitCode ?? 1;
         // Killed at its timeout (or by a signal), git has no exit code and, run with -q, no stderr either: the log read
         // "git repack exited 1: " (2026-12-24) and "git push exited 1: " under allowFail (2026-12-25 17:18Z). Name the
         // signal and the timeout on both paths.
-        const signal = err ? (err as { signal?: unknown }).signal : undefined;
-        const killed = typeof signal === "string" && signal !== ""
-          ? `killed by ${signal}${(err as { killed?: boolean }).killed ? ` after the ${timeout >= 1000 ? `${Math.round(timeout / 1000)} s` : `${timeout} ms`} timeout` : ""}`
-          : "";
+        const killed = stopped ? `killed by SIGKILL ${stopped}` : signal ? `killed by ${signal}` : spawnError;
         const diagStderr = killed ? [killed, stderr.trim()].filter(Boolean).join("; ") : stderr;
         if (code !== 0 && !opts.allowFail) {
           resume(Effect.fail(new GitCommandError({
@@ -144,10 +178,14 @@ export function make(dir: string, baseEnv: Record<string, string | undefined> = 
         } else {
           resume(Effect.succeed({ code, stdout, stderr: diagStderr }));
         }
-      });
-      if (opts.input !== undefined) child.stdin?.end(opts.input);
+      };
+      child.on("error", (e) => settle(null, null, e.message));
+      child.on("close", (code, signal) => settle(code, signal));
+      child.stdin.on("error", () => {}); // EPIPE when git exits before it has read its input: its exit code says why
+      if (opts.input !== undefined) child.stdin.end(opts.input);
       return Effect.sync(() => {
-        child.kill("SIGKILL");
+        clearTimeout(timer);
+        killGroup();
       });
     });
   });

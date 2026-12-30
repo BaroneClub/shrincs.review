@@ -55,6 +55,8 @@ export interface TrainConfig {
   readonly queueStarveMs?: number;
   /** How long the train stays yielded to that entry before treating it as stuck and pushing again (ms; default 15 minutes). */
   readonly queueYieldMs?: number;
+  /** PR heads per `git fetch` (default `FETCH_GROUP_SIZE`). */
+  readonly fetchGroupSize?: number;
   /** Skip the geometric repack above this many packs (default `GEOMETRIC_REPACK_MAX_PACKS`). */
   readonly geometricRepackMaxPacks?: number;
   /** Pause between scan pages (ms). */
@@ -313,6 +315,14 @@ const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
  * on the host's 2 vCPUs), too close to the limit. Only the download uses the GitHub App token (valid an hour).
  */
 export const INITIAL_FETCH_TIMEOUT_MS = 90 * 60_000;
+/**
+ * PR heads asked for in one `git fetch`. GitHub's time to prepare the pack grows much faster than the number of heads:
+ * on 2026-12-30 the same 100 heads took it 68 s in one request, 11 s as two of 50 and 12 s as four of 25. Larger
+ * requests ran into git's 180 s timeout, each retry started again from nothing while more PRs became ready, and the
+ * train stood still for up to two hours (2026-12-29 04:10Z to 06:03Z). A finished group also stays in the mirror when a
+ * later one fails, so the next cycle asks only for the rest.
+ */
+export const FETCH_GROUP_SIZE = 40;
 /**
  * Time a live `git push` of `main` gets. On 2026-12-25 17:18Z an 834-PR push (~52.8 MB uploaded) hit git's 180 s
  * default timeout and was SIGKILLed right as GitHub finished advancing `main`.
@@ -1186,26 +1196,32 @@ export const layer = Layer.effect(
       // GitHub can list a PR as open and green and still not serve its ref, and git then fails the whole fetch: on
       // 2026-12-15 one such PR (34115) stopped the train for over an hour. Fetch the others; the batch build drops a
       // PR whose head the mirror does not have. git names one missing ref per run, hence the loop.
-      let wanted = prs;
       const missingHeads: number[] = [];
-      for (;;) {
-        const refspecs = [
-          `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`,
-          ...wanted.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
-        ];
-        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "--write-commit-graph", "origin", ...refspecs], fetchOpts).pipe(
-          Effect.as(undefined),
-          Effect.catchTag("TrainGit.CommandError", (e) => {
-            const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/head/.exec(e.stderr)?.[1]);
-            return wanted.includes(n) ? Effect.succeed(n) : Effect.fail(e);
-          }),
-        );
-        if (missing === undefined) break;
-        missingHeads.push(missing);
-        wanted = wanted.filter((n) => n !== missing);
-        // `--prune` on the remaining refspecs does not remove a ref dropped from the fetch list. Clear it, or a later
-        // cycle would read this stale head before a newly fetched merge ref.
-        yield* git.run(["update-ref", "-d", `refs/pull/${missing}/head`]);
+      const groupSize = Math.max(1, cfg.fetchGroupSize ?? FETCH_GROUP_SIZE);
+      // The base goes with the first group, so it is fetched even when there are no PRs.
+      for (let from = 0; from === 0 || from < prs.length; from += groupSize) {
+        let wanted = prs.slice(from, from + groupSize);
+        for (;;) {
+          const refspecs = [
+            ...(from === 0 ? [`+refs/heads/${cfg.base}:refs/heads/${cfg.base}`] : []),
+            ...wanted.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
+          ];
+          // Without a refspec git would fetch the remote's configured one: every branch.
+          if (refspecs.length === 0) break;
+          const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "--write-commit-graph", "origin", ...refspecs], fetchOpts).pipe(
+            Effect.as(undefined),
+            Effect.catchTag("TrainGit.CommandError", (e) => {
+              const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/head/.exec(e.stderr)?.[1]);
+              return wanted.includes(n) ? Effect.succeed(n) : Effect.fail(e);
+            }),
+          );
+          if (missing === undefined) break;
+          missingHeads.push(missing);
+          wanted = wanted.filter((n) => n !== missing);
+          // `--prune` on the remaining refspecs does not remove a ref dropped from the fetch list. Clear it, or a later
+          // cycle would read this stale head before a newly fetched merge ref.
+          yield* git.run(["update-ref", "-d", `refs/pull/${missing}/head`]);
+        }
       }
       // When GitHub omits refs/pull/<n>/head, also fetch its test merge ref from origin; the batch build uses it only
       // if its second parent is the exact gated head. A missing merge ref must not fail the fetch for the rest either.

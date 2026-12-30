@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
@@ -337,6 +337,34 @@ describe("TrainGit errors", () => {
       expect(err.message).toMatch(/^git hash-object exited \d+: killed by SIGKILL after the 200 ms timeout/);
       const plain = await Effect.runPromise(Effect.flip(git.run(["rev-parse", "--verify", "nope"])));
       expect(plain.message).not.toContain("killed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops git's children too when git is killed at its timeout (2026-12-30)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "train-git-group-"));
+    const pidFile = join(dir, "child.pid");
+    try {
+      execFileSync("git", ["init", "-q", dir]);
+      // Stands in for `git repack` waiting on `git pack-objects`: a child of git with none of git's pipes open.
+      execFileSync("git", ["-C", dir, "config", "alias.slow", `!sleep 30 >/dev/null 2>&1 </dev/null & echo $! > '${pidFile}'; wait`]);
+      const git = TrainGit.make(dir, process.env);
+      const err = await Effect.runPromise(Effect.flip(git.run(["slow"], { timeoutMs: 500 })));
+      expect(err.message).toBe("git slow exited 1: killed by SIGKILL after the 500 ms timeout");
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(Number.isInteger(pid) && pid > 1).toBe(true);
+      let alive = true;
+      for (let i = 0; i < 40 && alive; i++) {
+        try {
+          process.kill(pid, 0);
+          await new Promise((r) => setTimeout(r, 25));
+        } catch {
+          alive = false;
+        }
+      }
+      if (alive) process.kill(pid, "SIGKILL");
+      expect(alive).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
