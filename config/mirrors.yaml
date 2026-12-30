@@ -224,3 +224,51 @@ mirrors:
       test_command: "(cd bip-0360/ref-impl/python && python3 p2mr.py) && (cd bip-p521-schnorr && python3 reference.py)"
       docs_test_command: "true"
       test_timeout_sec: 120
+
+  - key: ext-waystone-bips
+    pin_key: ext-waystone-pr1-wayscript
+    extra_pin_keys:
+      - ext-waystone-pr2-waystone
+      - ext-waystone-pr3-secp521r1
+    target_prefixes:
+      - "SPC-waystone-"
+    scope: spec-only
+    source_repo: BitcoinWaystone/bips
+    mirror_repo: shrincsnet/review-waystone-bips
+    enabled: false # Disabled until shrincs-mirror-bot installation 193715370 & OpenTofu mirror_allowed_repos grant repo access; re-enable after `bun scripts/ops/mirror-pr-review.ts --only ext-waystone-bips --onboard`.
+    sync_mode: pin
+    stacked_prs:
+      - id: pr-1
+        upstream_pr: 1
+        pin_key: ext-waystone-pr1-wayscript
+        base_branch: main
+        head_branch: upstream/pr-1-wayscript
+        diff_base: c050b5afcd11571f65e0d3b7cf6a6e5b735c6d79
+        commit: 411ae09456b249a0410ce0a06d2600cd4137f228
+        label: "pr: upstream-1"
+        title: "[Upstream PR 1] Add BIP draft: Wayscript, validation of Waystone scripts"
+      - id: pr-2
+        upstream_pr: 2
+        pin_key: ext-waystone-pr2-waystone
+        base_branch: main
+        head_branch: upstream/pr-2-waystone
+        diff_base: c050b5afcd11571f65e0d3b7cf6a6e5b735c6d79
+        commit: e656aaba7c9838165a531de302e754f3c4307cac
+        label: "pr: upstream-2"
+        title: "[Upstream PR 2] Add BIP Waystone draft"
+      - id: pr-3
+        upstream_pr: 3
+        pin_key: ext-waystone-pr3-secp521r1
+        base_branch: main
+        head_branch: upstream/pr-3-schnorr-secp521r1
+        diff_base: c050b5afcd11571f65e0d3b7cf6a6e5b735c6d79
+        commit: 4e6529a7e412a38498730c7822c78ea8332fe367
+        label: "pr: upstream-3"
+        title: "[Upstream PR 3] Add BIP: Schnorr signatures for secp521r1"
+    upstream_maintainers: [5767891, 4060799, 1071625, 548488, 2582071, 22457751, 998190]
+    trusted_reviewers: []
+    patch_writer:
+      enabled: true
+      test_command: "if [ -f bip-schnorr-secp521r1/reference.py ]; then (cd bip-schnorr-secp521r1 && python3 reference.py); fi"
+      docs_test_command: "true"
+      test_timeout_sec: 120

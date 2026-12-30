@@ -82,6 +82,7 @@ pub static DEFAULT_STRATA_POLICY: LazyLock<Value> = LazyLock::new(|| json!({
                 "ext-rfc9496-decaf448", "ext-libdecaf", "ext-schnorr448", "ext-golditree-bips",
                 "ext-boringssl-p521", "ext-go-p521", "ext-rustcrypto-p521", "ext-noble-curves-p521",
                 "ext-pyca-cryptography-p521", "ext-mbedtls-p521", "ext-wolfssl-p521", "ext-bc-java-p521", "ext-ring-ecc", "ext-libsecp521r1", "ext-hashstone-bips", "ext-bip363",
+                "ext-waystone-pr1-wayscript", "ext-waystone-pr2-waystone", "ext-waystone-pr3-secp521r1",
             ],
         },
         "core-consensus": {
