@@ -198,9 +198,9 @@ links:
     target: "FND-157627"
     note: "Merged clang 14.0.6 SPARC V8 finding on p521_u64_subb inside p521_sc_gte_n; different compiler version and target."
 follow_ups:
-  - title: "Does clang-18 18.1.3 --target=s390x-linux-gnu lower p521_scalar_set_b66 to secret borrow branches?"
-    question: "With clang-18 18.1.3 --target=s390x-linux-gnu (default command line, native __int128) at -O1, -O2, -O3 and -Os (VERIFY off), does p521_scalar_set_b66 (p521/src/scalar_impl.h:209-224) lower its inlined p521_sc_gte_n and p521_sc_csub_n borrow chains (p521_u64_subb lines 59-70) to conditional branches on secret input words, and how many per level?"
-    why: "This record measures p521_scalar_set_b66_wide; p521_scalar_set_b66 calls p521_sc_gte_n directly at line 218 and p521_scalar_set_b66_wide at line 222, and no record gives its clang-18 18.1.3 s390x-linux-gnu lowering."
+  - title: "Does clang-18 18.1.3 --target=s390x-linux-gnu lower p521_scalar_add to secret carry branches?"
+    question: "With clang-18 18.1.3 --target=s390x-linux-gnu (default command line, native __int128) at -O1, -O2, -O3 and -Os (VERIFY off), does p521_scalar_add (p521/src/scalar_impl.h:252-267) lower its inlined p521_u64_addc carry chain (lines 31-42) and p521_sc_gte_n call at line 262 to conditional branches on secret limbs, and how many per level?"
+    why: "This record measures p521_scalar_set_b66_wide's reduction; p521_scalar_add uses the same p521_u64_addc and p521_sc_gte_n helpers at lines 258-262 and no record gives its clang-18 18.1.3 s390x-linux-gnu lowering."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-scalar-group-ecmult"]
     severity_guess: low
   - title: "Does clang-18 18.1.3 --target=s390x-linux-gnu lower p521_scalar_cadd_bit to secret carry branches?"
