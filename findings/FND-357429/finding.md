@@ -163,14 +163,14 @@ links:
     target: "FND-355575"
     note: "Merged clang-18 18.1.3 s390x-linux-gnu p521_sc_gte_n finding; different helper."
 follow_ups:
-  - title: "Does clang-18 18.1.3 s390x lower p521_scalar_mul product accumulation to secret branches?"
-    question: "With clang-18 18.1.3 --target=s390x-linux-gnu (default command line, native __int128) at -O1, -O2, -O3 and -Os (VERIFY off), does p521_scalar_mul (p521/src/scalar_impl.h:288-332) lower its p521_mul_acc product accumulation and the m2 reduction to conditional branches on secret limbs, and how many per level?"
-    why: "p521_scalar_mul is the other scalar operation on secret values (p521_ecmult_gen, p521_impl.h:571) and its product accumulation is not covered by the scalar_mul follow-up that only asks about the inlined p521_sc_gte_n call."
+  - title: "Does clang-18 18.1.3 --target=s390x-linux-gnu lower p521_ecmult_const_table_get to secret branches?"
+    question: "With clang-18 18.1.3 --target=s390x-linux-gnu (default command line, native __int128) at -O1, -O2, -O3 and -Os (VERIFY off), does p521_ecmult_const_table_get (p521/src/ecmult_const_impl.h) lower its table selection by secret group bits to conditional branches on the scalar groups, and how many per level?"
+    why: "ecmult_const is documented as constant time in the secret scalar q at ecmult_const_impl.h:78-79 and selects the precomputed odd-multiple table entry from secret group bits; no record gives the clang-18 18.1.3 s390x-linux-gnu lowering of the table get."
     targets: ["IMP-ext-libsecp521r1"]
     severity_guess: low
-  - title: "Does clang-18 18.1.3 --target=s390x-linux-gnu lower p521_fe_inv divsteps to secret branches?"
-    question: "With clang-18 18.1.3 --target=s390x-linux-gnu (default command line, native __int128) at -O1, -O2, -O3 and -Os (VERIFY off), does p521_fe_inv (p521/src/field_impl.h:306-310, calling p521_modinv64_divsteps_59 and update_de_62) lower the divstep masks and 128-bit accumulators to conditional branches on secret field limbs, and how many per level?"
-    why: "ecmult_const calls p521_fe_inv(&zinv, &globalz) at ecmult_const_impl.h:82 with the comment constant time in secret scalar q; the probe shows 3 loop-counter branches at -O2/-O3 and no record covers the divstep body on s390x-linux-gnu."
+  - title: "Does clang-18 18.1.3 --target=s390x-linux-gnu lower p521_gej_double to secret branches?"
+    question: "With clang-18 18.1.3 --target=s390x-linux-gnu (default command line, native __int128) at -O1, -O2, -O3 and -Os (VERIFY off), does p521_gej_double (p521/src/group_impl.h) lower its field multiplications and infinity handling to conditional branches on secret coordinates, and how many per level?"
+    why: "ecmult_const calls p521_gej_double on the secret-scalar-derived accumulator at ecmult_const_impl.h:106-110 under the constant-time-in-q comment; no record gives the clang-18 18.1.3 s390x-linux-gnu lowering of this group helper."
     targets: ["IMP-ext-libsecp521r1"]
     severity_guess: low
 ---
