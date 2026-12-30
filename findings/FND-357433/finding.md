@@ -154,9 +154,9 @@ links:
     target: "FND-282117"
     note: "msp430-elf-gcc 9.3.1.11 p521_mul_acc; different compiler."
 follow_ups:
-  - title: "Does clang-18 18.1.3 --target=msp430 branch in p521_scalar_negate's zero mask and subb chain?"
-    question: "With clang-18 18.1.3 --target=msp430 at -O1, -O2, -O3 and -Os (VERIFY off), does p521_scalar_negate (p521/src/scalar_impl.h:523-537) lower its volatile !p521_scalar_is_zero zero test and inlined p521_u64_subb chain (lines 64-68) to conditional branches on secret limbs, and how many per level?"
-    why: "This record measures p521_scalar_mul and FND-355028/FND-352923/FND-357202 measure cadd_bit, cond_negate and add on the same compiler and target; no record reports the clang-18 msp430 lowering of p521_scalar_negate's own zero mask and subb chain."
+  - title: "Does clang-18 18.1.3 msp430 emit branches from p521_scalar_negate's zero test?"
+    question: "For clang-18 18.1.3 --target=msp430 (VERIFY off, -O1..-Os), how many conditional branches does p521_scalar_negate (p521/src/scalar_impl.h:523-537) emit from its volatile zero test and its inlined p521_u64_subb chain, and do they depend on the scalar a?"
+    why: "This record measures p521_scalar_mul, and FND-355028/FND-352923/FND-357202 measure cadd_bit, cond_negate and add on the same compiler and target; the zero-mask sign test inside p521_scalar_negate itself has no clang-18 msp430 measurement."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-scalar-group-ecmult"]
     severity_guess: low
   - title: "Does clang-18 18.1.3 --target=msp430 branch in p521_mul_acc's add3 multiply accumulate?"
