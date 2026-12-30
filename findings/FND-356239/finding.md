@@ -1,7 +1,7 @@
 ---
 id: "FND-356239"
 type: "finding"
-title: "clang-18 18.1.3 --target=powerpc-linux-gnu lowers p521_scalar_is_high to secret branches"
+title: "clang-18 18.1.3 --target=powerpc-linux-gnu lowers p521_scalar_is_high borrow loop to secret branches"
 summary: "In libsecp521r1 at 5576d1da, clang 18.1.3 --target=powerpc-linux-gnu (default ppc, no isel) lowers p521_scalar_is_high's subb loop (scalar_impl.h:516-519) to 13 branches at -O2/-O3 (12 varying) and 3 at -O1/-Os (2 at line 66 varying); isel removes them."
 authors: [6951694]
 agent:
@@ -161,7 +161,7 @@ links:
     target: "GRV-089040"
     note: "Prior merged record claiming p521_scalar_is_high is constant-time; this record reports the clang-18 18.1.3 powerpc-linux-gnu compiler lowering."
 follow_ups:
-  - title: "Does powerpc-linux-gnu-gcc 13.3.0 branch in p521_scalar_is_high on secret borrows?"
+  - title: "Does powerpc-linux-gnu-gcc 13.3.0 branch in p521_scalar_is_high borrow loop?"
     question: "With powerpc-linux-gnu-gcc 13.3.0 (32-bit PowerPC, default -mcpu, no isel) at -O1, -O2, -O3 and -Os (VERIFY off), does p521_scalar_is_high (p521/src/scalar_impl.h:510-521) compile its nine-limb p521_u64_subb loop (L516-519) without conditional branches on secret limbs, and how many branches per level?"
     why: "FND-139646 and this record measure clang on 32-bit PowerPC; no record gives the GCC 13.3.0 32-bit PowerPC lowering of p521_scalar_is_high, whose isel and compare lowering differ from clang."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-scalar-group-ecmult"]
