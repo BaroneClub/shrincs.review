@@ -157,12 +157,12 @@ links:
     note: "null result that clang MSP430 9x58 normalize_weak/gej_neg was unmeasured on a host without Clang."
 follow_ups:
   - title: "Does clang-22.1.8 msp430 emit nine secret branches in the 9x58 normalize_weak fold chain?"
-    question: "With clang 22.1.8 --target=msp430 -DUSE_FORCE_WIDEMUL_INT128_STRUCT at -O1, -O2, -O3, -Os and -Oz (VERIFY off), does p521_fe_impl_normalize_weak (p521/src/field_9x58_impl.h:84-101) lower the bare uint64 additions at lines 89-97 to tst; jeq branches as clang-18 18.1.3 does, or does clang 22 avoid them?"
+    question: "Does clang 22.1.8 on msp430 still turn the weak normalization's 64-bit limb adds into nine conditional branches?"
     why: "FND-353323's own follow-ups ask about clang 22 and about normalize_weak separately; no record gives the clang 22 MSP430 9x58 normalize_weak lowering, and clang 22 is not installed on this host."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
   - title: "Does clang-18 18.1.3 --target=sparc lower 9x58 p521_fe_impl_normalize_weak to secret branches?"
-    question: "With clang-18 18.1.3 --target=sparc (32-bit SPARC V8) -DUSE_FORCE_WIDEMUL_INT128_STRUCT at -O1..-Os (VERIFY off), does p521_fe_impl_normalize_weak (p521/src/field_9x58_impl.h:84-101) emit conditional branches on the limb words at lines 89-97, as the msp430 port does?"
+    question: "Does the SPARC V8 clang-18 build of the same 9x58 weak normalization emit conditional branches on limb words?"
     why: "Sibling clang-18 SPARC findings (FND-352877 is_zero, FND-353347 is_high) show secret branches on 32-bit SPARC targets; the 9x58 field normalize_weak fold has not been measured on SPARC."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
