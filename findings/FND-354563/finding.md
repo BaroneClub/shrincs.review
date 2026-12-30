@@ -175,9 +175,9 @@ links:
     target: "GRV-211639"
     note: "Accepted blocked-tool null stating the SPARC V8 Clang 18/22 9x58 field lowering was unmeasured there; this record supplies that measurement."
 follow_ups:
-  - title: "Does clang-18 18.1.3 --target=sparc lower the 9x58 p521_fe_impl_normalizes_to_zero compares to secret branches?"
-    question: "With Ubuntu clang 18.1.3 --target=sparc at -O1, -O2, -O3 and -Os (VERIFY off, default CPU, -mcpu=leon3, -mcpu=v8, -mcpu=v9) and -DUSE_FORCE_WIDEMUL_INT128_STRUCT, does the 9x58 p521_fe_impl_normalizes_to_zero (p521/src/field_9x58_impl.h:139-157) lower the return (int)(z0 == 0) | ((int)(z1 == P521_FE_M) & (int)(t8 == P521_FE_TOPM)) at line 156 to two secret-dependent conditional branches at every level, and does -mcpu=v9 remove them?"
-    why: "FND-147807 and FND-157628 are 21x25 SPARC V8 normalize and normalizes_to_zero records; FND-353323 and LEAD-auto-FND-352915-1 are msp430 9x58 normalize; FND-297623 and FND-298264 are clang-18 AVR 9x58 normalize; no record measures clang 18.1.3 --target=sparc on the 9x58 normalizes_to_zero compare."
+  - title: "Does clang-18 18.1.3 --target=sparc lower the 9x58 p521_fe_impl_set_bytes_limit overflow terms to secret branches?"
+    question: "With Ubuntu clang 18.1.3 --target=sparc at -O1, -O2, -O3 and -Os (VERIFY off, default CPU, -mcpu=leon3, -mcpu=v8, -mcpu=v9) and -DUSE_FORCE_WIDEMUL_INT128_STRUCT, does the 9x58 p521_fe_impl_set_bytes_limit (p521/src/field_9x58_impl.h:262-272) lower overflow = (int)((w[8] >> 9) != 0) | ((int)(all == P521_FE_M) & (int)(r->n[8] == P521_FE_TOPM)) at line 269 to secret-dependent conditional branches (a -O2 wrapper probe has 3 branches), and how many at each level?"
+    why: "FND-157629 is Debian clang 14.0.6 SPARC V8 for the 21x25 set_bytes_limit; LEAD-auto-FND-298329-1 and LEAD-auto-FND-298636-1 cover clang AVR 9x58 and 21x25 set_bytes_limit; no record measures clang 18.1.3 --target=sparc on the 9x58 set_bytes_limit overflow terms."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
   - title: "Does clang-18 18.1.3 --target=sparc lower the 21x25 p521_fe_impl_normalize to secret branches?"
