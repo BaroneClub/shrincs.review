@@ -199,7 +199,7 @@ follow_ups:
     why: "This record measures p521_scalar_set_b66; p521_scalar_set_b66_seckey wraps it at lines 228-231 and no record gives its clang-18 18.1.3 s390x-linux-gnu lowering (FND-139327 is clang 21.1.8 on other targets)."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-packed66-encodings"]
     severity_guess: low
-  - title: "Does clang-18 18.1.3 --target=s390x-linux-gnu lower p521_scalar_half to secret carry branches?"
+  - title: "Does s390x clang-18 18.1.3 compile p521_scalar_half with a data-dependent carry branch?"
     question: "With clang-18 18.1.3 --target=s390x-linux-gnu (default command line, native __int128) at -O1, -O2, -O3 and -Os (VERIFY off), does p521_scalar_half (p521/src/scalar_impl.h:568-587) lower its inlined p521_u64_addc carry chain (lines 31-42) to conditional branches on secret limbs, and how many per level?"
     why: "p521_scalar_half is called on the secret q path in p521_ecmult_const (p521/src/ecmult_const_impl.h:97); no record gives its clang-18 18.1.3 s390x-linux-gnu lowering and this record shows p521_u64_addc branching on s390x in set_b66."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-scalar-group-ecmult"]
