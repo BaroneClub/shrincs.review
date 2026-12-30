@@ -257,6 +257,36 @@ describe("site-deployer delete cap", () => {
     expect([...(await readState(s.store)).files.keys()]).toEqual(["index.html"]);
   });
 
+  it("finishes 352,700 deletes at the production cap over four deploys", async () => {
+    // Regression: `carried.push(...rest)` passed ~250,000 arguments in one call and overflowed the stack before the
+    // state was saved, so every later run deleted the same first slice and failed again.
+    const s = setup();
+    s.github.publish({ sha: SHA1, runId: 4242, files: { "index.html": "home 1" } });
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", uploaded: 1 });
+    const total = 352_700;
+    const state = await readState(s.store);
+    const files = new Map(state.files);
+    for (let i = 0; i < total; i++) {
+      const rel = `node/TASK-${String(i).padStart(6, "0")}/index.html`;
+      files.set(rel, "a".repeat(64));
+      s.store.objects.set(`site/${rel}`, { body: new Uint8Array(0), etag: "seed" });
+    }
+    s.store.objects.set(STATE, { body: await encodeDeployStateNdjsonGz({ ...state, files }), etag: "seed" });
+
+    const shas = [SHA1, SHA2, SHA3, SHA4, "5555555555555555555555555555555555555555"];
+    let left = total;
+    for (let i = 1; i < shas.length; i++) {
+      s.github.status[`${shas[i - 1]}...${shas[i]}`] = "ahead";
+      s.github.publish({ sha: shas[i]!, runId: 4242 + i, files: { "index.html": `home ${i + 1}` } });
+      const deleted = Math.min(left, MAX_DELETES_PER_RUN);
+      left -= deleted;
+      expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", sha: shas[i], uploaded: 1, deleted });
+      expect(deployedLog(s.logs)).toMatchObject({ deleted, carried_deletes: left });
+      expect((await readState(s.store)).files.size).toBe(1 + left);
+    }
+    expect(s.store.siteKeys()).toEqual(["site/index.html"]);
+  }, 60_000);
+
   it("starts no delete call after the time budget and still saves state", async () => {
     const s = setup();
     let t = T0.getTime();

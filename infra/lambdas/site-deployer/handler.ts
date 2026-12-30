@@ -670,7 +670,8 @@ function* run(
     for (const k of batch) (failed.has(k) ? carried : deleted).push(k);
     if (failed.size > 0) log("delete-failed", { sha: pointer.sha, keys: failed.size, reason: outcome?.reason });
   }
-  carried.push(...ordered.slice(attempted));
+  // One at a time: spreading a six-figure remainder into push() overflows the call stack.
+  for (let i = attempted; i < ordered.length; i++) carried.push(ordered[i]!);
   let files: ReadonlyMap<string, string> = next;
   if (carried.length > 0) {
     const kept = new Map(next);
