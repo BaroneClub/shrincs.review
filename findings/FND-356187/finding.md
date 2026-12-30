@@ -165,14 +165,14 @@ links:
     target: "FND-354813"
     note: "Accepted Ubuntu clang 18.1.3 --target=sparc 9x58 record for p521_fe_equal; different helper."
 follow_ups:
-  - title: "Does clang-18 18.1.3 --target=sparc lower 21x25 set_bytes_limit line 196 only at -O1/-O2?"
-    question: "With Ubuntu clang 18.1.3 --target=sparc at -O1, -O2, -O3 and -Os (VERIFY off, default CPU, -mcpu=leon3, -mcpu=v8, -mcpu=v9) and the default 21x25 backend, does p521_fe_impl_set_bytes_limit (p521/src/field_21x25_impl.h:191-198) lower the line 196 overflow equality terms to secret branches at -O1 and -O2 only (10-11 total branches) and not at -O3/-Os, and does -mcpu=v9 remove them?"
-    why: "FND-157629 is Debian clang 14.0.6 SPARC V8 on 21x25 set_bytes_limit and this record is the 9x58 width of Ubuntu clang 18.1.3 --target=sparc; the 21x25 clang-18 behaviour is a separate cell."
-    targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
+  - title: "Does clang-18 18.1.3 --target=sparc lower p521_scalar_get_b66 packing to conditional branches?"
+    question: "With Ubuntu clang 18.1.3 --target=sparc at -O1, -O2, -O3 and -Os (VERIFY off, default CPU, -mcpu=leon3, -mcpu=v8, -mcpu=v9) and -DUSE_FORCE_WIDEMUL_INT128_STRUCT, does p521_scalar_get_b66 (p521/src/scalar_impl.h:236-247) lower the byte-read/packing stores to secret-dependent conditional branches, and does -mcpu=v9 change the counts?"
+    why: "FND-354563 and this record cover the 9x58 field/set paths on Ubuntu clang 18.1.3 --target=sparc; the inverse serialiser p521_scalar_get_b66 on the same compiler and target is not measured."
+    targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-scalar-group-ecmult"]
     severity_guess: low
-  - title: "Does clang-18 18.1.3 --target=sparc lower 9x58 p521_fe_impl_sub2_unchecked to secret branches?"
-    question: "With Ubuntu clang 18.1.3 --target=sparc at -O1, -O2, -O3 and -Os (VERIFY off, default CPU, -mcpu=leon3, -mcpu=v8, -mcpu=v9) and -DUSE_FORCE_WIDEMUL_INT128_STRUCT, does the 9x58 p521_fe_impl_sub2_unchecked (p521/src/field_9x58_impl.h:306-314) lower the line 311/313 borrows to secret-dependent conditional branches, and does -mcpu=v9 remove them?"
-    why: "FND-354759 is clang-18 18.1.3 --target=msp430 for the same 9x58 helper; no record compiles Ubuntu clang 18.1.3 --target=sparc for it, and this record is set_bytes_limit on the same backend."
+  - title: "Does clang-18 18.1.3 --target=sparc lower p521_fe_impl_get_bytes packing to conditional branches?"
+    question: "With Ubuntu clang 18.1.3 --target=sparc at -O1, -O2, -O3 and -Os (VERIFY off, default CPU, -mcpu=leon3, -mcpu=v8, -mcpu=v9) and -DUSE_FORCE_WIDEMUL_INT128_STRUCT, does p521_fe_impl_get_bytes (p521/src/field_9x58_impl.h:277-285) lower its 9x58-to-bytes packing stores to secret-dependent conditional branches, and does -mcpu=v9 change the counts?"
+    why: "This record covers p521_fe_impl_set_bytes_limit and FND-354813 covers fe_equal on Ubuntu clang 18.1.3 --target=sparc; the inverse p521_fe_impl_get_bytes on the same backend is not measured."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
 ---
