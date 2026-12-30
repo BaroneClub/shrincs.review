@@ -170,9 +170,9 @@ follow_ups:
     why: "FND-157629 is Debian clang 14.0.6 SPARC V8 on 21x25 set_bytes_limit and this record is the 9x58 width of Ubuntu clang 18.1.3 --target=sparc; the 21x25 clang-18 behaviour is a separate cell."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
-  - title: "Does clang-18 18.1.3 --target=sparc branch at line 156 in callers of 9x58 p521_fe_normalizes_to_zero beyond fe_equal?"
-    question: "With Ubuntu clang 18.1.3 --target=sparc at -O1, -O2, -O3 and -Os (VERIFY off, default CPU, -mcpu=leon3, -mcpu=v8, -mcpu=v9) and -DUSE_FORCE_WIDEMUL_INT128_STRUCT, do callers of p521_fe_normalizes_to_zero other than p521_fe_equal inline the line 156 return as a secret branch, and does -mcpu=v9 remove it?"
-    why: "FND-354813 covers p521_fe_equal's inline of the 9x58 line 156 return and FND-147807/FND-354563 cover normalize; no record enumerates the other direct p521_fe_normalizes_to_zero callers on this compiler and target."
+  - title: "Does clang-18 18.1.3 --target=sparc lower 9x58 p521_fe_impl_sub2_unchecked to secret branches?"
+    question: "With Ubuntu clang 18.1.3 --target=sparc at -O1, -O2, -O3 and -Os (VERIFY off, default CPU, -mcpu=leon3, -mcpu=v8, -mcpu=v9) and -DUSE_FORCE_WIDEMUL_INT128_STRUCT, does the 9x58 p521_fe_impl_sub2_unchecked (p521/src/field_9x58_impl.h:306-314) lower the line 311/313 borrows to secret-dependent conditional branches, and does -mcpu=v9 remove them?"
+    why: "FND-354759 is clang-18 18.1.3 --target=msp430 for the same 9x58 helper; no record compiles Ubuntu clang 18.1.3 --target=sparc for it, and this record is set_bytes_limit on the same backend."
     targets: ["IMP-ext-libsecp521r1", "COD-ext-libsecp521r1-field-safegcd"]
     severity_guess: low
 ---
