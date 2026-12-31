@@ -24,6 +24,7 @@ import {
   CheckRunner,
   CONFIRM_PUSHED_AFTER_MS,
   createCycleVerdictMemo,
+  DEFAULT_COLD_START_MAX_PAGES,
   DEFAULT_GC_TIMEOUT_MS,
   GEOMETRIC_REPACK_MAX_PACKS,
   FETCH_GROUP_SIZE,
@@ -2286,9 +2287,9 @@ describe("Train.cycle (ADR 5098)", () => {
       }),
     );
 
-  it("reads the full scan a slice per cycle and batches between slices (2026-12-24)", async () => {
+  it("completes full backlog discovery on cold start (oldest PRs merged first), then reads periodic full scans a slice per cycle (2026-12-24, #259572)", async () => {
     setup([1, 2, 3, 4, 5]);
-    const open = [1, 2, 3, 4, 5].map((n) => pull(n, { updatedAt: `2026-12-24T10:00:0${n}Z` }));
+    let open = [1, 2, 3, 4, 5].map((n) => pull(n, { updatedAt: `2026-12-24T10:00:0${n}Z` }));
     const reads: (string | null)[] = [];
     const layer = makeTrainLayer(cfg("live", { maxBatch: 1, fullScanPagesPerCycle: 2 }), pagedGitHub(() => open, reads)).pipe(
       Layer.merge(TestClock.layer()),
@@ -2298,26 +2299,24 @@ describe("Train.cycle (ADR 5098)", () => {
         yield* TestClock.setTime(Date.parse("2026-12-24T10:01:00Z"));
         const t = yield* Train.Service;
         yield* t.ensureMirror();
-        // Cold start: the first slice (PRs 5 and 4), and a batch before the rest is read.
+        // Cold start (#259572): reads all 5 pages (newest-updated first) before selecting the first batch, then merges oldest PR 1 first.
         const r1 = yield* t.cycle();
-        expect(reads).toEqual([null, "1"]);
-        expect(r1.pushed?.prs).toHaveLength(1);
-        // Each later cycle: the incremental scan from the top to the checkpoint, then the next slice, then a batch.
+        expect(reads).toEqual([null, "1", "2", "3", "4"]);
+        expect(r1.pushed?.prs).toEqual([1]);
+        open = open.filter((p) => p.number !== 1);
+
+        // Once bootstrapped (lastFullScan > 0), periodic full scans at +121m read `fullScanPagesPerCycle` (2) pages/cycle and batch between slices.
         reads.length = 0;
-        yield* TestClock.adjust(Duration.minutes(1));
+        yield* TestClock.adjust(Duration.minutes(121));
         const r2 = yield* t.cycle();
-        expect(reads).toEqual([null, "1", "2", "3"]);
-        expect(r2.pushed?.prs).toHaveLength(1);
+        expect(reads).toEqual([null, "1", null, "1"]);
+        expect(r2.pushed?.prs).toEqual([2]);
+        open = open.filter((p) => p.number !== 2);
         reads.length = 0;
         yield* TestClock.adjust(Duration.minutes(1));
         const r3 = yield* t.cycle();
-        expect(reads).toEqual([null, "1", "4"]);
-        expect(r3.pushed?.prs).toHaveLength(1);
-        // The pass is complete: the next full scan is due 30 minutes after it ended.
-        reads.length = 0;
-        yield* TestClock.adjust(Duration.minutes(29));
-        yield* t.cycle();
-        expect(reads).toEqual([null, "1"]);
+        expect(reads).toEqual([null, "1", "2"]);
+        expect(r3.pushed?.prs).toEqual([3]);
       }).pipe(Effect.provide(layer)),
     );
   });
@@ -3315,5 +3314,143 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(refreshedPerCycle[2]).toEqual([1]);
     expect(r3.unconfirmed).toEqual([1]);
     expect(CONFIRM_PUSHED_AFTER_MS).toBe(10 * 60_000);
+  });
+
+  it("issue #259572: cold start discovers multi-page backlog and merges oldest PR numbers first even when newer PRs have earlier gateAt", async () => {
+    expect(DEFAULT_COLD_START_MAX_PAGES).toBeGreaterThanOrEqual(400);
+    const prNums = [10, 20, 30, 40, 50, 60];
+    setup(prNums);
+    // Older PRs (10, 20) were updated earliest (deepest pages in UPDATED_AT DESC) and had their gate re-run LATER
+    // than newer PRs (50, 60) — reproducing both the cold-start slice inversion and gateAt ordering bug.
+    const open = prNums.map((num, idx) => {
+      const base = pull(num, {
+        updatedAt: `2026-12-31T10:0${idx}:00Z`,
+      });
+      const revSec = String(50 - idx * 5).padStart(2, "0");
+      return {
+        ...base,
+        commits: {
+          nodes: [{
+            commit: {
+              ...base.commits.nodes[0]!.commit,
+              checkSuites: {
+                nodes: [
+                  {
+                    app: { slug: "shrincs-review-bot" },
+                    checkRuns: {
+                      nodes: [{
+                        databaseId: num * 10,
+                        name: "shrincs-gate",
+                        status: "COMPLETED",
+                        conclusion: "SUCCESS",
+                        externalId: `pr:${num}`,
+                        completedAt: `2026-12-31T12:00:${revSec}Z`,
+                      }],
+                    },
+                  },
+                  {
+                    app: { slug: "github-actions" },
+                    checkRuns: {
+                      nodes: [{
+                        databaseId: num * 10 + 1,
+                        name: "record-pr",
+                        status: "COMPLETED",
+                        conclusion: "SUCCESS",
+                        externalId: null,
+                        completedAt: null,
+                      }],
+                    },
+                  },
+                ],
+              },
+            },
+          }],
+        },
+      };
+    });
+    const reads: (string | null)[] = [];
+    const layer = makeTrainLayer(
+      cfg("live", { maxBatch: 2, fullScanPagesPerCycle: 2 }),
+      pagedGitHub(() => open, reads),
+    );
+    const { r1, r2, r3 } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const r1 = yield* t.cycle();
+        const r2 = yield* t.cycle();
+        const r3 = yield* t.cycle();
+        return { r1, r2, r3 };
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r1.pushed?.prs).toEqual([10, 20]);
+    expect(r2.pushed?.prs).toEqual([30, 40]);
+    expect(r3.pushed?.prs).toEqual([50, 60]);
+  });
+
+  it("issue #259572: coldStartMaxPages bounds cold-start GraphQL pagination against a broken cursor loop", async () => {
+    setup([1]);
+    let graphqlPages = 0;
+    const ghLayer = Layer.succeed(
+      TrainGitHub.Service,
+      TrainGitHub.Service.of({
+        graphql: ((q: string) => {
+          if (q.includes("mergeQueue")) return Effect.succeed({ repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } });
+          if (q.includes("pullRequests(")) {
+            graphqlPages++;
+            return Effect.succeed({
+              repository: { pullRequests: { nodes: [pull(1)], pageInfo: { hasNextPage: true, endCursor: `loop-${graphqlPages}` } } },
+            });
+          }
+          return Effect.succeed({ repository: { p1: pull(1) } });
+        }) as never,
+        rest: () => Effect.succeed({ check_runs: [] }) as never,
+        gitEnv: () => Effect.succeed(ENV),
+        stats: () => Effect.succeed({ spent: 0, restCalls: 0, lastRate: { remaining: 5000, resetAt: "2099-01-01T00:00:00Z" } } as never),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("dry-run", { coldStartMaxPages: 3 }), ghLayer);
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(graphqlPages).toBe(3);
+    expect(r.pushed?.prs).toEqual([1]);
+  });
+
+  it("issue #219207: formatTrainCloseComment accurately documents active lease retention and the 60-minute replacement-PR grace window", async () => {
+    setup([1]);
+    const bodies: string[] = [];
+    const ghLayer = fakeGitHubLayer(() => [pull(1)], {
+      rest: ((path: string, restOpts?: { method?: string; body?: { body?: string } }) => {
+        if (path.endsWith("/reviews") && restOpts?.body?.body) bodies.push(restOpts.body.body);
+        return {};
+      }) as unknown as (path: string) => unknown,
+    });
+    const checkLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () =>
+          Effect.succeed({
+            ok: false,
+            steps: [{ name: "validate", ok: false, code: 1, ms: 1, tail: "error reviews/REV-000001.md: schema error" }],
+          }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: checkLayer });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).not.toContain("Any active lease and reserved IDs remain intact");
+    expect(bodies[0]).toContain("60-minute replacement-PR grace window");
+    expect(bodies[0]).toContain("Reserved IDs remain bound to your lease");
   });
 });

@@ -21,7 +21,7 @@ use crate::{
         all_slot_counts, answered_duplicates, digest_task_duplicate_text, LIVE_LEASE_SQL, SlotCounts, TaskRow, UNBOUNDED, UNSOLICITED, answered_duplicate_index, answered_or_pending_task_ids, live_state,
         question_pick_embargo, single_answer_kinds, task_display_title, task_row, withheld,
     },
-    throughput::{is_schnitzel, throughput}, util::{Error, MIN, Ms, Object, Res, iso, numbers, parse_json, strings, tier_rank}, window::{is_backlogged, task_window},
+    throughput::is_schnitzel, util::{Error, MIN, Ms, Object, Res, iso, numbers, parse_json, strings, tier_rank}, window::{is_backlogged, task_window},
 };
 use indexmap::{IndexMap, IndexSet};
 use parking_lot::Mutex;
@@ -874,7 +874,6 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
     let on_probation = on_probation(ctx, &p)?;
     let conflicted = is_conflicted(ctx, &p)?;
     let lim = limits(ctx, &p, Some(on_probation))?;
-    let th = throughput(ctx, &p, false, Some(on_probation))?;
     let tier = effective_tier(ctx, &p);
     let schnitzel = is_schnitzel(ctx, p.id)?;
     let cooldown = pick_cooldown(ctx, p.id, live.now)?;
@@ -918,8 +917,8 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
     let declined = declined_tasks(ctx, p.id)?;
     let review_debt_blocks_findings = review_debt_withholds(ctx, &p, || open_review_slots_for(ctx, &p, &cap, on_probation))?;
     let mut standing = json!({
-        "authenticated": true, "login": p.login, "tier": tier, "throughput_source": th.profile.as_ref().map_or("default", |f| f.source),
-        "throughput_profile": th.profile.as_ref().map(|f| &f.name), "active_leases": active, "max_leases": js::num(lim.leases), "active_picked_leases": picked,
+        "authenticated": true, "login": p.login, "tier": tier, "throughput_source": lim.throughput.profile.as_ref().map_or("default", |f| f.source),
+        "throughput_profile": lim.throughput.profile.as_ref().map(|f| &f.name), "active_leases": active, "max_leases": js::num(lim.leases), "active_picked_leases": picked,
         "max_picked_leases": js::num(lim.max_picked_leases), "remaining_picked_leases": js::num(remaining),
         "pending_reservation": reservation.map(|(id, task, expires_at)| json!({
             "reservation_id": id, "task_id": task, "expires_at": &expires_at, "ttl_seconds": js::num(seconds_left(&expires_at, live.now)),

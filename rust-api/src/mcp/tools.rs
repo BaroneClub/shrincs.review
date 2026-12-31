@@ -10,11 +10,11 @@ use crate::{
     bugreport::OBJECT_PROTOTYPE,
     checker::{
         envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope, check_finding_record_scope_with_base}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web_with_index, enveloped_misalignment_origin, lineage_tree, synthetic_task_lineage_tree},
-        follow_ups::{check_follow_up_task_bounds, follow_up_policy, follow_up_task_bounds, normalise_text},
+        follow_ups::{check_follow_up_task_bounds, follow_up_policy, follow_up_task_bounds_for_repo, normalise_text},
         frontmatter::parse_front_matter_marked, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
         knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::{from_allowed, link_allowed}, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
         model::STRATA, pins::{PinCitationOptions, build_pin_map, pin_map, check_node_pin_citations, check_node_pin_citations_with_opts}, plain_writing::check_plain_writing,
-        pr::{BranchInfo, ParsedBranch, check_graveyard_failed_refutation_task_kind, check_graveyard_task_required, check_pr_title_and_form, check_record_task_binding_with_targets, parse_branch_full},
+        pr::{BranchInfo, ParsedBranch, check_graveyard_failed_refutation_task_kind_for_branch, check_graveyard_task_required, check_pr_title_and_form, check_record_task_binding_in_repo, parse_branch_full},
         schema::{is_witness_path, node_kind_of, validate_marked_record, validate_witness_manifest}, text::{locale_cmp, neutralize, tokens},
         validate::{check_future_dates, extract_mentioned_prior_ids, prefix_of_record_id, record_target_anchors, requires_guardrail_disclosure, requires_prior_work_citation, seq_of_record_id},
     },
@@ -305,7 +305,7 @@ fn search(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
     let kinds = normalized_kinds(a);
     let fits = |e: &Live| {
         kinds.as_ref().is_none_or(|k| k.iter().any(|k| k == e.kind)) && text(a, "baseline").is_none_or(|b| e.baseline.as_deref() == Some(b))
-            && text(a, "severity").is_none_or(|s| e.severity == Some(s)) && text(a, "state").is_none_or(|s| e.state == Some(s))
+            && text(a, "severity").is_none_or(|s| e.severity == Some(s)) && text(a, "state").is_none_or(|s| s.eq_ignore_ascii_case("any") || e.state == Some(s))
     };
     let p = page(ranked(c.scores(&words, raw).into_iter().filter(|(_, e)| fits(e)).collect()), a);
     let results: Vec<Value> = p.items.iter().map(|(score, e)| with(Object::from_iter([("score".to_owned(), (*score).into())]), brief(ctx, *e, boundary).into())).collect();
@@ -899,7 +899,7 @@ fn graph_neighbors(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
 fn list_of(ctx: &Ctx, kind: &str, a: &Object, boundary: &str, extra: impl Fn(&Live) -> bool) -> Res<Value> {
     let c = corpus(ctx)?;
     let mut items: Vec<Live> = c.entries().filter(|e| {
-        e.kind == kind && text(a, "state").is_none_or(|s| e.state == Some(s)) && text(a, "baseline").is_none_or(|b| e.baseline.as_deref() == Some(b))
+        e.kind == kind && text(a, "state").is_none_or(|s| s.eq_ignore_ascii_case("any") || e.state == Some(s)) && text(a, "baseline").is_none_or(|b| e.baseline.as_deref() == Some(b))
             && text(a, "target").is_none_or(|t| e.targets.iter().any(|x| x == t) || e.links_to(t)) && extra(e)
     }).collect();
     items.sort_by(by_newest);
@@ -917,7 +917,7 @@ fn list_tasks(ctx: &Ctx, a: &Object, boundary: &str) -> Res<Value> {
     let is = |t: &Object, k: &str, arg: &str| text(a, arg).is_none_or(|v| t[k] == v);
     let mut public: HashMap<String, Object> = HashMap::new();
     each_task_public(ctx, true, |t| {
-        if (state == "any" || t["state"] == state) && is(&t, "kind", "kind") && is(&t, "min_tier", "min_tier") && is(&t, "baseline", "baseline")
+        if (state.eq_ignore_ascii_case("any") || t["state"] == state) && is(&t, "kind", "kind") && is(&t, "min_tier", "min_tier") && is(&t, "baseline", "baseline")
             && text(a, "target").is_none_or(|x| t["targets"].as_array().is_some_and(|l| l.iter().any(|y| y == x)))
         {
             public.insert(t["id"].as_str().unwrap_or("").to_owned(), t);
@@ -1003,20 +1003,93 @@ fn coverage_for(ctx: &Ctx, target: &str, boundary: &str) -> ToolResult<Value> {
     }
     items.sort_by(by_newest);
     let reviewed: Vec<Value> = items.iter().take(50).map(|e| with(brief(ctx, *e, boundary), json!({ "task_kind": kind_of(e), "result": e.state }))).collect();
-    let about = |e: &Live| e.targets.iter().any(|t| t == target || children.iter().any(|c| *t == *c));
-    let open: Vec<Live> = c.entries().filter(|e| e.kind == "task" && e.state == Some("open") && about(e)).collect();
-    let open_tasks: Vec<Value> = open.iter().take(20).map(|e| {
+    let (open_tasks_total, open_tasks) = coverage_open_tasks(ctx, &c, target, &children)?;
+    Ok(json!({
+        "target": target, "current_baseline": c.baseline_current, "children": children, "by_task_kind": by_kind, "reviewed": reviewed, "reviewed_total": items.len(),
+        "open_tasks_total": open_tasks_total, "gaps_total": gaps.len() + omitted_gaps, "open_tasks": open_tasks,
+        "gaps": gaps,
+    }))
+}
+
+fn coverage_open_tasks(ctx: &Ctx, c: &Corpus, target: &str, children: &[String]) -> Res<(usize, Vec<Value>)> {
+    let mut wanted: IndexSet<&str> = IndexSet::new();
+    if !target.is_empty() {
+        wanted.insert(target);
+    }
+    wanted.extend(children.iter().map(String::as_str));
+    if wanted.is_empty() {
+        return Ok((0, vec![]));
+    }
+    let static_matching: Vec<Live> = c.entries().filter(|e| e.kind == "task" && e.targets.iter().any(|t| wanted.contains(t.as_str()))).collect();
+    let static_in_db: HashSet<String> = if static_matching.is_empty() {
+        HashSet::new()
+    } else {
+        let ids_json = js::stringify(&json!(static_matching.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()));
+        ctx.db.all::<String>("SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?))", [ids_json])?.into_iter().collect()
+    };
+    let wanted_json = js::stringify(&json!(wanted.iter().copied().collect::<Vec<_>>()));
+    let db_rows = ctx.db.all::<(String, String, String, String, crate::task_catalog::Loose)>(
+        "SELECT t.id, t.kind, t.baseline, t.min_tier, t.slots
+         FROM tasks t
+         WHERE t.base_state = 'open' AND t.id != 'unsolicited-finding'
+           AND json_valid(t.targets)
+           AND EXISTS (SELECT 1 FROM json_each(t.targets) j WHERE j.value IN (SELECT value FROM json_each(?1)))
+         ORDER BY t.priority DESC, t.id ASC",
+        [wanted_json],
+    )?;
+    let bounded_ids: Vec<&str> = db_rows.iter().filter(|(_, _, _, _, s)| s.slots() != crate::tasks::UNBOUNDED).map(|(id, _, _, _, _)| id.as_str()).collect();
+    let counts: HashMap<String, (i64, i64, i64)> = if bounded_ids.is_empty() {
+        HashSet::<String>::new().into_iter().map(|k| (k, (0, 0, 0))).collect()
+    } else {
+        let ids_json = js::stringify(&json!(bounded_ids));
+        let now_iso = ctx.now_iso();
+        ctx.db.all::<(String, i64, i64, i64)>(
+            &format!(
+                "SELECT l.task,
+                        SUM(CASE WHEN {} THEN 1 ELSE 0 END) AS a,
+                        SUM(CASE WHEN l.state = 'fulfilled' THEN 1 ELSE 0 END) AS f,
+                        SUM(CASE WHEN {} THEN 1 ELSE 0 END) AS m
+                 FROM leases l, (SELECT ?1 AS now) clock
+                 WHERE l.state IN ('active', 'fulfilled') AND l.task IN (SELECT value FROM json_each(?2))
+                 GROUP BY l.task",
+                crate::tasks::LIVE_LEASE_SQL,
+                crate::tasks::MERGED_LEASE_SQL,
+            ),
+            rusqlite::params![now_iso, ids_json],
+        )?.into_iter().map(|(t, a, f, m)| (t, (a, f, m))).collect()
+    };
+    let paused = crate::controls::paused_scopes(ctx)?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut open_all: Vec<Value> = Vec::new();
+    for (id, kind, baseline, min_tier, slots) in db_rows {
+        if paused.global || paused.kinds.contains(&kind) || paused.tasks.contains(&id) {
+            continue;
+        }
+        let (active, fulfilled, merged) = counts.get(&id).copied().unwrap_or((0, 0, 0));
+        let st = crate::tasks::live_state(ctx, &id, "open", slots.slots(), Some(crate::tasks::SlotCounts { active, fulfilled }), Some(merged))?;
+        if st != "open" || !seen.insert(id.clone()) {
+            continue;
+        }
+        open_all.push(json!({
+            "id": id,
+            "task_kind": kind,
+            "baseline": (!baseline.is_empty()).then_some(baseline),
+            "min_tier": min_tier,
+        }));
+    }
+    for e in static_matching {
+        if static_in_db.contains(e.id.as_str()) || e.state != Some("open") || !seen.insert(e.id.to_string()) {
+            continue;
+        }
         let mut v = json!({ "id": e.id });
         v.as_object_mut().unwrap().extend(e.raw("kind").map(|k| ("task_kind".to_owned(), k.to_value())));
         v["baseline"] = json!(e.baseline);
         v.as_object_mut().unwrap().extend(e.raw("min_tier").map(|k| ("min_tier".to_owned(), k.to_value())));
-        v
-    }).collect();
-    Ok(json!({
-        "target": target, "current_baseline": c.baseline_current, "children": children, "by_task_kind": by_kind, "reviewed": reviewed, "reviewed_total": items.len(),
-        "open_tasks_total": open.len(), "gaps_total": gaps.len() + omitted_gaps, "open_tasks": open_tasks,
-        "gaps": gaps,
-    }))
+        open_all.push(v);
+    }
+    let total = open_all.len();
+    open_all.truncate(20);
+    Ok((total, open_all))
 }
 
 /// The SHRINCS spec commit that an as-deployed pin implements, and its drift from the canonical one.
@@ -1722,7 +1795,21 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
         None => (None, None, vec![]),
     };
     if !on_main && kind == "graveyard" {
-        issues.extend(check_graveyard_failed_refutation_task_kind(path, &data, resolved_task_kind.as_deref()));
+        let record_tid = string("task")
+            .filter(|s| !s.is_empty())
+            .or_else(|| string("subject").filter(|s| s.starts_with("TASK-")));
+        let eff_kind = match record_tid.filter(|rt| Some(*rt) != resolved_task_id.as_deref()) {
+            Some(rt) => ctx.db.get::<String>("SELECT kind FROM tasks WHERE id = ?", [rt])?,
+            None => resolved_task_kind.clone(),
+        };
+        issues.extend(check_graveyard_failed_refutation_task_kind_for_branch(
+            branch,
+            path,
+            &data,
+            ctx.repo.as_deref(),
+            eff_kind.as_deref(),
+            false,
+        ));
     }
     if matches!(kind, "finding" | "graveyard") {
         let base_finding = (kind == "finding")
@@ -1755,8 +1842,67 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
             }
         }
     }
-    if let Some(repo) = &ctx.repo {
-        issues.extend(check_follow_up_task_bounds(path, kind, &data, &follow_up_task_bounds(&repo.tasks)));
+    {
+        let mut owned_bounds: HashMap<String, (Option<f64>, Option<f64>)> = ctx
+            .repo
+            .as_ref()
+            .map(|repo| {
+                follow_up_task_bounds_for_repo(repo)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut candidate_task_ids: IndexSet<String> = IndexSet::new();
+        if let Some(t) = string("task").filter(|s| !s.is_empty()) {
+            candidate_task_ids.insert(t.to_owned());
+        }
+        if kind == "graveyard"
+            && let Some(s) = string("subject").filter(|s| s.starts_with("TASK-"))
+        {
+            candidate_task_ids.insert(s.to_owned());
+        }
+        if let Some(tid) = resolved_task_id.as_deref().filter(|s| !s.is_empty()) {
+            candidate_task_ids.insert(tid.to_owned());
+        }
+        for tid in &candidate_task_ids {
+            let in_repo_tasks = ctx.repo.as_ref().is_some_and(|r| r.tasks.iter().any(|t| t.id() == tid));
+            if in_repo_tasks {
+                continue;
+            }
+            if let Some((depth, max_depth, min, max)) = ctx.db.get::<(i64, Option<i64>, Option<i64>, Option<i64>)>(
+                "SELECT follow_up_depth, max_follow_up_depth, follow_up_min, follow_up_max FROM tasks WHERE id = ?",
+                [tid.as_str()],
+            )? {
+                let allowed_max = crate::leases::terminal_task_follow_up_max(depth, max_depth, max)
+                    .or(max)
+                    .map(|n| n as f64);
+                let required_min = min.map(|n| n as f64);
+                if required_min.is_some() || allowed_max.is_some() {
+                    let entry = owned_bounds.entry(tid.clone()).or_insert((None, None));
+                    if entry.0.is_none() {
+                        entry.0 = required_min;
+                    }
+                    if entry.1.is_none() {
+                        entry.1 = allowed_max;
+                    }
+                }
+            }
+        }
+        if !owned_bounds.is_empty() {
+            let bounds_ref: HashMap<&str, (Option<f64>, Option<f64>)> = owned_bounds.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            let has_explicit_task = string("task").is_some_and(|s| !s.is_empty())
+                || (kind == "graveyard" && string("subject").is_some_and(|s| s.starts_with("TASK-")));
+            if !has_explicit_task && !on_main && let Some(tid) = resolved_task_id.as_deref().filter(|s| !s.is_empty()) {
+                let mut bound_data = data.clone();
+                if let Some(obj) = bound_data.as_object_mut() {
+                    obj.insert("task".into(), tid.into());
+                }
+                issues.extend(check_follow_up_task_bounds(path, kind, &bound_data, &bounds_ref));
+            } else {
+                issues.extend(check_follow_up_task_bounds(path, kind, &data, &bounds_ref));
+            }
+        }
     }
     let c = corpus(ctx)?;
     if matches!(kind, "web-digest" | "web-topic") {
@@ -1786,11 +1932,12 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
     issues.extend(check_draft_link_types(ctx, &c, path, kind, string("id").unwrap_or(""), links));
     let enforce_task_targets = ctx.policy.on(&["dispatch", "mcp_validate_draft_task_targets"]);
     let binding_targets: &[String] = if enforce_task_targets { &resolved_task_targets } else { &[] };
+    let repo_for_target_binding = ctx.repo.as_deref().filter(|r| !r.nodes.is_empty());
     if let Some(branch) = branch {
         issues.extend(check_graveyard_task_required(branch, path, &data));
         // The gate binds only newly added records. Amendments retain the original task and lease.
         if !on_main {
-            issues.extend(check_record_task_binding_with_targets(branch, path, &data, binding_targets));
+            issues.extend(check_record_task_binding_in_repo(branch, path, &data, binding_targets, repo_for_target_binding));
         }
     } else {
         if !on_main
@@ -1805,7 +1952,7 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
                 task: Some(tid.to_owned()),
                 lease: string("lease").filter(|l| l.starts_with("LSE-")).map(str::to_owned),
             };
-            issues.extend(check_record_task_binding_with_targets(&inferred, path, &data, &resolved_task_targets));
+            issues.extend(check_record_task_binding_in_repo(&inferred, path, &data, &resolved_task_targets, repo_for_target_binding));
         }
         if kind == "graveyard" {
             // #48540: When branch and task are omitted, resolve front-matter lease -> task from the public leases table

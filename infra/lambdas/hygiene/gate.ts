@@ -5,12 +5,12 @@ import { UNSOLICITED_TASK, checkPr, parseTrailers, withRenameSources, type Branc
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
 import { EXP_ID, SEQ_ID } from "../../../checker/src/ids.ts";
 import { checkFindingMissionScope } from "../../../checker/src/finding-scope.ts";
-import { checkFollowUpCap, checkFollowUpCreated } from "../../../checker/src/follow-ups.ts";
+import { checkFollowUpCap, checkFollowUpCreated, checkLeaseFollowUpTaskBounds } from "../../../checker/src/follow-ups.ts";
 import { BUG_CREDITS_PATH, checkBugCreditChanges } from "../../../checker/src/governance.ts";
 import { lintContent } from "../../../checker/src/lint-content.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
-import { TASK_KINDS, type TaskKind, type Tier } from "../../../checker/src/model.ts";
+import { TASK_KINDS, type RepoContent, type TaskKind, type Tier } from "../../../checker/src/model.ts";
 
 export type ReasonCode =
   | "ok" | "no-form" | "tier-t0" | "no-lease" | "limit-open-prs" | "lease-unverified" | "author-unverified" | "schema"
@@ -43,6 +43,8 @@ export interface LeaseVerification {
   reserved_ids?: string[];
   /** Targets of the leased task (issue #51238); empty or undefined when the task has no targets or on an older API. */
   task_targets?: string[];
+  /** Optional per-task follow-up upper bound from the Task API (e.g. 0 on terminal SQLite `LEAD-auto-*` tasks; #222637). */
+  task_follow_up_max?: number;
 }
 
 export interface Approval {
@@ -90,6 +92,9 @@ export interface GateInput {
   approvals: Approval[];
   /** Schema/link issues from `validate` on the merged tree, restricted to changed paths. */
   treeIssues: Issue[];
+  /** Optional loaded repository content or known target ID lookup for filtering dangling `task_targets` (#223131). */
+  repo?: RepoContent;
+  knownTargets?: ReadonlySet<string> | { has(id: string): boolean };
   sameRepository?: boolean;
   /** GitHub bot user ID, distinct from the App and installation IDs. */
   orchestratorBotUserId?: string;
@@ -777,14 +782,24 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     {
       branch: input.pr.branch, title: input.pr.title, body: input.pr.body, commits: input.commits, files: input.files,
       form: input.form, taskKind: input.lease.task_kind, taskSubject: input.lease.task_subject, taskTargets: input.lease.task_targets, taskKindUnverified: input.lease.status === "unreachable",
-      filesIncomplete: input.filesIncomplete, contents: input.contents,
+      filesIncomplete: input.filesIncomplete, contents: input.contents, repo: input.repo, knownTargets: input.knownTargets,
     },
     policy,
   );
+  const leaseFollowUpBoundsIssues =
+    input.lease.status === "active" || input.lease.status === "grace"
+      ? checkLeaseFollowUpTaskBounds(
+          input.contents,
+          input.files,
+          input.lease.task ?? r.branch?.task,
+          input.lease.task_follow_up_max,
+        ).filter((i) => !input.treeIssues.some((t) => t.path === i.path && t.rule === i.rule))
+      : [];
   // ADR 0016: at most `follow_ups.per_pr` follow-up questions across the PR's changed records.
   const errors = [
     ...r.issues,
     ...checkFollowUpCap(input.contents, policy),
+    ...leaseFollowUpBoundsIssues,
     ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString(), input.submittedAt),
     ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch, baseContents: input.baseContents, taskSubject: input.lease.task_subject }),
     ...bugCreditChanges(input),

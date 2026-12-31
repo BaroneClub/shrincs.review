@@ -1289,7 +1289,7 @@ impl<'a> Objects<'a> {
     /// is the published derived status (`derive_node_status`: counted object reviews and the ADR 0035 designation) for
     /// curated nodes and deliverables, and REQ-908 acceptance (`proof_accepted_at`: accepting decision, or `prover_verified`
     /// designation plus `statement_check_quorum`) for `PRF-*` proofs. Deprecated or superseded nodes are not accepted.
-    fn accepted(&self) -> Res<Vec<AcceptedObject>> {
+    fn accepted(&self, extra_task_kinds: Option<&HashMap<String, String>>) -> Res<Vec<AcceptedObject>> {
         let mut out = vec![];
         let mut add = |n: &RecordFile, event: &'static str, at: Option<String>, links: usize| {
             let authors = clean_authors(n);
@@ -1323,14 +1323,19 @@ impl<'a> Objects<'a> {
             let event = match g.str("kind") {
                 Some("null-result") => "null-result-accepted",
                 Some("failed-refutation") => {
-                    // Issue #123416: downgrade `failed-refutation` graveyard payouts to `null-result-accepted`
-                    // whenever the referenced task is resolved in `repo.tasks` and is not a `refute-attempt` task
-                    // (preserving standalone fixtures that omit `repo.tasks`).
+                    // Issues #123416 & #225725: downgrade `failed-refutation` graveyard payouts to `null-result-accepted`
+                    // whenever the referenced task is resolved in `repo.tasks` or SQLite `extra_task_kinds` and is not a
+                    // `refute-attempt` task (preserving standalone fixtures that omit both).
                     let task_id = g
                         .str("task")
                         .filter(|t| t.starts_with("TASK-"))
                         .or_else(|| g.str("subject").filter(|s| s.starts_with("TASK-")));
-                    let resolved_kind = task_id.and_then(|id| task_kind_by_id.get(id).copied());
+                    let resolved_kind = task_id.and_then(|id| {
+                        task_kind_by_id
+                            .get(id)
+                            .copied()
+                            .or_else(|| extra_task_kinds.and_then(|m| m.get(id).map(String::as_str)))
+                    });
                     if resolved_kind.is_some_and(|k| k != "refute-attempt") {
                         "null-result-accepted"
                     } else {
@@ -1596,6 +1601,18 @@ impl DailyCap {
 /// bug credits. A pure function of the repo, the derive context (designations) and the lease facts, so re-running it or
 /// rebuilding from the same inputs gives the same entries.
 pub fn object_points(repo: &RepoContent, dctx: &DeriveContext, pp: &PointsPolicy, facts: ObjectPointsFacts) -> Res<Vec<LedgerDraft>> {
+    object_points_with_task_kinds(repo, dctx, pp, facts, None)
+}
+
+/// Same as [`object_points`], additionally resolving SQLite-only `TASK-*` task kinds via `extra_task_kinds` so generated
+/// `TASK-9xxxxx` `lead-research` tasks downgrade `failed-refutation` graveyard records to `null-result-accepted` (#225725).
+pub fn object_points_with_task_kinds(
+    repo: &RepoContent,
+    dctx: &DeriveContext,
+    pp: &PointsPolicy,
+    facts: ObjectPointsFacts,
+    extra_task_kinds: Option<&HashMap<String, String>>,
+) -> Res<Vec<LedgerDraft>> {
     let sp = Strata::of(&dctx.policy)?;
     let prepared = prepared_mission_classifications(repo, &dctx.policy, pp);
     let prepared = prepared.as_deref();
@@ -1609,7 +1626,7 @@ pub fn object_points(repo: &RepoContent, dctx: &DeriveContext, pp: &PointsPolicy
         person, centipoints, event: event.into(), subject: subject.into(), policy_version: version(pp), note: note.map(str::to_owned),
     };
 
-    let accepted = objects.accepted()?;
+    let accepted = objects.accepted(extra_task_kinds)?;
     let mut class: HashMap<&str, Arc<MissionClassification>> = HashMap::new();
     for a in &accepted {
         class.insert(&a.subject, classify(&a.subject)?);

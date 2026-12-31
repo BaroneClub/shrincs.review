@@ -4,6 +4,7 @@
 // Raising a follow-up earns nothing by itself and promoted leads must carry empty `asker_credit`. ADR 0033: on import
 // each open follow-up also becomes a task for others, and the asker earns a small credit (`follow_up_credit`) only when
 // someone else's finding from that task is accepted (API settlement; not an accepted output for tiers).
+import { campaignById, type CampaignFile, type TerminalFollowUpMode } from "./campaigns.ts";
 import { envelope, newBoundary, type Envelope } from "./envelope.ts";
 import { parseFrontMatter } from "./frontmatter.ts";
 import { activeException } from "./governance.ts";
@@ -54,33 +55,129 @@ export interface AutoTaskFollowUpOptions {
   bypassDailyCapIds?: ReadonlySet<string>;
   /** Derived lead IDs excluded from auto-tasking (e.g. tasks at or beyond `max_follow_up_depth`). */
   excludeIds?: ReadonlySet<string>;
+  /** Optional repository content for target-scoped corpus screening against merged findings, graveyards, and tasks (#150029, #169998). */
+  repo?: RepoContent;
+}
+
+function buildFollowUpCorpusByTarget(repo: RepoContent, wanted: ReadonlySet<string>, p: FollowUpPolicy): Map<string, SimilarTexts> {
+  const byTarget = new Map<string, SimilarTexts>();
+  if (wanted.size === 0) return byTarget;
+  const indexRecord = (data: Record<string, unknown>, includeSubjectAndAbout: boolean, keys: readonly string[]) => {
+    const rawTargets: string[] = [];
+    if (Array.isArray(data.targets)) {
+      for (const t of data.targets) if (typeof t === "string" && t.length > 0) rawTargets.push(t);
+    }
+    if (includeSubjectAndAbout) {
+      if (typeof data.subject === "string" && data.subject.length > 0) rawTargets.push(data.subject);
+      if (Array.isArray(data.links)) {
+        for (const l of data.links) {
+          if (
+            l &&
+            typeof l === "object" &&
+            (l as { type?: unknown }).type === "about" &&
+            typeof (l as { target?: unknown }).target === "string" &&
+            (l as { target: string }).target.length > 0
+          ) {
+            rawTargets.push((l as { target: string }).target);
+          }
+        }
+      }
+    }
+    const overlap = [...new Set(rawTargets.filter((t) => wanted.has(t)))];
+    if (overlap.length === 0) return;
+    const texts: string[] = [];
+    for (const k of keys) {
+      const v = data[k];
+      if (typeof v === "string" && normaliseText(v).length > 0) texts.push(v);
+    }
+    if (texts.length === 0) return;
+    for (const target of overlap) {
+      let pool = byTarget.get(target);
+      if (!pool) {
+        pool = new SimilarTexts(p);
+        byTarget.set(target, pool);
+      }
+      for (const text of texts) pool.add(0, text);
+    }
+  };
+  for (const b of repo.findings) {
+    const redacted = b.decisions.some((d) => d.data.kind === "redaction" || d.data.outcome === "redacted");
+    if (b.withdrawal || redacted) continue;
+    indexRecord(b.finding.data as unknown as Record<string, unknown>, false, ["title", "claim"]);
+  }
+  for (const g of repo.graveyard) {
+    indexRecord(g.data as unknown as Record<string, unknown>, true, ["title", "summary", "what_was_tried"]);
+  }
+  for (const t of repo.tasks) {
+    if (t.data.retired) continue;
+    indexRecord(t.data as unknown as Record<string, unknown>, false, ["title"]);
+  }
+  return byTarget;
+}
+
+function poolMatchesText(pool: SimilarTexts, text: string): boolean {
+  let matched = false;
+  pool.forEachSimilarOwner(text, () => {
+    matched = true;
+  });
+  return matched;
 }
 
 /**
- * ADR 0033: which open follow-ups become tasks on import. Proposed (not promoted) only; dedupe by normalised question
- * (first wins); at most `auto_tasks_per_person_per_day` per first asker per UTC day unless bypassed by a campaign.
- * Deterministic over the merged tree.
+ * ADR 0033 + #150029 + #169998: which open follow-ups become tasks on import. Proposed (not promoted) only; deduped
+ * with token-Jaccard similarity against earlier accepted follow-ups (and, when `opts.repo` is provided, against merged
+ * findings, graveyard records via `targets`/`subject`/`about` links, and non-retired tasks on overlapping targets); at
+ * most `auto_tasks_per_person_per_day` per first asker per UTC day unless bypassed by a campaign.
  */
 export function autoTaskFollowUps(leads: DerivedLead[], p: FollowUpPolicy, opts?: AutoTaskFollowUpOptions): DerivedLead[] {
   if (!p.auto_task) return [];
-  const seen = new Set<string>();
+  const wanted = new Set<string>();
+  if (opts?.repo) {
+    for (const d of leads) {
+      if (d.state !== "proposed") continue;
+      if (!normaliseText(d.question) && !normaliseText(d.title)) continue;
+      for (const t of d.targets) if (t.length > 0) wanted.add(t);
+    }
+  }
+  const corpus = opts?.repo ? buildFollowUpCorpusByTarget(opts.repo, wanted, p) : undefined;
+  const accepted = new SimilarTexts(p);
   const perDay = new Map<string, number>();
   const out: DerivedLead[] = [];
   for (const d of leads) {
     if (d.state !== "proposed") continue;
     if (opts?.excludeIds?.has(d.id)) continue;
-    const key = normaliseText(d.question) || normaliseText(d.title);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
+    if (!normaliseText(d.question) && !normaliseText(d.title)) continue;
+    if (
+      corpus &&
+      d.targets.some((t) => {
+        const pool = corpus.get(t);
+        return pool !== undefined && (poolMatchesText(pool, d.question) || poolMatchesText(pool, d.title));
+      })
+    ) {
+      continue;
+    }
+    if (poolMatchesText(accepted, d.question) || poolMatchesText(accepted, d.title)) continue;
     if (!opts?.bypassDailyCapIds?.has(d.id)) {
       const day = `${d.credited[0] ?? "none"}|${d.created.slice(0, 10)}`;
       const n = perDay.get(day) ?? 0;
       if (n >= p.auto_tasks_per_person_per_day) continue;
       perDay.set(day, n + 1);
     }
+    accepted.add(0, d.question);
+    accepted.add(0, d.title);
     out.push(d);
   }
   return out;
+}
+
+/** Same as `autoTaskFollowUps`, screening proposed follow-ups against merged findings, graveyards, and tasks on overlapping targets (#150029, #169998). */
+export function autoTaskFollowUpsInRepo(
+  leads: DerivedLead[],
+  repo: RepoContent,
+  p: FollowUpPolicy,
+  opts?: Omit<AutoTaskFollowUpOptions, "repo">,
+): DerivedLead[] {
+  return autoTaskFollowUps(leads, p, { ...opts, repo });
 }
 
 export function followUpPolicy(policy: Policy): FollowUpPolicy {
@@ -626,15 +723,39 @@ export interface TaskFollowUpBounds {
   id: string;
   min?: number;
   max?: number;
+  terminalFollowUps?: TerminalFollowUpMode;
+}
+
+/** Campaign IDs whose `fan_out.terminal_follow_ups` is `"ignore_auto_task"` (accept follow_ups without spawning auto-tasks; #219399). */
+export function ignoreZeroMaxCampaignIds(campaigns: readonly CampaignFile[] | undefined): Set<string> {
+  const out = new Set<string>();
+  for (const [id, c] of campaignById(campaigns)) {
+    if (c.fan_out?.terminal_follow_ups === "ignore_auto_task") out.add(id);
+  }
+  return out;
 }
 
 /** Collect each task's `follow_up_min` / `follow_up_max` bounds so draft and gate validation share one rule. */
-export function followUpTaskBounds(tasks: readonly RecordFile<TaskFrontMatter>[]): Map<string, TaskFollowUpBounds> {
+export function followUpTaskBounds(
+  tasks: readonly RecordFile<TaskFrontMatter>[],
+  campaigns?: readonly CampaignFile[],
+): Map<string, TaskFollowUpBounds> {
+  const ignoreZeroMax = ignoreZeroMaxCampaignIds(campaigns);
   const out = new Map<string, TaskFollowUpBounds>();
   for (const t of tasks) {
     const min = typeof t.data.follow_up_min === "number" ? t.data.follow_up_min : undefined;
-    const max = typeof t.data.follow_up_max === "number" ? t.data.follow_up_max : undefined;
-    if (min !== undefined || max !== undefined) out.set(t.data.id, { id: t.data.id, min, max });
+    const rawMax = typeof t.data.follow_up_max === "number" ? t.data.follow_up_max : undefined;
+    const isIgnoreCampaign = typeof t.data.campaign === "string" && ignoreZeroMax.has(t.data.campaign);
+    const max = rawMax === 0 && isIgnoreCampaign ? undefined : rawMax;
+    const terminalFollowUps: TerminalFollowUpMode | undefined = isIgnoreCampaign ? "ignore_auto_task" : undefined;
+    if (min !== undefined || max !== undefined || terminalFollowUps !== undefined) {
+      out.set(t.data.id, {
+        id: t.data.id,
+        ...(min !== undefined ? { min } : {}),
+        ...(max !== undefined ? { max } : {}),
+        ...(terminalFollowUps !== undefined ? { terminalFollowUps } : {}),
+      });
+    }
   }
   return out;
 }
@@ -684,7 +805,7 @@ export function checkFollowUpTaskBounds(
   if (!b) return [];
   const count = Array.isArray(data.follow_ups) ? data.follow_ups.length : 0;
   const out: Issue[] = [];
-  if (b.max !== undefined && count > b.max) {
+  if (b.max !== undefined && !(b.max === 0 && b.terminalFollowUps === "ignore_auto_task") && count > b.max) {
     out.push(err(path, "follow-up.max", `follow_ups: task ${b.id} allows at most ${b.max} follow-ups (has ${count})`));
   }
   const exemptMin =
@@ -750,6 +871,7 @@ export function validateFollowUps(
         repo.governance?.throughput ?? null,
         repo.governance?.exceptions ?? null,
         repo.governance?.maintainers ?? null,
+        repo.campaigns?.map((c) => [c.data?.id ?? null, c.data?.fan_out?.terminal_follow_ups ?? null]) ?? null,
         tiers ? [...tiers.entries()] : null,
       ])
     : "";
@@ -790,7 +912,7 @@ export function validateFollowUps(
   }
 
   // Per-task bounded follow-up counts (`follow_up_min` / `follow_up_max`) for campaign & fan-out tasks.
-  const boundedTasks = followUpTaskBounds(repo.tasks);
+  const boundedTasks = followUpTaskBounds(repo.tasks, repo.campaigns);
   if (boundedTasks.size > 0) {
     for (const b of repo.findings) {
       const redacted = b.decisions.some((d) => d.data.kind === "redaction" || d.data.outcome === "redacted");
@@ -1004,6 +1126,46 @@ export function checkFollowUpCap(contents: Record<string, string>, policy: Polic
     }
   }
   return n > p.per_pr ? [err("files", "follow-up.cap-pr", `a PR may carry at most ${p.per_pr} follow-ups (has ${n})`)] : [];
+}
+
+/**
+ * Enforce a leased SQLite task's `follow_up_max` bound (e.g. `0` on terminal `LEAD-auto-*` tasks; #222637) on PR
+ * deliverables via `checkFollowUpTaskBounds`, when the task is not already bounded in `repo.tasks`.
+ */
+export function checkLeaseFollowUpTaskBounds(
+  contents: Record<string, string>,
+  files: readonly { path: string; status?: string }[],
+  taskId: string | undefined,
+  taskFollowUpMax: number | undefined,
+): Issue[] {
+  if (!taskId || typeof taskFollowUpMax !== "number" || !Number.isInteger(taskFollowUpMax) || taskFollowUpMax < 0) return [];
+  const bounds = new Map<string, TaskFollowUpBounds>([[taskId, { id: taskId, max: taskFollowUpMax }]]);
+  const out: Issue[] = [];
+  for (const f of files) {
+    if (f.status === "removed") continue;
+    const kind: RecordKind | undefined = /^findings\/FND-[^/]+\/finding\.md$/.test(f.path)
+      ? "finding"
+      : /^graveyard\/GRV-[^/]+\.md$/.test(f.path)
+        ? "graveyard"
+        : /^findings\/coverage\/COV-[^/]+\.md$/.test(f.path)
+          ? "coverage"
+          : undefined;
+    if (!kind) continue;
+    const text = contents[f.path];
+    if (text === undefined) continue;
+    let data: Record<string, unknown>;
+    try {
+      data = parseFrontMatter(text, f.path).data;
+    } catch {
+      continue;
+    }
+    const hasExplicitTask =
+      typeof data.task === "string" ||
+      (kind === "graveyard" && typeof data.subject === "string" && data.subject.startsWith("TASK-"));
+    const effectiveData = hasExplicitTask ? data : { ...data, task: taskId };
+    out.push(...checkFollowUpTaskBounds(f.path, kind, effectiveData, bounds));
+  }
+  return out;
 }
 
 /** Rules whose findings depend on the whole tree, so the gate keeps them even on paths the PR did not change. */
@@ -1855,7 +2017,7 @@ export function validateFollowUpsIncremental(
     });
   }
 
-  const boundedTasks = followUpTaskBounds(repo.tasks);
+  const boundedTasks = followUpTaskBounds(repo.tasks, repo.campaigns);
   if (boundedTasks.size > 0) {
     for (const b of repo.findings) {
       if (!onlyPaths.has(b.finding.path)) continue;

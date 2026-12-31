@@ -711,6 +711,244 @@ pub struct EligibilityPreload {
     peer_reviewed: OnceCell<Vec<String>>,
 }
 
+/// Memoized set of existing, non-withdrawn, non-rejected/non-deprecated answering record IDs (`FND-*`, `GRV-*`, `COV-*`)
+/// on `main`, used to verify `already-reported` duplicate citations in O(1) (#248248).
+struct ValidPriorRecords {
+    valid: HashSet<Id>,
+    invalid: HashSet<Id>,
+}
+impl ValidPriorRecords {
+    fn of(repo: &RepoContent) -> ValidPriorRecords {
+        let mut valid = HashSet::with_capacity(repo.findings.len() + repo.graveyard.len() + repo.coverage.len());
+        let mut invalid = HashSet::new();
+        let is_rejecting_decision = |d: &RecordFile| {
+            [d.str("verdict"), d.str("outcome"), d.str("state")]
+                .into_iter()
+                .flatten()
+                .any(|s| matches!(s, "refuted" | "rejected" | "withdrawn" | "invalid"))
+        };
+        let mut rejected_subjects: HashSet<&str> = HashSet::new();
+        for d in &repo.decisions {
+            if is_rejecting_decision(d)
+                && let Some(sub) = d.str("subject")
+            {
+                rejected_subjects.insert(sub);
+            }
+        }
+        for b in &repo.findings {
+            let id = b.finding.id();
+            if id.is_empty() {
+                continue;
+            }
+            let rejected_by_dec = b.decisions.last().is_some_and(|d| is_rejecting_decision(d)) || rejected_subjects.contains(id);
+            let bad_status = matches!(b.finding.str("status"), Some("rejected" | "refuted" | "withdrawn" | "deprecated"));
+            if b.withdrawal.is_none() && !rejected_by_dec && !bad_status {
+                valid.insert(id.into());
+            } else {
+                invalid.insert(id.into());
+            }
+        }
+        for g in &repo.graveyard {
+            let id = g.id();
+            if id.is_empty() {
+                continue;
+            }
+            let bad = g.str("status") == Some("deprecated")
+                || js::truthy(g.get("deprecated"))
+                || crate::checker::derive::is_amnesty_promoted_graveyard(g)
+                || rejected_subjects.contains(id);
+            if !bad {
+                valid.insert(id.into());
+            } else {
+                invalid.insert(id.into());
+            }
+        }
+        for c in &repo.coverage {
+            let id = c.id();
+            if id.is_empty() {
+                continue;
+            }
+            if g_or_cov_bad(c, &rejected_subjects) {
+                invalid.insert(id.into());
+            } else {
+                valid.insert(id.into());
+            }
+        }
+        ValidPriorRecords { valid, invalid }
+    }
+}
+
+fn g_or_cov_bad(r: &RecordFile, rejected_subjects: &HashSet<&str>) -> bool {
+    matches!(r.str("status"), Some("deprecated" | "rejected" | "refuted" | "withdrawn"))
+        || js::truthy(r.get("deprecated"))
+        || rejected_subjects.contains(r.id())
+}
+
+fn prior_record_id_regex() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)(?:(?:FND|GRV)-[0-9]{6,}|COV-(?:LSE-)?[0-9]{6,})(?-u:\b)").unwrap());
+    &RE
+}
+
+/// True when `id` names an existing, non-withdrawn, non-rejected answering record (`FND-*`, `GRV-*`, or `COV-*`) in
+/// `ctx.repo` that has not been refuted/rejected by an applied automatic designation (#248248).
+pub(crate) fn is_valid_prior_record_id(ctx: &Ctx, id: &str) -> Res<bool> {
+    let Some(repo) = ctx.repo.as_deref() else {
+        return Ok(false);
+    };
+    let idx = repo.memo.get(|| ValidPriorRecords::of(repo));
+    if !idx.valid.contains(id) {
+        return Ok(false);
+    }
+    if let Some((verdict, effect)) = ctx.db.get::<(String, String)>(
+        "SELECT verdict, effect FROM designations WHERE object = ? LIMIT 1",
+        [id],
+    )? && effect == "applied"
+        && matches!(verdict.as_str(), "refuted" | "rejected")
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn is_known_invalid_prior_record_id(ctx: &Ctx, id: &str) -> Res<bool> {
+    if let Some(repo) = ctx.repo.as_deref() {
+        let idx = repo.memo.get(|| ValidPriorRecords::of(repo));
+        if idx.invalid.contains(id) {
+            return Ok(true);
+        }
+    }
+    if let Some((verdict, effect)) = ctx.db.get::<(String, String)>(
+        "SELECT verdict, effect FROM designations WHERE object = ? LIMIT 1",
+        [id],
+    )? && effect == "applied"
+        && matches!(verdict.as_str(), "refuted" | "rejected")
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Given `(lease_id, task_id, holder)` rows of `already-reported` releases, return the subset of `lease_id`s backed
+/// by a verified citation (#248248):
+/// - `prior_record_ids` recorded in the `lease.release` audit entry with at least one `is_valid_prior_record_id`, OR
+/// - a note on the lease mentioning at least one `is_valid_prior_record_id`, OR
+/// - an open `prior-work` report by `holder` on `lease_id` or `task_id` with a non-`/tasks/` URL (not naming a
+///   known-withdrawn/rejected record).
+///
+/// When `dispatch.deprioritize_already_reported` is off (e.g. legacy replay fixtures), all candidates are retained.
+pub(crate) fn filter_cited_already_reported_leases(
+    ctx: &Ctx,
+    candidates: &[(String, String, i64)],
+) -> Res<HashSet<String>> {
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    if !ctx.policy.on(&["dispatch", "deprioritize_already_reported"]) {
+        return Ok(candidates.iter().map(|(l, _, _)| l.clone()).collect());
+    }
+    let mut cited: HashSet<String> = HashSet::new();
+    let lease_ids_json = js::stringify(&json!(candidates.iter().map(|(l, _, _)| l.as_str()).collect::<Vec<_>>()));
+
+    // 1. Explicit `prior_record_ids` recorded on `lease.release`.
+    let audit_rows = ctx.db.all::<(String, Option<String>)>(
+        "SELECT object, json_extract(data, '$.prior_record_ids')
+         FROM audit
+         WHERE op = 'lease.release' AND object IN (SELECT value FROM json_each(?))",
+        [&lease_ids_json],
+    )?;
+    for (lease_id, raw_ids) in audit_rows {
+        if cited.contains(&lease_id) {
+            continue;
+        }
+        if let Some(raw) = raw_ids
+            && let Some(arr) = js::parse(&raw).and_then(|v| v.as_array().cloned())
+        {
+            for v in arr {
+                if let Some(rid) = v.as_str()
+                    && is_valid_prior_record_id(ctx, rid)?
+                {
+                    cited.insert(lease_id);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Lease notes citing an existing non-rejected `FND-*`, `GRV-*`, or `COV-*` record on `main`.
+    let remaining_leases: Vec<&str> = candidates
+        .iter()
+        .map(|(l, _, _)| l.as_str())
+        .filter(|l| !cited.contains(*l))
+        .collect();
+    if !remaining_leases.is_empty() {
+        let rem_json = js::stringify(&json!(remaining_leases));
+        let notes = ctx.db.all::<(String, String)>(
+            "SELECT lease, content FROM notes WHERE lease IN (SELECT value FROM json_each(?))",
+            [&rem_json],
+        )?;
+        let re = prior_record_id_regex();
+        for (lease_id, content) in notes {
+            if cited.contains(&lease_id) {
+                continue;
+            }
+            for m in re.find_iter(&content) {
+                if is_valid_prior_record_id(ctx, m.as_str())? {
+                    cited.insert(lease_id);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Valid open `prior-work` reports filed by the lease holder on the lease or task (excluding `/tasks/` URLs).
+    let still_uncited: Vec<&(String, String, i64)> = candidates.iter().filter(|(l, _, _)| !cited.contains(l)).collect();
+    if !still_uncited.is_empty() {
+        let mut objects: Vec<&str> = Vec::with_capacity(still_uncited.len() * 2);
+        for (l, t, _) in &still_uncited {
+            objects.push(l.as_str());
+            objects.push(t.as_str());
+        }
+        objects.sort_unstable();
+        objects.dedup();
+        let obj_json = js::stringify(&json!(objects));
+        let reports = ctx.db.all::<(String, i64, Option<String>)>(
+            "SELECT object, reporter, url FROM reports
+             WHERE kind = 'prior-work' AND state = 'open' AND object IN (SELECT value FROM json_each(?))",
+            [&obj_json],
+        )?;
+        let re = prior_record_id_regex();
+        let mut valid_report_keys: HashSet<(String, i64)> = HashSet::new();
+        for (object, reporter, url) in reports {
+            let Some(u) = url.as_deref().map(js::trim).filter(|u| !u.is_empty()) else {
+                continue;
+            };
+            if crate::ops_community::is_prior_work_task_url(ctx, u) {
+                continue;
+            }
+            let url_ids: Vec<&str> = re.find_iter(u).map(|m| m.as_str()).collect();
+            let mut bad_cited = false;
+            for rid in &url_ids {
+                if is_known_invalid_prior_record_id(ctx, rid)? {
+                    bad_cited = true;
+                    break;
+                }
+            }
+            if !bad_cited {
+                valid_report_keys.insert((object, reporter));
+            }
+        }
+        for (lease_id, task_id, holder) in still_uncited {
+            if valid_report_keys.contains(&(lease_id.clone(), *holder))
+                || valid_report_keys.contains(&(task_id.clone(), *holder))
+            {
+                cited.insert(lease_id.clone());
+            }
+        }
+    }
+
+    Ok(cited)
+}
+
 /// Where in `repo.findings` the first one with an ID is.
 struct FindingAt(HashMap<Id, usize>);
 impl FindingAt {
@@ -1298,19 +1536,32 @@ fn leases_of_offered(ctx: &Ctx, agents: bool) -> Res<HashMap<String, OnTask>> {
     let backlog = if task_window(ctx).enabled { "AND t.backlog = 0" } else { "" };
     let agent = if agents { "l.agent" } else { "NULL" };
     let mut out: HashMap<String, OnTask> = HashMap::new();
-    let rows = ctx.db.all::<(String, i64, i64, i64, String, Option<String>)>(&format!(
-        "SELECT l.task, l.state = 'active', l.state = 'fulfilled', (l.state = 'released' AND l.release_reason = 'already-reported'),
+    let rows = ctx.db.all::<(String, String, i64, i64, i64, i64, String, Option<String>)>(&format!(
+        "SELECT l.id, l.task, l.holder, l.state = 'active', l.state = 'fulfilled', (l.state = 'released' AND l.release_reason = 'already-reported'),
           CASE WHEN l.kind IN ('object-review', 'statement-check') THEN COALESCE(l.ended_at, l.issued_at) ELSE '' END,
           CASE WHEN l.state IN ('active', 'fulfilled') THEN {agent} END
          FROM {offered} CROSS JOIN leases l ON l.task = t.id WHERE t.base_state = 'open' {backlog} AND t.available_at <= ? AND t.id != ?"
     ), params![ctx.now_iso(), UNSOLICITED])?;
-    for (task, active, fulfilled, already_reported, reviewed, agent) in rows {
-        let on = out.entry(task).or_default();
+    let mut ar_candidates: Vec<(String, String, i64)> = Vec::new();
+    for (lease_id, task, holder, active, fulfilled, already_reported, reviewed, agent) in rows {
+        let on = out.entry(task.clone()).or_default();
         on.counts.active += active;
         on.counts.fulfilled += fulfilled;
-        on.already_reported += already_reported;
+        if already_reported != 0 {
+            ar_candidates.push((lease_id, task, holder));
+        }
         on.last_review = on.last_review.take().max(Some(reviewed).filter(|r| !r.is_empty()));
         on.agents.extend(agent);
+    }
+    if !ar_candidates.is_empty() {
+        let cited = filter_cited_already_reported_leases(ctx, &ar_candidates)?;
+        for (lease_id, task, _) in ar_candidates {
+            if cited.contains(&lease_id)
+                && let Some(on) = out.get_mut(&task)
+            {
+                on.already_reported += 1;
+            }
+        }
     }
     Ok(out)
 }
@@ -1812,7 +2063,9 @@ pub const MAX_CLOSED_PR_REPLACEMENTS: i64 = 2;
 ///
 /// Releases caused by PR-author mismatch (`pr_author_mismatch`) or bogus/404 orphan PRs do NOT receive grace.
 pub fn in_no_progress_grace(ctx: &Ctx, l: &LeaseRow, now: Ms) -> Res<bool> {
-    if l.state != "released" || l.release_reason.as_deref() != Some("no-progress") || !in_grace(ctx, l, now) {
+    let now_iso = iso(now);
+    let within_window = in_grace(ctx, l, now) || (now_iso < l.expires_at && now_iso < l.hard_deadline);
+    if l.state != "released" || l.release_reason.as_deref() != Some("no-progress") || !within_window {
         return Ok(false);
     }
     let Some((stuck, closed_unmerged)) = ctx.db.get::<(i64, i64)>(
@@ -2686,19 +2939,37 @@ fn prior_duplicate_reports(ctx: &Ctx, t: &TaskRow, boundary: &str) -> Res<Option
         "SELECT at FROM audit WHERE object = ? AND op = 'task.state' AND reason = 'answer-reverted' ORDER BY seq DESC LIMIT 1",
         [&t.id],
     )?.unwrap_or_default();
-    let (ar_leases, ar_holders) = ctx.db.get::<(i64, i64)>(
-        "SELECT COUNT(*), COUNT(DISTINCT holder) FROM leases
+    let ar_rows = ctx.db.all::<(String, i64)>(
+        "SELECT id, holder FROM leases
          WHERE task = ? AND state = 'released' AND release_reason = 'already-reported' AND COALESCE(ended_at, '') > ?",
         [&t.id, &reopened],
-    )?.unwrap_or((0, 0));
-    let reports = ctx.db.all::<(String, String, i64, Option<String>, Option<String>, String)>(
+    )?;
+    let ar_candidates: Vec<(String, String, i64)> = ar_rows.iter().map(|(id, h)| (id.clone(), t.id.clone(), *h)).collect();
+    let cited_ar = filter_cited_already_reported_leases(ctx, &ar_candidates)?;
+    let mut ar_leases: i64 = 0;
+    let mut distinct_holders: HashSet<i64> = HashSet::new();
+    for (id, holder) in ar_rows {
+        if cited_ar.contains(&id) {
+            ar_leases += 1;
+            distinct_holders.insert(holder);
+        }
+    }
+    let ar_holders = distinct_holders.len() as i64;
+    let raw_reports = ctx.db.all::<(String, String, i64, Option<String>, Option<String>, String)>(
         "SELECT r.id, r.object, r.reporter, r.url, r.note, r.at FROM reports r
          WHERE r.kind = 'prior-work' AND r.state = 'open'
            AND (r.object = ?1 OR r.object IN (SELECT id FROM leases WHERE task = ?1))
            AND r.at > ?2
-         ORDER BY r.at DESC, r.id DESC LIMIT 5",
+         ORDER BY r.at DESC, r.id DESC LIMIT 10",
         [&t.id, &reopened],
     )?;
+    let reports: Vec<_> = raw_reports
+        .into_iter()
+        .filter(|(_, _, _, url, _, _)| {
+            url.as_deref().is_none_or(|u| !crate::ops_community::is_prior_work_task_url(ctx, u))
+        })
+        .take(5)
+        .collect();
     if ar_leases == 0 && reports.is_empty() {
         return Ok(None);
     }
@@ -3052,6 +3323,18 @@ pub fn warm_work_packet_caches(ctx: &Ctx) {
     }
 }
 
+/// Effective terminal `0` follow-up cap for a SQLite task row (`Some(0)` when follow-ups are forbidden by
+/// `follow_up_max == Some(0)` or `max_follow_up_depth.is_some_and(|m| follow_up_depth >= m)`), or `None` otherwise (#222637).
+pub(crate) fn terminal_task_follow_up_max(
+    follow_up_depth: i64,
+    max_follow_up_depth: Option<i64>,
+    follow_up_max: Option<i64>,
+) -> Option<i64> {
+    let terminal = max_follow_up_depth.is_some_and(|m| follow_up_depth >= m);
+    let allowed_max = if terminal && follow_up_max.is_none() { Some(0) } else { follow_up_max };
+    allowed_max.filter(|&m| m == 0)
+}
+
 /// The follow-ups a campaign task asks for or forbids. None for a task without such rules.
 fn follow_up_contract(t: &TaskRow) -> Option<Value> {
     let (depth, max_depth, min, max) = (t.follow_up_depth, t.max_follow_up_depth, t.follow_up_min, t.follow_up_max);
@@ -3059,7 +3342,7 @@ fn follow_up_contract(t: &TaskRow) -> Option<Value> {
         return None;
     }
     let terminal = max_depth.is_some_and(|m| depth >= m);
-    let allowed_max = if terminal && max.is_none() { Some(0) } else { max };
+    let allowed_max = terminal_task_follow_up_max(depth, max_depth, max).or(max);
     let instruction = if let Some(m) = max_depth.filter(|_| terminal) {
         format!("Terminal follow-up task (depth {depth} of {m}). Answer the question thoroughly and do NOT add further follow_ups; no additional follow-up tasks will be spawned.")
     } else if let Some(n) = min.filter(|n| *n > 0) {
@@ -3520,6 +3803,29 @@ pub fn release(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &str
         )? {
             return bad_input("submitted-without-pr".into());
         }
+        let prior_record_ids: Option<Vec<String>> = match body.get("prior_record_ids") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) => {
+                if arr.is_empty() || arr.len() > 20 {
+                    return bad_input("prior_record_ids must contain 1..=20 record IDs".into());
+                }
+                let mut verified = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(raw_id) = item.as_str().map(js::trim).filter(|s| !s.is_empty()) else {
+                        return bad_input("prior_record_ids entries must be non-empty strings".into());
+                    };
+                    let re = prior_record_id_regex();
+                    if re.find(raw_id).is_none_or(|m| m.as_str() != raw_id) || !is_valid_prior_record_id(ctx, raw_id)? {
+                        return bad_input(format!("prior_record_ids: unknown or rejected record {raw_id}"));
+                    }
+                    if !verified.iter().any(|x| x == raw_id) {
+                        verified.push(raw_id.to_owned());
+                    }
+                }
+                Some(verified)
+            }
+            Some(_) => return bad_input("prior_record_ids must be an array of record IDs".into()),
+        };
         let inline_note = match inline_release_note_body(body)? {
             Some(note_body) => Some(record_note_in_tx(ctx, person, &l, "outcome", &note_body, request_id)?),
             None => None,
@@ -3527,9 +3833,13 @@ pub fn release(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &str
         let now = ctx.now();
         let now_iso = iso(now);
         ctx.db.run("UPDATE leases SET state = 'released', release_reason = ?, ended_at = ? WHERE id = ?", [reason, &now_iso, &l.id])?;
+        let mut audit_data = json!({ "ended_at": now_iso, "release_reason": reason });
+        if let Some(ref ids) = prior_record_ids {
+            audit_data["prior_record_ids"] = json!(ids);
+        }
         append_audit(ctx, AuditInput {
             at: now_iso.clone(), actor: actor_of(person), op: "lease.release", object: l.id.clone(), prior_state: Some("active".into()), new_state: Some("released".into()),
-            reason: Some(reason.into()), request_id: request_id.into(), data: json!({ "ended_at": now_iso, "release_reason": reason }),
+            reason: Some(reason.into()), request_id: request_id.into(), data: audit_data,
         })?;
         let mut out = Object::new();
         if let Some(note) = inline_note {

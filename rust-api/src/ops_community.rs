@@ -20,6 +20,87 @@ fn is_object_id(s: &str) -> bool {
     })
 }
 
+/// True when `raw_url` points to a `/tasks/` page on `shrincs.review` (or `ctx.config.site_origin`) or to a repo
+/// `tasks/` file on GitHub (`github.com` / `raw.githubusercontent.com`), which is self-referential and invalid as a
+/// `prior-work` citation (#248248).
+pub(crate) fn is_prior_work_task_url(ctx: &Ctx, raw_url: &str) -> bool {
+    let trimmed = js::trim(raw_url);
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| {
+            let lower = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
+            if lower.starts_with("https://") {
+                Some(&trimmed[8..])
+            } else if lower.starts_with("http://") {
+                Some(&trimmed[7..])
+            } else {
+                None
+            }
+        })
+    else {
+        return false;
+    };
+    let (authority, path_and_more) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let raw_path = path_and_more.split(['?', '#']).next().unwrap_or("/");
+    let decoded = js::decode_uri_component(raw_path).unwrap_or_else(|| raw_path.to_owned());
+    let mut norm_path = String::with_capacity(decoded.len() + 1);
+    let mut prev_slash = false;
+    for ch in decoded.chars() {
+        let c = if ch == '\\' { '/' } else { ch.to_ascii_lowercase() };
+        if c == '/' {
+            if !prev_slash {
+                norm_path.push('/');
+            }
+            prev_slash = true;
+        } else {
+            norm_path.push(c);
+            prev_slash = false;
+        }
+    }
+    if norm_path.contains("/tasks/task-") {
+        return true;
+    }
+    let site_host = ctx
+        .config
+        .site_origin
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_site_host = host == "shrincs.review"
+        || host.ends_with(".shrincs.review")
+        || (!site_host.is_empty() && (host == site_host || host == format!("www.{site_host}")));
+    if is_site_host && (norm_path == "/tasks" || norm_path.starts_with("/tasks/")) {
+        return true;
+    }
+    let repo_prefix = format!("/{}/", ctx.config.content_repo.to_ascii_lowercase());
+    if matches!(host.as_str(), "github.com" | "www.github.com" | "raw.githubusercontent.com")
+        && let Some(sub) = norm_path.strip_prefix(&repo_prefix)
+    {
+        // Reject `blob/<ref>/tasks/...`, `tree/<ref>/tasks/...`, `raw/<ref>/tasks/...`, `<ref>/tasks/...`,
+        // or `.../refs/heads/<ref>/tasks/...`, while keeping `/pull/...`, `/issues/...`, `/findings/...`, `/graveyard/...`.
+        if !sub.starts_with("pull/") && !sub.starts_with("issues/") && !sub.starts_with("discussions/") {
+            if sub == "tasks" || sub.starts_with("tasks/") || sub.contains("/tasks/") || sub.ends_with("/tasks") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// POST /api/v1/reports/*. `kind` is "prior-work" or "content-concern" (REQ-556, REQ-573).
 pub fn report(ctx: &Ctx, person: i64, kind: &str, body: &Object, request_id: &str) -> Res<Value> {
     // protocol.txt 5.7 sends "lease_id" and 9.3 sends "object_id"; "object" is the original name. All are accepted.
@@ -30,8 +111,13 @@ pub fn report(ctx: &Ctx, person: i64, kind: &str, body: &Object, request_id: &st
     if url.is_some_and(|u| !is_url(u)) {
         return invalid("url must be a valid http(s) URL (<= 500 chars)");
     }
-    if kind == "prior-work" && url.is_none() {
-        return invalid("url required");
+    if kind == "prior-work" {
+        let Some(u) = url else {
+            return invalid("url required");
+        };
+        if is_prior_work_task_url(ctx, u) {
+            return invalid("invalid_url: prior-work url must cite an answering record or external prior art, not a /tasks/ task URL");
+        }
     }
     // protocol.txt 9.3 names the free text "reason"; "note" is the original name. Both are accepted.
     let note = aliased(body, &["note", "reason"])?.and_then(Value::as_str).map(|t| js::slice(t, 0, 3000));

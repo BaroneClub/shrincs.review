@@ -3,9 +3,10 @@
 // REQ-771 (file sizes), REQ-701/753/755 (platform and approval-gated paths), REQ-1218 (notification lint).
 import { parseFrontMatter } from "./frontmatter.ts";
 import { matchAny, matchGlob } from "./glob.ts";
+import { indexRepo } from "./graph.ts";
 import { err, type Issue } from "./issues.ts";
 import { lintNotifications } from "./lint-notify.ts";
-import { FINDING_TYPES, TASK_KINDS, VERDICTS, type TaskKind } from "./model.ts";
+import { FINDING_TYPES, TASK_KINDS, VERDICTS, type RepoContent, type TaskKind } from "./model.ts";
 import type { Policy } from "./policy.ts";
 import { validateWitnessManifest, WITNESS_PATH_RE } from "./schema.ts";
 
@@ -535,6 +536,12 @@ export interface PrInput {
   validPins?: ReadonlySet<string>;
   /** Optional known evidence file paths on the merged tree, used to verify `witness.json` `entry` paths. */
   evidenceFiles?: readonly string[];
+  /** Optional loaded repository content, used to filter dangling `taskTargets` (#223131) and resolve `repo.tasks` kinds (#225725). */
+  repo?: RepoContent;
+  /** Optional known target ID lookup, used to filter dangling `taskTargets` without loading a full `RepoContent` (#223131). */
+  knownTargets?: ReadonlySet<string> | { has(id: string): boolean };
+  /** Optional task-kind lookup (`TASK-*` -> `TaskKind`) from `repo.tasks` or SQLite (#225725). */
+  taskKindById?: ReadonlyMap<string, TaskKind>;
 }
 
 const GENERATED_TASK_RE = /^TASK-9\d{5,}$/;
@@ -620,12 +627,36 @@ export function checkRecordTaskBinding(
   branch: BranchInfo | undefined,
   files: PrFile[],
   contents: Record<string, string> | undefined,
-  opts: { taskTargets?: readonly string[] } = {},
+  opts: {
+    taskTargets?: readonly string[];
+    repo?: RepoContent;
+    knownTargets?: ReadonlySet<string> | { has(id: string): boolean };
+  } = {},
 ): Issue[] {
   if (!branch?.task || !contents) return [];
+  const known = opts.knownTargets ?? (opts.repo ? indexRepo(opts.repo).nodes : undefined);
+  let addedIds: Set<string> | undefined;
+  if (known && opts.taskTargets && opts.taskTargets.length > 0) {
+    addedIds = new Set<string>();
+    for (const f of files) {
+      if (f.status === "removed" || !f.path.endsWith(".md")) continue;
+      const t = contents[f.path];
+      if (t === undefined) continue;
+      try {
+        const id = parseFrontMatter(t, f.path).data.id;
+        if (typeof id === "string" && id.length > 0) addedIds.add(id);
+      } catch {
+        // ignore malformed front matter here
+      }
+    }
+  }
   const taskTargets =
     branch.task !== UNSOLICITED_TASK && opts.taskTargets && opts.taskTargets.length > 0
-      ? new Set(opts.taskTargets.filter((t) => typeof t === "string" && t.length > 0))
+      ? new Set(
+          opts.taskTargets.filter(
+            (t) => typeof t === "string" && t.length > 0 && (!known || known.has(t) || addedIds?.has(t) === true),
+          ),
+        )
       : undefined;
   const out: Issue[] = [];
   for (const f of files) {
@@ -746,19 +777,36 @@ export function checkWitnessManifests(
 }
 
 /**
- * Issue #123416: new graveyard records with `kind: failed-refutation` are only allowed for `refute-attempt` tasks
- * (closing the payout loophole where a `lead-research` null-result claimed `failed-refutation` at 250 cp / 1000 cap).
+ * Issues #123416 & #225725: new graveyard records with `kind: failed-refutation` are only allowed for `refute-attempt`
+ * tasks (closing the payout loophole where a `lead-research` null-result claimed `failed-refutation` at 250 cp / 1000 cap).
+ * Resolves the record's task from `opts.taskKindById` (or `opts.repo.tasks`) when available, falling back to `taskKind`
+ * (from lease verification or presubmit) when `!opts.taskKindUnverified` and the record's task matches the PR branch's task.
  */
 export function checkGraveyardFailedRefutationTaskKind(
   branch: BranchInfo | undefined,
   files: PrFile[],
   contents: Record<string, string> | undefined,
   taskKind: TaskKind | undefined,
+  opts: {
+    repo?: RepoContent;
+    taskKindById?: ReadonlyMap<string, TaskKind>;
+    taskKindUnverified?: boolean;
+  } = {},
 ): Issue[] {
-  if (!contents || !taskKind || taskKind === "refute-attempt" || branch?.kind === "maintainer") return [];
+  if (!contents || branch?.kind === "maintainer") return [];
+  let repoTaskKinds = opts.taskKindById;
+  if (!repoTaskKinds && opts.repo) {
+    const m = new Map<string, TaskKind>();
+    for (const t of opts.repo.tasks) {
+      if (typeof t.data.id === "string" && typeof t.data.kind === "string") m.set(t.data.id, t.data.kind);
+    }
+    repoTaskKinds = m;
+  }
+  const fallbackKind = opts.taskKindUnverified ? undefined : taskKind;
+  if (!repoTaskKinds && (!fallbackKind || fallbackKind === "refute-attempt")) return [];
   const out: Issue[] = [];
   for (const f of files) {
-    if (f.status !== "added" || !/^graveyard\/GRV-[^/]+\.md$/.test(f.path)) continue;
+    if ((f.status !== "added" && f.status !== "renamed") || !/^graveyard\/GRV-[^/]+\.md$/.test(f.path)) continue;
     const text = contents[f.path];
     if (text === undefined) continue;
     let data: Record<string, unknown>;
@@ -767,12 +815,22 @@ export function checkGraveyardFailedRefutationTaskKind(
     } catch {
       continue;
     }
-    if (data.kind === "failed-refutation") {
+    if (data.kind !== "failed-refutation") continue;
+    const recordTask =
+      typeof data.task === "string" && data.task.length > 0
+        ? data.task
+        : typeof data.subject === "string" && data.subject.startsWith("TASK-")
+          ? data.subject
+          : undefined;
+    const fromRepo = recordTask ? repoTaskKinds?.get(recordTask) : undefined;
+    const canFallback = !branch?.task || !recordTask || recordTask === branch.task;
+    const effectiveKind = fromRepo ?? (canFallback ? fallbackKind : undefined);
+    if (effectiveKind && effectiveKind !== "refute-attempt") {
       out.push(
         err(
           f.path,
           "graveyard.failed-refutation-task-kind",
-          `graveyard records with kind: failed-refutation are only allowed for refute-attempt tasks (this task has kind ${taskKind}; use kind: null-result)`,
+          `graveyard records with kind: failed-refutation are only allowed for refute-attempt tasks (this task has kind ${effectiveKind}; use kind: null-result)`,
         ),
       );
     }
@@ -802,8 +860,20 @@ export function checkPr(input: PrInput, policy: Policy): PrCheckResult {
     issues.push(err("files", "paths.kind", "task kind unknown; cannot apply path rules"));
   }
   issues.push(...checkGraveyardTaskRequired(branch, files, input.contents));
-  issues.push(...checkGraveyardFailedRefutationTaskKind(branch, files, input.contents, input.taskKind));
-  issues.push(...checkRecordTaskBinding(branch, files, input.contents, { taskTargets: input.taskTargets }));
+  issues.push(
+    ...checkGraveyardFailedRefutationTaskKind(branch, files, input.contents, input.taskKind, {
+      repo: input.repo,
+      taskKindById: input.taskKindById,
+      taskKindUnverified: input.taskKindUnverified,
+    }),
+  );
+  issues.push(
+    ...checkRecordTaskBinding(branch, files, input.contents, {
+      taskTargets: input.taskTargets,
+      repo: input.repo,
+      knownTargets: input.knownTargets,
+    }),
+  );
   issues.push(...checkWitnessManifests(files, input.contents, { validPins: input.validPins, evidenceFiles: input.evidenceFiles }));
   return {
     issues,

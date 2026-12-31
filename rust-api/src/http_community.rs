@@ -3,7 +3,7 @@
 use crate::{
     app::{CACHE_MS, Lane, Route, cached, plain, public_read}, context::Ctx, http_boundary::{Reply, TaskRequest}, js,
     implementers::{EntryFilter, all_entries, context_index as context_ids, paginate_watch_items, parse_scope, parse_watch_filter, read_index, snapshot_section, subject_view, watch_items, watch_json_items, watch_rss},
-    questions::{how_to_ask, question_view_by_id, question_views_page_with_total, queue_view}, snapshot::follow_up_items_page, util::{Object, Res},
+    questions::{how_to_ask, question_view_by_id, question_views_page_filtered, queue_view}, snapshot::follow_up_items_page, util::{Object, Res},
 };
 use parking_lot::Mutex;
 use regex::Regex;
@@ -104,6 +104,18 @@ fn question_sort(c: &TaskRequest) -> Result<bool, String> {
     }
 }
 
+/// Optional `state` (`open` | `closed` | `any` | specific live `task_state`) for GET /api/v1/questions.
+fn question_state(c: &TaskRequest) -> Result<Option<&str>, String> {
+    let Some(state) = c.query("state").filter(|s| !s.is_empty()) else { return Ok(None) };
+    if state.eq_ignore_ascii_case("any") {
+        return Ok(None);
+    }
+    match state {
+        "open" | "closed" | "full" | "awaiting-outcome" | "paused" | "done" | "retired" => Ok(Some(state)),
+        _ => Err("state: open | closed | any | full | awaiting-outcome | paused | done | retired".into()),
+    }
+}
+
 fn refused(reason: &str) -> Res<Reply> {
     Ok(Reply::json(400, &json!({ "error": "invalid-input", "reason": reason })))
 }
@@ -153,14 +165,16 @@ struct QuestionsCache(Mutex<HashMap<String, (i64, Arc<[u8]>)>>);
 fn questions_cache_key(
     id: Option<&str>,
     target: Option<&str>,
+    state: Option<&str>,
     offset: usize,
     limit: Option<usize>,
     newest_first: bool,
 ) -> String {
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         id.unwrap_or(""),
         target.unwrap_or(""),
+        state.unwrap_or(""),
         offset,
         limit.map_or_else(|| "all".into(), |n| n.to_string()),
         if newest_first { "newest" } else { "oldest" },
@@ -175,6 +189,7 @@ fn questions(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
         return refused("offset and cursor cannot both be set");
     }
     let newest_first = match question_sort(c) { Ok(newest) => newest, Err(reason) => return refused(&reason) };
+    let state = match question_state(c) { Ok(state) => state, Err(reason) => return refused(&reason) };
     let target = match target_filter(c) { Ok(target) => target, Err(reason) => return refused(&reason) };
     let id = match question_id_filter(c) { Ok(id) => id, Err(reason) => return refused(&reason) };
     let (offset, limit) = match (page, cursor) {
@@ -183,7 +198,7 @@ fn questions(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
         (None, Some(offset)) => (offset, Some(QUESTIONS_PAGE_DEFAULT)),
         (None, None) => (0, None),
     };
-    let key = questions_cache_key(id, target, offset, limit, newest_first);
+    let key = questions_cache_key(id, target, state, offset, limit, newest_first);
     let now = ctx.now();
     let cache = ctx.app.state.get(QuestionsCache::default);
     if let Some((at, body)) = cache.0.lock().get(&key).cloned() {
@@ -200,7 +215,7 @@ fn questions(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
             });
         }
     }
-    let (total, items) = question_views_page_with_total(ctx, None, target, id, offset, limit, newest_first)?;
+    let (total, items) = question_views_page_filtered(ctx, None, target, id, state, offset, limit, newest_first)?;
     let next = offset.saturating_add(items.len());
     let has_more = next < total;
     let mut body = json!({

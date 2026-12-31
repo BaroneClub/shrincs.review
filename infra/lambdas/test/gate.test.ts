@@ -1242,4 +1242,44 @@ describe("shrincs-gate: the failure notice says what the lease fixes, how to fix
     expect(closed).toContain("Push your commit to a new branch matching protocol 6.4 (`t/<TASK-id>/<lease>[/<FND-id>]`");
     expect(`${comment}\n${closed}`).not.toContain("7.2");
   });
+
+  it("rejects non-empty follow_ups on terminal SQLite LEAD-auto-* tasks with task_follow_up_max: 0 (#222637)", () => {
+    const grvPath = "graveyard/GRV-189746.md";
+    const commitMsg = "TASK-958726 lead-research: terminal answer\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-958726\nSigned-off-by: A <a@users.noreply.github.com>\n";
+    const makeGrv = (withFollowUps: boolean) =>
+      `---\nid: GRV-189746\ntype: graveyard\nkind: null-result\ntask: TASK-958726\nlease: LSE-344604\nsubject: SPC-root\nauthors: [42]\ncreated: 2026-12-28\nagent:\n  tool: claude-code\n  model: claude-opus-5-5\n  autonomy: autopilot\n  operator_reviewed: false\n  guardrail_encountered: false\n  protocol_version: 0.3.12\n${withFollowUps ? "follow_ups:\n  - {title: t1, question: q1, why: w1, targets: [SPC-root]}\n" : "follow_ups: []\n"}---\nbody\n`;
+    const run = (withFollowUps: boolean) =>
+      evaluateGate(
+        base({
+          now: "2026-12-28T12:00:00Z",
+          pr: {
+            ...base().pr,
+            number: 221340,
+            branch: "t/TASK-958726/344604",
+            title: "TASK-958726 lead-research: terminal answer",
+          },
+          commits: [{ sha: "c".repeat(40), message: commitMsg }],
+          files: [{ path: grvPath, status: "added", bytes: 400 }],
+          contents: { [grvPath]: makeGrv(withFollowUps) },
+          lease: {
+            status: "active",
+            lease: "LSE-344604",
+            task: "TASK-958726",
+            task_kind: "lead-research",
+            task_follow_up_max: 0,
+            reserved_ids: ["GRV-189746"],
+          },
+        }),
+        policy,
+      );
+
+    const rejected = run(true);
+    expect(rejected.conclusion).toBe("failure");
+    expect(rejected.reasons).toContain("schema");
+    expect(rejected.issues).toContainEqual({ path: grvPath, rule: "follow-up.max" });
+
+    const allowed = run(false);
+    expect(allowed.conclusion).toBe("success");
+    expect(allowed.issues).toEqual([]);
+  });
 });

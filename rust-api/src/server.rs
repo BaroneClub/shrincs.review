@@ -25,7 +25,7 @@ use crate::{
     api_config::Settings, api_workers::{Fault, Hooks, Job, Jobs, Listener, Syncing, Work, start_api_workers}, app::{self, Call, Lane, Stopped, refusal}, autoreview, aws::{Lambda, system_now}, checker::loader,
     contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, AssignRound, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, DbOptions, Shared, open_db_with, open_reader},
     github::{GITHUB_TIMEOUT, HttpGitHubClient}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, RawRequest, Reply}, http_client::{Http, Stop},
-    issuefiler::{Broker, BrokerIssueFiler, ISSUE_FILER_TIMEOUT, ReadCredential}, js, mutation_boundary::{Door, at_the_door}, leases::{self, apply_worker_outage_grace}, links, people::record_throughput_changes, pr_reconcile::{self, CheckedAt, GitHubPullReader, reconcile_prs},
+    issuefiler::{Broker, BrokerIssueFiler, ISSUE_FILER_TIMEOUT, ReadCredential}, js, mutation_boundary::{self, Door, at_the_door}, leases::{self, apply_worker_outage_grace}, links, people::record_throughput_changes, pr_reconcile::{self, CheckedAt, GitHubPullReader, reconcile_prs},
     snapshot::export_data, snapshot_service::SnapshotService, tasks::import_repo, prepared, turns::{self, Class, Turns, class_of}, util::{ApiError, Category, Error, Res},
 };
 use bytes::Bytes;
@@ -268,6 +268,39 @@ impl Server {
         let p = self.turns.pressure();
         let (_, retry) = self.app.record_write_refusal_of(class, why, p.saturated, p.waiting);
         refusal(&call.c, turns::busy_with(retry).into())
+    }
+
+    /// Checks SQLite `idempotency` on a dedicated `doors` read connection before entering `self.write(...)` (#238665)
+    /// so an already-committed idempotent replay returns immediately without taking a write turn or risking 503 shedding.
+    async fn try_idempotent_replay(self: &Arc<Self>, call: Call, active: Active, until: tokio::time::Instant) -> Result<(Call, Active), Reply> {
+        let wait = until.min(tokio::time::Instant::now() + DOOR_TIME);
+        let permit = tokio::select! {
+            biased;
+            () = self.stop.wait() => return Err(self.aborted(&call, "request-aborted")),
+            p = timeout_at(wait, self.at_doors.acquire()) => p,
+        };
+        let Ok(Ok(permit)) = permit else { return Err(self.busy(&call, None, "door")) };
+        permit.forget();
+        let (this, permit) = (self.clone(), Permit(self.clone(), |s| &s.at_doors));
+        let out = spawn_blocking(move || {
+            let _held = permit;
+            match mutation_boundary::try_replay_before_write(&this.app.ctx(this.free(&this.doors)), &call) {
+                Ok(None) => Ok((call, active)),
+                Ok(Some(rep)) => {
+                    let mut reply = http::response_headers(&call.c, rep);
+                    if reply.encoded {
+                        let n = reply.body.len().to_string();
+                        reply = reply.header("content-length", n);
+                    }
+                    if call.c.raw.method == "HEAD" {
+                        reply.body = [].into();
+                    }
+                    Err(reply)
+                }
+                Err(e) => Err(refusal(&call.c, e)),
+            }
+        });
+        out.await.unwrap_or_else(|_| Err(failed()))
     }
 
     /// One of the steps before a request may cost something. They have connections of their own: commands must not wait for public reads.
@@ -557,6 +590,12 @@ impl Server {
             };
         }
         sent(if app::lane(&self.app, &call) == Lane::Write {
+            if matches!(call.route.kind, app::Kind::Mutation(..)) && mutation_boundary::has_usable_key(&call.c) {
+                (call, active) = match self.try_idempotent_replay(call, active, until).await {
+                    Ok(next) => next,
+                    Err(reply) => return sent(reply),
+                };
+            }
             if call.route.method == "POST" && call.route.path == "/api/v1/auth/device/start" {
                 self.device_start(call, active, until).await
             } else {

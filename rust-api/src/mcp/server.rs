@@ -62,6 +62,7 @@ impl From<Error> for Stop {
     fn from(e: Error) -> Stop {
         match e {
             Error::NotPorted(what) => Stop::NotPorted(what),
+            Error::Api(e) if is_retryable_unavailable(&e) => unavailable_rpc_error(&e).into(),
             e => {
                 if let Error::Internal(text) = &e { log_failure("mcp", text) }
                 RpcError::internal().into()
@@ -70,10 +71,31 @@ impl From<Error> for Stop {
     }
 }
 
+fn is_retryable_unavailable(e: &ApiError) -> bool {
+    e.category == Category::Unavailable || e.status == 503 || e.reason.as_deref() == Some("still-building")
+}
+
+fn unavailable_rpc_error(e: &ApiError) -> RpcError {
+    let mut data = Object::new();
+    data.insert("error".into(), e.category.text().into());
+    if let Some(reason) = &e.reason {
+        data.insert("code".into(), reason.as_str().into());
+        data.insert("reason".into(), reason.as_str().into());
+    }
+    data.insert("retryable".into(), (e.retry_after.is_some() || e.status == 503).into());
+    if let Some(s) = e.retry_after {
+        data.insert("retry_after".into(), js::num(s));
+    }
+    RpcError { data: Some(data.into()), ..RpcError::new(-32000, e.message()) }
+}
+
 /// An `ApiError` of a writing tool, for the caller.
 fn api_error(e: ApiError) -> RpcError {
     if e.category == Category::InvalidInput {
         return RpcError::params(e.message());
+    }
+    if is_retryable_unavailable(&e) {
+        return unavailable_rpc_error(&e);
     }
     RpcError { data: e.retry_after.map(|s| json!({ "retry_after": js::num(s) })), ..RpcError::new(-32000, e.message()) }
 }

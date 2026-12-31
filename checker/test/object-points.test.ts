@@ -319,5 +319,23 @@ describe("deliverables (REQ-908)", () => {
       [11, "failed-refutation-accepted", "GRV-000011", 200],
       [12, "failed-refutation-accepted", "GRV-000012", 200],
     ]);
+
+    // Issue #225725: when SQLite task kinds are passed via extraTaskKinds, SQLite-only TASK-9xxxxx lead-research tasks also downgrade to null-result-accepted!
+    const grvSqliteLead = grv("GRV-000013", "failed-refutation", { authors: [13], task: "TASK-958731", subject: "SPC-root" });
+    const repoWithSqlite = emptyRepo({
+      tasks: [taskLead, taskRefute] as never,
+      nodes: [spcRec("root")],
+      graveyard: [grvLoophole, grvLegit, grvStandalone, grvSqliteLead],
+      reviews: [...two("GRV-000010"), ...two("GRV-000011"), ...two("GRV-000012"), ...two("GRV-000013")],
+    });
+    const paidWithExtra = objectPoints(repoWithSqlite, ctx(), pp, {
+      extraTaskKinds: new Map([["TASK-958731", "lead-research"]]),
+    });
+    expect(of(paidWithExtra)).toEqual([
+      [10, "null-result-accepted", "GRV-000010", 100],
+      [11, "failed-refutation-accepted", "GRV-000011", 200],
+      [12, "failed-refutation-accepted", "GRV-000012", 200],
+      [13, "null-result-accepted", "GRV-000013", 100],
+    ]);
   });
 });

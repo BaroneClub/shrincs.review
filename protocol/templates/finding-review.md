@@ -55,14 +55,27 @@ reading other reviewers' conclusions. Then use the comparison call to reconcile 
 required implementer context. Distinguish an unavailable source from a check that produced no discrepancy.
 
 ### Scope and verdict rules
-- Use `out-of-scope` (not `valid`) even when the described mechanism is real and reproducible if the finding targets
-  unmodified upstream Bitcoin Core code in `shrincsnet/bitcoin-dev` with no concrete SHRINCS / P2MR / P-521 / Tripwire
-  upgrade nexus, `bitcoin-qt` / desktop Qt GUI (`src/qt/`, `src/gui/`, `*.ui`), unmodified non-SHRINCS `src/rpc/*` code,
-  an excluded inventory-only or related-work-only pin (`policy/dispatch.yaml` `replenish.excluded_pin_keys`,
-  `policy/strata.yaml` `inventory_only_pin_keys`), timing side channels on pins with `constant_time_claim: false`, or
-  unrelated third-party software (protocol §10.2).
-- New finding PRs failing these mission-scope checks are rejected at gate (`checker/src/finding-scope.ts`), while legacy
-  pre-gate findings can still appear in review queues and should receive `out-of-scope`.
+- Use `out-of-scope` (not `valid`) even when the described mechanism is real and reproducible if the finding matches
+  `policy/severity.yaml` `out_of_scope`:
+  - timing side channels on pins with `constant_time_claim: false`, or 0-day bugs in unrelated / production third-party
+    software (`protocol §10.2`, `policy/severity.yaml` `timing-on-non-ct-pins` / `third-party-zero-days`);
+  - standalone claims targeting only excluded inventory-only or related-work-only pins or per-pin excluded path prefixes
+    without pinning an in-scope SHRINCS artifact (`protocol §10.1`, `policy/strata.yaml` `inventory_only_pin_keys`,
+    `policy/dispatch.yaml` `replenish.excluded_pin_keys`, `policy/severity.yaml` `standalone-inventory-only-pins`,
+    `checker/src/finding-scope.ts` Rules C/C2);
+  - `bitcoin-qt` / desktop Qt GUI defects (`src/qt/`, `src/gui/`, `*.ui`), unmodified non-SHRINCS `src/rpc/*` code
+    (outside line-pinned `src/rpc/{blockchain,rawtransaction,mempool}.cpp`), or unmodified upstream Bitcoin Core /
+    `CWallet` code in `shrincsnet/bitcoin-dev` (`PIN-R*-net-node`) that pins neither a dedicated SHRINCS/P2MR upgrade
+    path nor a SHRINCS-modified Core path with a concrete SHRINCS / P2MR / P-521 / 0xc2 / Tripwire nexus
+    (`policy/severity.yaml` `bitcoin-qt-gui` / `unmodified-non-shrincs-rpc` / `generic-upstream-core-without-nexus`,
+    `checker/src/finding-scope.ts` Rules A / B1 / B2).
+- New finding PRs failing `checker/src/finding-scope.ts` are rejected at `shrincs-gate`, while legacy pre-gate findings
+  violating the exclusions above can still appear in review queues and should receive `out-of-scope`. Conversely, a
+  finding on `shrincsnet/bitcoin-dev` that passed `finding-scope.ts` by pinning an in-scope SHRINCS/P2MR upgrade or
+  SHRINCS-modified Core path with a concrete upgrade nexus is within mission scope for review (even if an unpinned
+  generic `CWallet` path or Qt caller also exercises it; `policy/points.yaml` `deprioritized` 0.05x weighting affects
+  payout scaling, not scope): judge it on validity, severity, or `trivial` (only `valid` / `valid-narrower` match an
+  accepted outcome).
 - Use `trivial` (findings only, protocol §7.3) for in-scope, accurate claims with negligible impact (distinct from
   `out-of-scope`, which applies whenever the target is outside review scope).
 

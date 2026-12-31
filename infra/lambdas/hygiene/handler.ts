@@ -91,6 +91,8 @@ export interface LeaseVerifyResponse {
   subject_round?: number | null;
   /** The lease task's targets (issue #51238; absent or empty when the task has no targets or on an older API). */
   task_targets?: string[];
+  /** Optional per-task follow-up upper bound from the Task API (e.g. 0 on terminal SQLite `LEAD-auto-*` tasks; #222637). */
+  task_follow_up_max?: number | null;
 }
 
 /** The IDs a PR may use for new records: its lease's and its author's reservations (undefined: the API did not say). */
@@ -233,15 +235,23 @@ const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, co
   const kind = r.kind as TaskKind | undefined;
   const taskSubject = typeof r.subject === "string" ? r.subject : undefined;
   const taskTargets = Array.isArray(r.task_targets) && r.task_targets.length > 0 ? r.task_targets.filter((t): t is string => typeof t === "string" && t.length > 0) : undefined;
-  if (r.reason === "finding-id-not-reserved") return { status: "active", lease_state: leaseStateOf(r), lease: b.lease, owns_finding_id: false, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
-  if (!r.valid) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
-  if (!branchTaskMatchesLease(b.task, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
+  const taskFollowUpMax =
+    typeof r.task_follow_up_max === "number" && Number.isInteger(r.task_follow_up_max) && r.task_follow_up_max >= 0
+      ? r.task_follow_up_max
+      : undefined;
+  const leaseBounds = {
+    ...(taskTargets ? { task_targets: taskTargets } : {}),
+    ...(taskFollowUpMax !== undefined ? { task_follow_up_max: taskFollowUpMax } : {}),
+  };
+  if (r.reason === "finding-id-not-reserved") return { status: "active", lease_state: leaseStateOf(r), lease: b.lease, owns_finding_id: false, task_kind: kind, task_subject: taskSubject, ...leaseBounds, reserved_ids: reservedFor(r) };
+  if (!r.valid) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...leaseBounds };
+  if (!branchTaskMatchesLease(b.task, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...leaseBounds };
   // Review form 1 (protocol 6.4) puts a review on a `t/` branch: it is bound to the lease's subject like an `r/` one.
   for (const review of reviewRecordIds(contents)) {
-    if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
+    if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...leaseBounds };
   }
   // `task` is the lookup's own value, for the notice's expected title and `Task:` trailer (gate.ts `expectedValueNotes`).
-  return { status: r.in_grace ? "grace" : "active", lease_state: leaseStateOf(r), lease: b.lease, ...(typeof r.task === "string" ? { task: r.task } : {}), owns_finding_id: b.finding ? true : undefined, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
+  return { status: r.in_grace ? "grace" : "active", lease_state: leaseStateOf(r), lease: b.lease, ...(typeof r.task === "string" ? { task: r.task } : {}), owns_finding_id: b.finding ? true : undefined, task_kind: kind, task_subject: taskSubject, ...leaseBounds, reserved_ids: reservedFor(r) };
 });
 
 /** A task ID a `t/` branch can name (checker/src/pr.ts `BRANCHES`). Synthetic tasks (`<MIS-id>#misalignment`) cannot. */

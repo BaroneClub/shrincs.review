@@ -1,7 +1,7 @@
 //! Follow-up questions raised to the swarm (ADR 0016). Mirrors checker/src/follow-ups.ts.
 //! Not ported: `validateFollowUps` and the gate's checks (part 3).
 use crate::checker::{interned::Id, packed_json::Json, part::Part};
-use super::{envelope::envelope, issues::{Issue, err}, model::{RecordFile, RepoContent}, policy::Policy, text::{locale_cmp, tokens}};
+use super::{campaigns::campaign_by_id, envelope::envelope, issues::{Issue, err}, model::{RecordFile, RepoContent}, policy::Policy, text::{locale_cmp, tokens}};
 use crate::{context::Ctx, js, util::{Res, numbers, strings}};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -356,8 +356,23 @@ fn build_follow_up_corpus_by_target(repo: &RepoContent, wanted: &HashSet<&str>, 
         return by_target;
     }
     let redacted = |d: &Arc<RecordFile>| d.str("kind") == Some("redaction") || d.str("outcome") == Some("redacted");
-    let mut index_record = |r: &RecordFile, keys: &[&str]| {
-        let overlap: Vec<String> = r.strings("targets").into_iter().filter(|t| wanted.contains(t.as_str())).collect();
+    let mut index_record = |r: &RecordFile, include_subject_and_about: bool, keys: &[&str]| {
+        let mut raw_targets = r.strings("targets");
+        if include_subject_and_about {
+            if let Some(s) = r.str("subject").filter(|s| !s.is_empty()) {
+                raw_targets.push(s.to_owned());
+            }
+            for l in r.get("links").and_then(Json::as_array).into_iter().flatten() {
+                if l.get("type").and_then(Json::as_str) == Some("about")
+                    && let Some(t) = l.get("target").and_then(Json::as_str).filter(|t| !t.is_empty())
+                {
+                    raw_targets.push(t.to_owned());
+                }
+            }
+        }
+        let mut overlap: Vec<String> = raw_targets.into_iter().filter(|t| wanted.contains(t.as_str())).collect();
+        overlap.sort_unstable();
+        overlap.dedup();
         if overlap.is_empty() {
             return;
         }
@@ -373,13 +388,13 @@ fn build_follow_up_corpus_by_target(repo: &RepoContent, wanted: &HashSet<&str>, 
         }
     };
     for b in repo.findings.iter().filter(|b| b.withdrawal.is_none() && !b.decisions.iter().any(redacted)) {
-        index_record(&b.finding, &["title", "claim"]);
+        index_record(&b.finding, false, &["title", "claim"]);
     }
     for g in &repo.graveyard {
-        index_record(g, &["title", "summary", "what_was_tried"]);
+        index_record(g, true, &["title", "summary", "what_was_tried"]);
     }
     for t in repo.tasks.iter().filter(|t| !js::truthy(t.get("retired"))) {
-        index_record(t, &["title"]);
+        index_record(t, false, &["title"]);
     }
     by_target
 }
@@ -550,10 +565,41 @@ pub fn similar(a: &str, b: &str, p: &FollowUpPolicy) -> bool {
     jaccard(&ta, &tb) >= p.similarity
 }
 
+/// Campaign IDs whose `fan_out.terminal_follow_ups` is `"ignore_auto_task"` (accept follow_ups without spawning auto-tasks; #219399).
+pub fn ignore_zero_max_campaign_ids(campaigns: &[Value]) -> HashSet<&str> {
+    campaign_by_id(campaigns)
+        .into_iter()
+        .filter(|(_, c)| c.pointer("/fan_out/terminal_follow_ups").and_then(Value::as_str) == Some("ignore_auto_task"))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// `follow_up_min` / `follow_up_max` of each task that has one, by task ID, honoring `terminal_follow_ups: "ignore_auto_task"`
+/// campaigns by omitting `follow_up_max: 0` on tasks belonging to those campaigns (#219399).
+pub fn follow_up_task_bounds_with_campaigns<'a>(tasks: &'a [Arc<RecordFile>], campaigns: &[Value]) -> HashMap<&'a str, (Option<f64>, Option<f64>)> {
+    let ignore_zero_max = ignore_zero_max_campaign_ids(campaigns);
+    let number = |t: &RecordFile, key: &str| t.get(key).and_then(Json::as_f64);
+    tasks
+        .iter()
+        .map(|t| {
+            let min = number(t, "follow_up_min");
+            let raw_max = number(t, "follow_up_max");
+            let is_ignore_campaign = t.str("campaign").is_some_and(|c| ignore_zero_max.contains(c));
+            let max = if raw_max == Some(0.0) && is_ignore_campaign { None } else { raw_max };
+            (t.id(), (min, max))
+        })
+        .filter(|(_, b)| b.0.is_some() || b.1.is_some())
+        .collect()
+}
+
+/// Convenience wrapper for `follow_up_task_bounds_with_campaigns(&repo.tasks, &repo.campaigns)`.
+pub fn follow_up_task_bounds_for_repo(repo: &RepoContent) -> HashMap<&str, (Option<f64>, Option<f64>)> {
+    follow_up_task_bounds_with_campaigns(&repo.tasks, &repo.campaigns)
+}
+
 /// `follow_up_min` / `follow_up_max` of each task that has one, by task ID.
 pub fn follow_up_task_bounds(tasks: &[Arc<RecordFile>]) -> HashMap<&str, (Option<f64>, Option<f64>)> {
-    let number = |t: &RecordFile, key: &str| t.get(key).and_then(Json::as_f64);
-    tasks.iter().map(|t| (t.id(), (number(t, "follow_up_min"), number(t, "follow_up_max")))).filter(|(_, b)| b.0.is_some() || b.1.is_some()).collect()
+    follow_up_task_bounds_with_campaigns(tasks, &[])
 }
 
 fn is_exempt_graveyard_follow_up_min_reason(reason: Option<&str>) -> bool {

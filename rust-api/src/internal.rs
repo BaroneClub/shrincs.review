@@ -355,9 +355,19 @@ pub fn release_on_close(ctx: &Ctx, pr: i64, ev: &Object, request_id: &str) -> Re
     }
     let now = ctx.now_iso();
     ctx.db.run("UPDATE leases SET state = 'released', release_reason = ?, ended_at = ? WHERE id = ?", [code, &now, &id])?;
+    let mut data = json!({ "ended_at": now, "release_reason": code, "pr": pr, "close_reason": close_reason });
+    if code == "no-progress" {
+        let count = ctx.db.count(
+            "SELECT COUNT(*) AS n FROM audit
+             WHERE object = ? AND op = 'lease.release' AND json_extract(data, '$.closed_pr_unmerged') = 1",
+            [&id],
+        )? + 1;
+        data["closed_pr_unmerged"] = true.into();
+        data["closed_unmerged_count"] = count.into();
+    }
     append_audit(ctx, AuditInput {
         at: now.clone(), actor: "internal:webhook".into(), op: "lease.release", object: id.clone(), prior_state: Some(l.state), new_state: Some("released".into()), reason: Some(code.into()),
-        request_id: request_id.into(), data: json!({ "ended_at": now, "release_reason": code, "pr": pr, "close_reason": close_reason }),
+        request_id: request_id.into(), data,
     })?;
     Ok(Some(json!({ "lease": id, "released": true, "release_reason": code, "close_reason": close_reason })))
 }

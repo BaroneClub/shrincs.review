@@ -61,8 +61,10 @@ export interface TrainConfig {
   readonly geometricRepackMaxPacks?: number;
   /** Pause between scan pages (ms). */
   readonly scanPageDelayMs?: number;
-  /** Pages of the full open-PR scan read per cycle; the scan resumes from its cursor on the next cycle (default 20). */
+  /** Pages of the periodic full open-PR scan read per cycle once bootstrapped; resumes from its cursor next cycle (default 20). */
   readonly fullScanPagesPerCycle?: number;
+  /** Upper page bound for the initial cold-start full open-PR discovery pass before selecting the first merge batch (default 400 = 10,000 PRs). */
+  readonly coldStartMaxPages?: number;
   /** File that keeps the parked PRs across restarts (a restart otherwise re-discovers every refused PR). */
   readonly parkFile?: string;
   /** When true in live mode, auto-close PRs dropped for actionable merge/check failures with structured feedback. */
@@ -433,9 +435,11 @@ interface TrainInternalState {
   /** Epoch ms when `applyPull` last read each open PR from GitHub. */
   readonly checkedAtMs: Map<number, number>;
   scanCheckpoint: string;
-  /** The full open-PR scan under way: read a slice per cycle, with batches in between. */
+  /** The full open-PR scan under way: read in full on cold start, then a slice per cycle on periodic passes. */
   fullPass: FullPass | undefined;
   lastFullScan: number;
+  /** True when the cold-start bootstrap pass paused strictly because `minGraphqlRemaining` was reached before completion. */
+  coldStartBudgetPaused: boolean;
   /** Earliest epoch ms to retry a periodic full scan after a transient full-scan failure. */
   fullScanRetryAt: number;
   lastWaitingRefresh: number;
@@ -484,6 +488,11 @@ const FULL_SCAN_RETRY_BACKOFF_MS = 60_000;
  * It now reads this many pages per cycle (about 2 minutes) and batches in between.
  */
 const DEFAULT_FULL_SCAN_PAGES_PER_CYCLE = 20;
+/**
+ * Safe upper bound on pages read in one cold-start bootstrap discovery pass (400 * 25 = 10,000 open PRs, issue #259572):
+ * completes full open-PR backlog discovery before selecting the first merge batch while preventing an infinite GraphQL loop.
+ */
+export const DEFAULT_COLD_START_MAX_PAGES = 400;
 
 function loadParkedMap(parkFile: string | undefined): Map<number, ParkedEntry> {
   const parked = new Map<number, ParkedEntry>();
@@ -539,6 +548,7 @@ export const layer = Layer.effect(
       scanCheckpoint: "",
       fullPass: undefined,
       lastFullScan: 0,
+      coldStartBudgetPaused: false,
       fullScanRetryAt: 0,
       lastWaitingRefresh: 0,
       waitingRefreshCursor: 0,
@@ -735,7 +745,7 @@ export const layer = Layer.effect(
       yield* git.run(["config", "gc.auto", "0"]);
     });
 
-    type OpenPrsPage = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: GqlPull[] } } };
+    type OpenPrsPage = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: GqlPull[] } } };
     const openPrsPage = (after: string | null): Effect.Effect<OpenPrsPage, GitHubError> =>
       gh.graphql<OpenPrsPage>(OPEN_PRS_QUERY, { owner: cfg.owner, name: cfg.name, base: cfg.base, after });
 
@@ -759,7 +769,7 @@ export const layer = Layer.effect(
           applyPull(st, p, scanNowMs);
           seen++;
         }
-        if (stop || !page.pageInfo.hasNextPage) break;
+        if (stop || !page.pageInfo.hasNextPage || page.pageInfo.endCursor === null) break;
         after = page.pageInfo.endCursor;
         if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
       }
@@ -779,7 +789,11 @@ export const layer = Layer.effect(
       const scanNowMs = yield* Clock.currentTimeMillis;
       const pass = (st.fullPass ??= { after: null, seen: new Set() });
       const starting = pass.after === null;
-      const maxPages = cfg.fullScanPagesPerCycle ?? DEFAULT_FULL_SCAN_PAGES_PER_CYCLE;
+      const coldStart = st.lastFullScan === 0;
+      const maxPages = coldStart
+        ? Math.max(1, cfg.coldStartMaxPages ?? DEFAULT_COLD_START_MAX_PAGES)
+        : (cfg.fullScanPagesPerCycle ?? DEFAULT_FULL_SCAN_PAGES_PER_CYCLE);
+      st.coldStartBudgetPaused = false;
       let newest = "";
       let pages = 0;
       let seen = 0;
@@ -793,11 +807,14 @@ export const layer = Layer.effect(
             seen++;
           }
           pages++;
-          if (!page.pageInfo.hasNextPage) return "completed" as const;
+          if (!page.pageInfo.hasNextPage || page.pageInfo.endCursor === null) return "completed" as const;
           pass.after = page.pageInfo.endCursor;
           if (pages >= maxPages) return "paused" as const;
           const ghStats = yield* gh.stats();
-          if ((ghStats.lastRate?.remaining ?? Infinity) < (cfg.minGraphqlRemaining ?? 0)) return "paused" as const;
+          if ((ghStats.lastRate?.remaining ?? Infinity) < (cfg.minGraphqlRemaining ?? 0)) {
+            if (coldStart) st.coldStartBudgetPaused = true;
+            return "paused" as const;
+          }
           if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
         }
       });
@@ -929,11 +946,13 @@ export const layer = Layer.effect(
       if (cfg.maxPerHour) {
         allowance = Math.max(0, Math.min(cfg.maxBatch, cfg.maxPerHour - st.batchedAt.length));
       }
-      // Without this, the hourly retries (older gates) go first: on 2026-12-15 they took 281 of a batch's 300 places.
+      // Without this, the hourly retries go first: on 2026-12-15 they took 281 of a batch's 300 places.
+      // Non-retry candidates merge strictly oldest-first by PR number ascending (issue #259572) so lower-numbered
+      // findings land on `main` ahead of newer duplicates even if an older PR's gate check re-ran more recently.
       const retry = (n: number) => (st.refused.get(n) === keyOf(st, n) ? 1 : 0);
       return [...st.eligible.values()]
         .filter((v) => !st.pushed.has(v.number) && !isParked(st, v.number, nowMs))
-        .sort((a, b) => retry(a.number) - retry(b.number) || a.gateAt.localeCompare(b.gateAt) || a.number - b.number)
+        .sort((a, b) => retry(a.number) - retry(b.number) || a.number - b.number)
         .slice(0, allowance)
         .map((v) => ({ number: v.number, headOid: v.headOid, title: v.title }));
     };
@@ -1037,11 +1056,13 @@ export const layer = Layer.effect(
     const formatTrainCloseComment = (n: number, reason: string, detail?: string): string => {
       const safeDetail = (detail ?? "").replace(/[`@]/g, "").replace(/[\r\n]+/g, " ").trim().slice(0, 360);
       const header = "### Automated merge-train feedback";
+      const leaseNote =
+        "Reserved IDs remain bound to your lease: an active lease stays active, and a lease fulfilled by this closing PR enters a 60-minute replacement-PR grace window (up to 2 unmerged PR closes while the task remains open) so you can open and link a replacement PR.";
       if (reason === "conflict") {
         return [
           header,
           "",
-          `Pull request #${n} conflicted with \`${cfg.base}\` during merge-train integration and was automatically closed so it does not hold up your open-PR limit or attention queue. Any active lease and reserved IDs remain intact.`,
+          `Pull request #${n} conflicted with \`${cfg.base}\` during merge-train integration and was automatically closed so it does not hold up your open-PR limit or attention queue. ${leaseNote}`,
           "",
           "**How to resubmit:**",
           `1. Rebase your branch onto \`origin/${cfg.base}\`, resolve the conflict, verify \`bun run validate\` locally, and squash onto one commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (on a fork amend and \`git push --force-with-lease\`; protocol §6.2 requires exactly one commit, so do not add a fixup commit).`,
@@ -1054,14 +1075,14 @@ export const layer = Layer.effect(
           "",
           `Pull request #${n} failed merge-time \`shrincs-gate\` verification${safeDetail ? ` (\`${safeDetail}\`)` : ""} and was automatically closed.`,
           "",
-          `**How to resubmit:** Check your lease and standing (\`GET /api/v1/me\`), address the reason above, and open a new pull request under an active lease (linking it with \`POST /api/v1/leases/<id>/submissions\`).`,
+          `**How to resubmit:** Check your lease and standing (\`GET /api/v1/me\`), address the reason above, and open a new pull request under an active lease or within your lease's 60-minute replacement-PR grace window (linking it with \`POST /api/v1/leases/<id>/submissions\`).`,
         ].join("\n");
       }
       if (reason === "history") {
         return [
           header,
           "",
-          `Pull request #${n} failed merge-train commit-history safety checks${safeDetail ? ` (\`${safeDetail}\`)` : ""} and was automatically closed so it does not stall in the backlog or hold up your open-PR limit. Any active lease and reserved IDs remain intact.`,
+          `Pull request #${n} failed merge-train commit-history safety checks${safeDetail ? ` (\`${safeDetail}\`)` : ""} and was automatically closed so it does not stall in the backlog or hold up your open-PR limit. ${leaseNote}`,
           "",
           "**How to resubmit:**",
           `1. Ensure every added file has regular non-executable mode (\`chmod 644\`), no merge commits or non-record files appear in the commit history, and squash onto one clean commit on top of \`origin/${cfg.base}\` carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers.`,
@@ -1072,7 +1093,7 @@ export const layer = Layer.effect(
         return [
           header,
           "",
-          `Pull request #${n} was automatically closed because GitHub's internal \`refs/pull/${n}/head\` ref remained permanently desynced from the PR's head commit${safeDetail ? ` (remote ref stuck at \`${safeDetail}\`)` : ""} across repeated merge-train cycles. Any active lease and reserved IDs remain intact.`,
+          `Pull request #${n} was automatically closed because GitHub's internal \`refs/pull/${n}/head\` ref remained permanently desynced from the PR's head commit${safeDetail ? ` (remote ref stuck at \`${safeDetail}\`)` : ""} across repeated merge-train cycles. ${leaseNote}`,
           "",
           "**How to resubmit:**",
           `1. Open a fresh pull request from your branch (with your current commit) so GitHub creates a clean pull ref, and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`).`,
@@ -1081,7 +1102,7 @@ export const layer = Layer.effect(
       return [
         header,
         "",
-        `Pull request #${n} failed merge-train validation against current \`${cfg.base}\` and was automatically closed so it does not block your open-PR limit or attention queue. Any active lease and reserved IDs remain intact.`,
+        `Pull request #${n} failed merge-train validation against current \`${cfg.base}\` and was automatically closed so it does not block your open-PR limit or attention queue. ${leaseNote}`,
         ...(safeDetail ? ["", `**Validation detail:** \`${safeDetail}\``] : []),
         "",
         "**How to resubmit:**",
@@ -1697,6 +1718,10 @@ export const layer = Layer.effect(
       yield* confirmPushed(report);
       yield* catchUp();
       scannedForPendingCloses = true;
+      if (st.lastFullScan === 0 && st.coldStartBudgetPaused) {
+        report.held = "cold-start-backlog-scan-incomplete";
+        return yield* finish(true);
+      }
       const nowPick = yield* Clock.currentTimeMillis;
       const cands = pick(st, nowPick);
       report.candidates = cands.length;

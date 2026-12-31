@@ -16,13 +16,24 @@ use crate::{
     util::Res,
 };
 use parking_lot::Mutex;
-use std::sync::{Arc, Weak, atomic::{AtomicBool, Ordering}};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak, atomic::{AtomicBool, Ordering}},
+};
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct StaticTasksStamp {
+    has_static: bool,
+    open_count: i64,
+    open_max_id: String,
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct AtlasStamp {
     designations: DesignationVersion,
     promoted_count: i64,
     promoted_latest: String,
+    static_tasks: StaticTasksStamp,
 }
 
 fn atlas_stamp(ctx: &Ctx) -> Res<AtlasStamp> {
@@ -34,7 +45,20 @@ fn atlas_stamp(ctx: &Ctx) -> Res<AtlasStamp> {
             [],
         )?
         .unwrap_or((0, String::new()));
-    Ok(AtlasStamp { designations, promoted_count, promoted_latest })
+    let has_static = ctx.db.exists("SELECT 1 FROM tasks WHERE synthetic = 0 LIMIT 1", [])?;
+    let (open_count, open_max_id) = ctx
+        .db
+        .get::<(i64, String)>(
+            "SELECT COUNT(*), COALESCE(MAX(id), '') FROM tasks WHERE base_state = 'open' AND synthetic = 0",
+            [],
+        )?
+        .unwrap_or((0, String::new()));
+    Ok(AtlasStamp {
+        designations,
+        promoted_count,
+        promoted_latest,
+        static_tasks: StaticTasksStamp { has_static, open_count, open_max_id },
+    })
 }
 
 struct Entry {
@@ -85,12 +109,17 @@ impl SharedAtlasCache {
             return "policy";
         }
         let promoted = |s: &AtlasStamp| (s.promoted_count, s.promoted_latest.clone());
-        match (e.stamp.designations != stamp.designations, promoted(&e.stamp) != promoted(stamp)) {
-            (true, true) => "designation+promotion",
-            (true, false) => "designation",
-            (false, true) => "promotion",
+        match (
+            e.stamp.designations != stamp.designations,
+            promoted(&e.stamp) != promoted(stamp),
+            e.stamp.static_tasks != stamp.static_tasks,
+        ) {
+            (true, true, _) => "designation+promotion",
+            (true, false, _) => "designation",
+            (false, true, _) => "promotion",
+            (false, false, true) => "task-state",
             // Not reached: the one kept would have served.
-            (false, false) => "other",
+            (false, false, false) => "other",
         }
     }
 }
@@ -134,9 +163,21 @@ pub(crate) fn get_atlas(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Arc<Knowledge
         let (cause, started) = (cache.cause(repo, &ctx.policy, &stamp), std::time::Instant::now());
         let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
         let follow_ups = follow_up_leads(repo);
+        let live_task_states: HashMap<String, String> = ctx
+            .db
+            .all::<(String, String)>("SELECT id, base_state FROM tasks WHERE synthetic = 0", [])?
+            .into_iter()
+            .collect();
         let atlas = build_atlas(
-            ctx, repo,
-            BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), follow_ups: Some(&follow_ups.0), ..Default::default() },
+            ctx,
+            repo,
+            BuildAtlasOptions {
+                policy: Some(ctx.policy.clone()),
+                dctx: Some(&dctx),
+                follow_ups: Some(&follow_ups.0),
+                live_task_states: Some(&live_task_states),
+                ..Default::default()
+            },
         )?;
         let old = cache.last.lock().replace(Entry {
             repo: Arc::downgrade(repo),

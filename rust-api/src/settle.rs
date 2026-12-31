@@ -22,7 +22,7 @@ use crate::{
         points::{
             BREADTH_BONUS_EVENT, BUG_REPORT_ACCEPTED_EVENT, LedgerDraft, OBJECT_POINT_EVENTS, OBJECT_REJECTED_EVENT, OBJECT_REVIEW_MATCHED_EVENT,
             OBJECT_REVIEW_MISMATCHED_EVENT, ObjectPointsFacts, OutcomePointsOptions, PaidSoFar, PointsHistory, PointsPolicy, REVERSAL_EVENT,
-            SECURITY_REPORT_ACCEPTED_EVENT, finder_shares, is_reversal_event, object_points, points_for_outcomes, reconcile_ledger, split_half_even,
+            SECURITY_REPORT_ACCEPTED_EVENT, finder_shares, is_reversal_event, object_points_with_task_kinds, points_for_outcomes, reconcile_ledger, split_half_even,
         },
         policy::Policy,
     },
@@ -172,6 +172,7 @@ pub fn standing_keys(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<HashSet<String>>
     for cap in [
         "graph_daily_cap",
         "null_result_daily_cap",
+        "null_result_prose_daily_cap",
         "failed_refutation_daily_cap",
         "deliverable_daily_cap",
         "informational_finding_daily_cap",
@@ -185,6 +186,9 @@ pub fn standing_keys(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<HashSet<String>>
     pp["misalignment_origin_bonus"] = js::num(bonus.max(DEFAULT_MISALIGNMENT_ORIGIN_BONUS));
     if let Some(o) = pp.as_object_mut() {
         o.shift_remove("bug_report_cap_7d");
+        o.shift_remove("null_result_daily_curve");
+        o.shift_remove("null_result_prose_daily_cap");
+        o.shift_remove("null_result_verified_multiplier");
         o.shift_remove("breadth_bonus");
     }
     if let Some(mut b) = breadth {
@@ -194,6 +198,17 @@ pub fn standing_keys(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<HashSet<String>>
     }
     let (drafts, outcomes) = desired_for(ctx, repo, &pp)?;
     let mut keys: HashSet<_> = drafts.iter().filter(|d| d.centipoints != 0.0).map(ledger_key).collect();
+    // ADR 4004 (#225725): when an accepted `failed-refutation` graveyard record is downgraded to `null-result-accepted`
+    // because its task kind is not `refute-attempt`, its acceptance still stands — taking back any earlier
+    // `failed-refutation-accepted` entry is a `reconcile-adjust`, not a punitive outcome `reversal`.
+    for g in repo.graveyard.iter().filter(|g| g.str("kind") == Some("failed-refutation")) {
+        let id = g.id();
+        for person in g.authors() {
+            if keys.contains(&key(person, "null-result-accepted", id)) {
+                keys.insert(key(person, "failed-refutation-accepted", id));
+            }
+        }
+    }
     let links = OnceCell::new();
     // A positive share can round to zero after repricing. Keep its acceptance for ADR 4004
     // classification only. The ledger still receives no zero-value payment.
@@ -265,6 +280,37 @@ pub fn settlement_derive_ctx(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<DeriveCo
     })
 }
 
+/// Distinct `TASK-*` IDs referenced by `kind == "failed-refutation"` graveyard records, sorted for deterministic SQL queries.
+fn failed_refutation_graveyard_task_ids(repo: &RepoContent) -> Vec<&str> {
+    let mut ids: Vec<&str> = repo
+        .graveyard
+        .iter()
+        .filter(|g| g.str("kind") == Some("failed-refutation"))
+        .filter_map(|g| {
+            g.str("task")
+                .filter(|t| t.starts_with("TASK-"))
+                .or_else(|| g.str("subject").filter(|s| s.starts_with("TASK-")))
+        })
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Resolve SQLite `tasks` (`id -> kind`) for `failed-refutation` graveyard records whose tasks may be SQLite-only `TASK-9xxxxx` rows (#225725).
+fn sqlite_failed_refutation_task_kinds(ctx: &Ctx, repo: &RepoContent) -> Res<HashMap<String, String>> {
+    let ids = failed_refutation_graveyard_task_ids(repo);
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let mut a = Args::default();
+        let sql = format!("SELECT id, kind FROM tasks WHERE id IN {} ORDER BY id", a.list(chunk.iter().map(|s| (*s).to_owned())));
+        for (id, kind) in ctx.db.all::<(String, String)>(&sql, a.params())? {
+            out.insert(id, kind);
+        }
+    }
+    Ok(out)
+}
+
 fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<(Vec<LedgerDraft>, Vec<FindingOutcome>)> {
     let dctx = settlement_derive_ctx(ctx, repo)?;
     let outcomes = repo.findings.iter().map(|b| derive_finding(b, &dctx)).collect::<Res<Vec<_>>>()?;
@@ -280,6 +326,7 @@ fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<(Ve
         GROUP BY p.subject HAVING SUM(p.centipoints) > 0", [],
     )?.into_iter().collect();
     let locked = points_locked(ctx)?;
+    let extra_task_kinds = sqlite_failed_refutation_task_kinds(ctx, repo)?;
     let excluded_grvs = if pp.get("exclude_misalignment_receipt_graveyard") == Some(&Value::Bool(true)) {
         Some(excluded_misalignment_receipt_graveyard_ids(ctx, repo)?)
     } else {
@@ -289,10 +336,20 @@ fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<(Ve
     out.extend(follow_up_credit(ctx, &repo.findings, &outcomes, pp)?);
     out.extend(misalignment_origin_bonus_drafts(ctx, repo, pp)?);
     out.extend(misalignment_finding_origin_credit(ctx, repo, &outcomes, pp)?);
-    out.extend(object_points(repo, &dctx, pp, ObjectPointsFacts {
-        points_locked: Some(&|subject| Ok(locked.get(subject).copied())), finding_outcomes: Some(&outcomes), history: &history, paid: &paid,
-        accepted_proof_subjects: Some(&accepted_proofs), excluded_graveyard_subjects: excluded_grvs.as_ref(),
-    })?);
+    out.extend(object_points_with_task_kinds(
+        repo,
+        &dctx,
+        pp,
+        ObjectPointsFacts {
+            points_locked: Some(&|subject| Ok(locked.get(subject).copied())),
+            finding_outcomes: Some(&outcomes),
+            history: &history,
+            paid: &paid,
+            accepted_proof_subjects: Some(&accepted_proofs),
+            excluded_graveyard_subjects: excluded_grvs.as_ref(),
+        },
+        Some(&extra_task_kinds),
+    )?);
     out.retain(is_settled);
     Ok((out, outcomes))
 }
@@ -744,6 +801,7 @@ pub fn prepare_settlement_key(repo: &RepoContent, policy: &Policy) {
     hi(&mut h, repo.tasks.len() as i64);
     for t in &repo.tasks {
         hstr(&mut h, t.id());
+        hopt(&mut h, t.str("kind"));
         hopt(&mut h, t.str("parent"));
         for k in ["targets", "pins", "links"] {
             match t.get(k) {
@@ -1067,6 +1125,13 @@ fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
         let sql = format!("SELECT id, subject, subject_authors FROM tasks WHERE id IN {} AND synthetic = 1 AND kind = 'lead-research' ORDER BY id", a.list(chunk.iter().map(|s| (*s).to_owned())));
         for (id, subject, authors) in ctx.db.all::<(String, Option<String>, String)>(&sql, a.params())? {
             hstr(&mut h, &id); hopt(&mut h, subject.as_deref()); hstr(&mut h, &authors);
+        }
+    }
+    for chunk in failed_refutation_graveyard_task_ids(repo).chunks(500) {
+        let mut a = Args::default();
+        let sql = format!("SELECT id, kind FROM tasks WHERE id IN {} ORDER BY id", a.list(chunk.iter().map(|s| (*s).to_owned())));
+        for (id, kind) in ctx.db.all::<(String, String)>(&sql, a.params())? {
+            hstr(&mut h, &id); hstr(&mut h, &kind);
         }
     }
     if ctx.policy.on(&["points", "exclude_misalignment_receipt_graveyard"]) {

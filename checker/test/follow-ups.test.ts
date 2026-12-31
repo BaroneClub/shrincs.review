@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  checkFollowUpCap, checkFollowUpCreated, checkFollowUpTaskBounds, deriveFollowUps, followUpPolicy, followUpTaskBounds, followUpViews, matchEarlier, matchOpenWork, normaliseText, similar, validateFollowUps,
+  autoTaskFollowUpsInRepo, checkFollowUpCap, checkFollowUpCreated, checkFollowUpTaskBounds, checkLeaseFollowUpTaskBounds, deriveFollowUps, followUpPolicy, followUpTaskBounds, followUpViews, matchEarlier, matchOpenWork, normaliseText, similar, validateFollowUps,
 } from "../src/follow-ups.ts";
+import type { CampaignFile } from "../src/campaigns.ts";
 import type { FollowUp, LeadFrontMatter, RepoContent, TaskFrontMatter } from "../src/model.ts";
 import { pointsForOutcomes } from "../src/points.ts";
 import { deriveFinding } from "../src/derive.ts";
@@ -68,6 +69,96 @@ describe("task-bound follow-up min/max shared rule", () => {
     expect(check("graveyard", { subject: "TASK-046016", reason_code: "claim-survived" })).toEqual(["follow-up.min"]);
     expect(check("graveyard", { subject: "TASK-046016", reason_code: "other" })).toEqual(["follow-up.min"]);
     expect(check("graveyard", { subject: "TASK-046016", reason_code: "null-result" })).toEqual(["follow-up.min"]);
+  });
+
+  it("allows follow_ups on follow_up_max: 0 tasks belonging to terminal_follow_ups: ignore_auto_task campaigns while keeping per-record cap (#219399)", () => {
+    const campaigns: CampaignFile[] = [
+      {
+        path: "campaigns/bitcoin-hashstone/campaign.yaml",
+        data: {
+          id: "bitcoin-hashstone",
+          fan_out: { enabled: false, max_depth: 0, per_task_min: 0, per_task_max: 0, child_priority: 90, child_slots: 1, child_inline_prompt: false, terminal_follow_ups: "ignore_auto_task", total_task_cap: 1000, bypass_daily_asker_cap: true },
+        } as CampaignFile["data"],
+      },
+      {
+        path: "campaigns/ecc-primitives/campaign.yaml",
+        data: {
+          id: "ecc-primitives",
+          fan_out: { enabled: true, max_depth: 1, per_task_min: 2, per_task_max: 2, child_priority: 84, child_slots: 1, child_inline_prompt: true, terminal_follow_ups: "forbid", total_task_cap: 120, bypass_daily_asker_cap: true },
+        } as CampaignFile["data"],
+      },
+    ];
+    const ignoreTask = rec("tasks/TASK-155416.md", {
+      ...(common("TASK-155416", "task") as object),
+      id: "TASK-155416",
+      campaign: "bitcoin-hashstone",
+      follow_up_min: 0,
+      follow_up_max: 0,
+    } as unknown as TaskFrontMatter);
+    const forbidTask = rec("tasks/TASK-160001.md", {
+      ...(common("TASK-160001", "task") as object),
+      id: "TASK-160001",
+      campaign: "ecc-primitives",
+      follow_up_min: 0,
+      follow_up_max: 0,
+    } as unknown as TaskFrontMatter);
+
+    const bounds = followUpTaskBounds([ignoreTask, forbidTask], campaigns);
+    expect(checkFollowUpTaskBounds("graveyard/GRV-1.md", "graveyard", { task: "TASK-155416", follow_ups: [fu(1), fu(2)] }, bounds)).toEqual([]);
+    expect(checkFollowUpTaskBounds("graveyard/GRV-2.md", "graveyard", { task: "TASK-160001", follow_ups: [fu(1)] }, bounds).map((i) => i.rule)).toEqual(["follow-up.max"]);
+
+    // Full validateFollowUps permits 1..3 follow_ups on TASK-155416 and still enforces the 3-per-deliverable cap.
+    const okRepo = repoWith([fu(1), fu(2)], { tasks: [ignoreTask], campaigns });
+    okRepo.findings[0]!.finding.data.task = "TASK-155416";
+    expect(rules(okRepo)).not.toContain("follow-up.max");
+
+    const overCapRepo = repoWith([fu(1), fu(2), fu(3), fu(4)], { tasks: [ignoreTask], campaigns });
+    overCapRepo.findings[0]!.finding.data.task = "TASK-155416";
+    expect(rules(overCapRepo)).toContain("follow-up.cap");
+  });
+
+  it("enforces leased SQLite task_follow_up_max: 0 on PR deliverables (#222637)", () => {
+    const grvWithTwo = `---\nid: GRV-189746\ntype: graveyard\ntask: TASK-958726\nfollow_ups:\n  - {title: t1, question: q1, why: w1, targets: [SPC-root]}\n  - {title: t2, question: q2, why: w2, targets: [SPC-root]}\n---\nbody\n`;
+    const grvEmpty = `---\nid: GRV-189746\ntype: graveyard\ntask: TASK-958726\nfollow_ups: []\n---\nbody\n`;
+    const files = [{ path: "graveyard/GRV-189746.md", status: "added" }];
+    expect(checkLeaseFollowUpTaskBounds({ "graveyard/GRV-189746.md": grvWithTwo }, files, "TASK-958726", 0).map((i) => i.rule)).toEqual(["follow-up.max"]);
+    expect(checkLeaseFollowUpTaskBounds({ "graveyard/GRV-189746.md": grvEmpty }, files, "TASK-958726", 0)).toEqual([]);
+  });
+
+  it("deduplicates auto-task follow-ups against merged graveyard records via subject and about links (#169998)", () => {
+    const grvBySubjectAndAbout = rec("graveyard/GRV-119689.md", {
+      id: "GRV-119689",
+      type: "graveyard",
+      kind: "null-result",
+      subject: "SPC-root",
+      links: [{ type: "about", target: "CON-verify-csv" }],
+      title: "Null result: verify.csv counter stays within 255",
+      summary: "Verified bitcoin-upgrade verify.csv has no stateful counter above 255 and verify.c hashes both counter bytes",
+      what_was_tried: "Checked every row of verify.csv and traced verify.c counter byte hashing",
+    });
+    const r = repoWith(
+      [
+        fu(1, {
+          targets: ["SPC-root"],
+          title: "Check verify.csv counter bound",
+          question: "Verified bitcoin-upgrade verify.csv has no stateful counter above 255 and verify.c hashes both counter bytes?",
+        }),
+        fu(2, {
+          targets: ["CON-verify-csv"],
+          title: "Check verify.c counter byte hashing",
+          question: "Checked every row of verify.csv and traced verify.c counter byte hashing?",
+        }),
+        fu(3, {
+          targets: ["SPC-root"],
+          title: "Distinct open follow-up on hypertree merkle path serialization",
+          question: "Does hypertree merkle path serialization reject truncated trailing witness bytes?",
+        }),
+      ],
+      { graveyard: [grvBySubjectAndAbout as never], nodes: [spcRec("root"), conRec("verify-csv")] },
+    );
+    const leads = deriveFollowUps(r);
+    const selected = autoTaskFollowUpsInRepo(leads, r, followUpPolicy(policy));
+    expect(selected.map((d) => d.id)).toEqual(["LEAD-auto-FND-000001-3"]);
   });
 });
 

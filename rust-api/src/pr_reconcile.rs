@@ -10,7 +10,7 @@
 //! numbers of all open pull requests, or null. `GitHubPullReader` at the end is the client behind it.
 use crate::{
     http_client::{Base, Fault, Http, read_json, send, within}, issuefiler::ReadCredential,
-    audit::{AuditInput, append_audit}, context::{App, CallError, Ctx}, graveyard_mission::restore_misalignment_slots_for_closed_prs, internal::release_fulfilled_leases_for_closed_prs, js, leases::{has_active_lease_room, lease_row, review_release_cooldown, void_foreign_submissions}, ops::handle_event,
+    audit::{AuditInput, append_audit}, context::{App, CallError, Ctx}, db::is_unique_violation, graveyard_mission::restore_misalignment_slots_for_closed_prs, internal::release_fulfilled_leases_for_closed_prs, js, leases::{has_active_lease_room, lease_row, review_release_cooldown, void_foreign_submissions}, ops::handle_event,
     util::{Error, MIN, Ms, Object, Res, iso},
 };
 use parking_lot::Mutex;
@@ -172,10 +172,29 @@ fn release_bogus_orphan_submissions(ctx: &Ctx, pr: i64, request_id: &str, exists
             // way to hold more leases than a claim allows. A misalignment verification lease with no recorded check
             // releases its slot instead of reopening: five valid checks are still required and another verifier must be
             // able to claim the restored slot.
-            let reopen = misalignment.is_none() && exists_and_closed && hard_deadline > now && has_active_lease_room(ctx, holder)?;
-            if reopen {
-                ctx.db.run("UPDATE leases SET state = 'active', release_reason = NULL, ended_at = NULL WHERE id = ? AND state = 'fulfilled'", [&id])?;
+            let can_reopen = misalignment.is_none() && exists_and_closed && hard_deadline > now && has_active_lease_room(ctx, holder)?;
+            let silence_min = js::number_of(ctx.policy.at(&["leases", "expire_after_silence_minutes"]));
+            let silence_iso = if silence_min.is_finite() && silence_min > 0.0 {
+                let candidate = iso(now_ms + (silence_min * MIN as f64) as i64);
+                if candidate < hard_deadline { candidate } else { hard_deadline.clone() }
             } else {
+                hard_deadline.clone()
+            };
+            let reopen = if can_reopen {
+                match ctx.db.try_run(
+                    "UPDATE leases SET state = 'active', release_reason = NULL, ended_at = NULL,
+                        expires_at = CASE WHEN expires_at > ?1 THEN expires_at ELSE ?2 END
+                     WHERE id = ?3 AND state = 'fulfilled'",
+                    params![now, silence_iso, id],
+                ) {
+                    Ok(n) => n > 0,
+                    Err(e) if is_unique_violation(&e) => false,
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                false
+            };
+            if !reopen {
                 ctx.db.run("UPDATE leases SET state = 'released', release_reason = ?, ended_at = ? WHERE id = ? AND state = 'fulfilled'", params![release_reason, &now, &id])?;
                 if release_reason == "invalid-submission" && let Some(lease) = lease_row(ctx, &id)? {
                     review_release_cooldown(ctx, holder, &lease, release_reason, now_ms, request_id)?;
@@ -185,8 +204,36 @@ fn release_bogus_orphan_submissions(ctx: &Ctx, pr: i64, request_id: &str, exists
             actions.push((id, reopen, misalignment));
         }
         for (id, reopen, misalignment) in actions {
+            let closed_unmerged_count = if !reopen && exists_and_closed && misalignment.is_none() {
+                Some(
+                    ctx.db.count(
+                        "SELECT COUNT(*) AS n FROM audit
+                         WHERE object = ? AND op = 'lease.release' AND json_extract(data, '$.closed_pr_unmerged') = 1",
+                        [&id],
+                    )? + 1,
+                )
+            } else {
+                None
+            };
             let (op, next, reason, mut data) = if reopen {
                 ("lease.reopen", "active", "orphan-pr-closed", json!({ "pr": pr, "orphan_pr_closed_before_deadline": true }))
+            } else if let Some(count) = closed_unmerged_count {
+                // Issue #219207: an orphan confirmed-closed PR that releases a fulfilled lease (e.g. while the holder is
+                // at their active lease limit) must carry `closed_pr_unmerged: true` so `in_no_progress_grace` grants the
+                // bounded 60-minute replacement-PR grace window rather than rejecting the replacement PR with `no-lease`.
+                (
+                    "lease.release",
+                    "released",
+                    release_reason,
+                    json!({
+                        "ended_at": now,
+                        "pr": pr,
+                        "release_reason": release_reason,
+                        "orphan_pr_missing_or_closed": true,
+                        "closed_pr_unmerged": true,
+                        "closed_unmerged_count": count,
+                    }),
+                )
             } else {
                 ("lease.release", "released", release_reason, json!({ "pr": pr, "release_reason": release_reason, "orphan_pr_missing_or_closed": true }))
             };

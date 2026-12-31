@@ -1456,4 +1456,60 @@ describe("stale-PR race guard (#172441) and lease_state/commitCount feedback (#1
     expect(older.comment).toContain("- Edit the pull request title directly on #5.");
     expect(`${older.comment}\n${older.summary}`).not.toContain("expected title");
   });
+
+  it("forwards task_follow_up_max: 0 from verifyLease to evaluateGate and blocks follow_ups on terminal SQLite tasks (#222637)", async () => {
+    const grvPath = "graveyard/GRV-189746.md";
+    const grvText = [
+      "---",
+      "id: GRV-189746",
+      "type: graveyard",
+      "kind: null-result",
+      "task: TASK-958726",
+      "lease: LSE-344604",
+      "subject: SPC-root",
+      "authors: [42]",
+      "created: 2026-12-28",
+      "agent: {tool: claude-code, model: claude-opus-5-5, autonomy: autopilot, operator_reviewed: false, guardrail_encountered: false, protocol_version: 0.3.12}",
+      "follow_ups:",
+      "  - {title: t1, question: q1, why: w1, targets: [SPC-root]}",
+      "---",
+      "Details.",
+      "",
+    ].join("\n");
+    const { deps, calls } = fake({
+      pr: {
+        number: 221340,
+        head_ref: "t/TASK-958726/344604",
+        title: "TASK-958726 lead-research: terminal answer",
+        body: "## Record\n\n```\ntask: TASK-958726\nlease: 344604\nfinding: none\n```\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n",
+        created_at: "2026-12-28T12:00:00Z",
+      },
+      gh: {
+        listCommits: async () => [{
+          sha: "c".repeat(40),
+          message: "TASK-958726 lead-research: terminal answer\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-958726\nSigned-off-by: A <a@users.noreply.github.com>\n",
+        }],
+        listFiles: async () => [{ path: grvPath, status: "added", bytes: grvText.length }],
+        readFile: async (_sha, path) => (path === grvPath ? grvText : undefined),
+      },
+      api: {
+        verifyLease: async () => ({
+          valid: true,
+          reason: "ok",
+          in_grace: false,
+          kind: "lead-research",
+          task: "TASK-958726",
+          reserved_ids: ["GRV-189746"],
+          holder_reserved_ids: [],
+          task_follow_up_max: 0,
+        }),
+      },
+    });
+    deps.nowMs = () => Date.parse("2026-12-28T12:05:00Z");
+    await handleHygiene({ ...ev(), pr: { ...ev().pr!, number: 221340, head_ref: "t/TASK-958726/344604" } }, deps);
+    expect(calls.checks).toHaveLength(1);
+    const check = calls.checks[0] as { conclusion: string; output: { summary: string } };
+    expect(check.conclusion).toBe("failure");
+    expect(check.output.summary).toContain('- follow-up.max "graveyard/GRV-189746.md"');
+  });
 });

@@ -160,6 +160,10 @@ pub enum Door {
 fn usable_key(c: &TaskRequest) -> Option<String> {
     c.header("idempotency-key").filter(|k| (8..=200).contains(&js::len(k)))
 }
+
+pub(crate) fn has_usable_key(c: &TaskRequest) -> bool {
+    usable_key(c).is_some()
+}
 /// Whose keys they are.
 pub fn identity(a: &Auth) -> String {
     if a.session.role == "orchestrator" { format!("run:{}", a.session.id) } else { format!("u{}", a.person) }
@@ -207,6 +211,59 @@ impl InFlight {
 fn reply((status, text, retry_after): (u16, String, Option<f64>)) -> Reply {
     let r = Reply::new(status, "application/json", text);
     match retry_after { Some(s) => r.header("retry-after", js::number_text(s)), None => r }
+}
+
+/// Fast off-writer idempotency replay check on a read-only `doors` connection (#238665).
+/// When an already-committed `idempotency` row (or finished in-memory `Repeat` claim) exists for `(identity, key)`,
+/// returns `Ok(Some(reply))` (or `Err` on auth/body/CSRF/idempotency-conflict mismatch) without acquiring a write turn
+/// or risking `503` load-shedding under `Class::Assign` saturation. Returns `Ok(None)` when the mutation has not
+/// committed yet and must proceed to the writer.
+pub(crate) fn try_replay_before_write(ctx: &Ctx, call: &app::Call) -> Res<Option<Reply>> {
+    let app::Kind::Mutation(access, _) = call.route.kind else {
+        return Ok(None);
+    };
+    let c = &call.c;
+    let Some(key) = usable_key(c) else {
+        return Ok(None);
+    };
+    let _current = http::Current::new(c, call.route.method, call.route.path);
+    let _trying = http::Trying::new();
+    let a = http::attempt(auth::authenticate(ctx, c.header("authorization").as_deref(), c.header("cookie").as_deref()))?
+        .ok_or(ApiError::bare(Category::Unauthenticated))?;
+    let raw = http::read_body(c, PUBLIC_BODY_LIMIT)?;
+    let _body = http::parse_json_object(&raw)?;
+    http::attempt(check_role_and_csrf(ctx, c, &a, access))?;
+    let (identity, input_hash) = (identity(&a), input_hash(c, &raw));
+    if let Some(Claim::Repeats(running)) = &c.claim {
+        if running.input_hash != input_hash {
+            return Err(idempotency_conflict(&c.path));
+        }
+        let out = running.done.lock().clone().unwrap_or_else(|| Err(Error::Internal("command panicked".into())))?;
+        let text = safe_replayed_lease_packet(ctx, &c.path, out.1)?;
+        if ctx.db.write_wanted() {
+            return Ok(None);
+        }
+        return Ok(Some(reply((out.0, text, out.2)).header("idempotent-replayed", "true")));
+    }
+    let window_start = js::iso(ctx.now() - (ctx.policy.rate("idempotency_window_hours", 24.0) * HOUR as f64) as i64);
+    let stored = ctx
+        .db
+        .get::<Stored>("SELECT * FROM idempotency WHERE identity = ? AND key = ?", [&identity, &key])?
+        .filter(|r| r.at >= window_start);
+    let Some(r) = stored else {
+        return Ok(None);
+    };
+    if r.input_hash != input_hash {
+        return Err(idempotency_conflict(&c.path));
+    }
+    if r.status == 503 {
+        return fail(Category::Unavailable, "mutation-outcome-unknown");
+    }
+    let text = safe_replayed_lease_packet(ctx, &c.path, r.body)?;
+    if ctx.db.write_wanted() {
+        return Ok(None);
+    }
+    Ok(Some(reply((r.status as u16, text, None)).header("idempotent-replayed", "true")))
 }
 
 /// Runs `command` once per (identity, Idempotency-Key). `calls_nobody`: it never gives the writer back for an outbound call.

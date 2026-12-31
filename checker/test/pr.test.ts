@@ -453,3 +453,67 @@ describe("COV coverage record id and filename lease binding (#58386)", () => {
     expect(check("m/fix", "findings/coverage/COV-LSE-000456.md", "id: COV-LSE-000456\ntask: TASK-000789\nlease: LSE-000789\n")).toEqual([]);
   });
 });
+
+describe("SQLite failed-refutation task-kind fallback (#225725) and dangling taskTargets filtering (#223131)", () => {
+  const md = (fm: string) => `---\n${fm}---\nbody\n`;
+
+  it("rejects failed-refutation graveyard on SQLite TASK-9xxxxx lead-research via input.taskKind fallback while honoring taskKindUnverified (#225725)", () => {
+    const grvPath = "graveyard/GRV-181700.md";
+    const baseInput = {
+      branch: "t/TASK-958731/326768",
+      title: "TASK-958731 lead-research: algebraic check",
+      body: "- [x] No writes outside the `shrincsnet` organisation",
+      commits: [{ message: msg("TASK-958731") }],
+      files: [{ path: grvPath, status: "added" as const, bytes: 120 }],
+      contents: { [grvPath]: md("id: GRV-181700\ntype: graveyard\nkind: failed-refutation\ntask: TASK-958731\nsubject: SPC-root\n") },
+    };
+    const rejected = checkPr({ ...baseInput, taskKind: "lead-research" }, policy);
+    expect(rules(rejected.issues)).toContain("graveyard.failed-refutation-task-kind");
+
+    const unverified = checkPr({ ...baseInput, taskKind: "lead-research", taskKindUnverified: true }, policy);
+    expect(rules(unverified.issues)).not.toContain("graveyard.failed-refutation-task-kind");
+
+    const allowedRefute = checkPr(
+      {
+        ...baseInput,
+        title: "TASK-958731 refute-attempt: algebraic check",
+        taskKind: "refute-attempt",
+      },
+      policy,
+    );
+    expect(rules(allowedRefute.issues)).not.toContain("graveyard.failed-refutation-task-kind");
+  });
+
+  it("ignores dangling taskTargets missing from knownTargets/repo while enforcing existing targets (#223131)", () => {
+    const grvPath = "graveyard/GRV-190791.md";
+    const branch = parseBranch("t/TASK-984718/345956");
+    const files = [{ path: grvPath, status: "added" as const, bytes: 120 }];
+    const contents = {
+      [grvPath]: md(
+        "id: GRV-190791\ntype: graveyard\nkind: null-result\ntask: TASK-984718\nlease: LSE-345956\nsubject: COD-net-node-p2mr-checksignature\nlinks:\n  - {type: about, target: COD-net-node-p2mr-checksignature}\n",
+      ),
+    };
+    const knownTargets = new Set(["COD-net-node-p2mr-checksignature", "SPC-root"]);
+
+    // Without knownTargets, the missing target causes record.target-mismatch; with knownTargets, dangling target is ignored!
+    expect(
+      rules(checkRecordTaskBinding(branch, files, contents, { taskTargets: ["COD-net-node-p2mr-interpreter"] })),
+    ).toEqual(["record.target-mismatch"]);
+    expect(
+      checkRecordTaskBinding(branch, files, contents, {
+        taskTargets: ["COD-net-node-p2mr-interpreter"],
+        knownTargets,
+      }),
+    ).toEqual([]);
+
+    // Mixed dangling + existing target still requires overlapping the existing target.
+    expect(
+      rules(
+        checkRecordTaskBinding(branch, files, contents, {
+          taskTargets: ["COD-net-node-p2mr-interpreter", "SPC-root"],
+          knownTargets,
+        }),
+      ),
+    ).toEqual(["record.target-mismatch"]);
+  });
+});

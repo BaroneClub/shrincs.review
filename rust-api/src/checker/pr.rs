@@ -1,12 +1,15 @@
 //! Pull request rules that the MCP tool `validate_draft` uses. Mirrors parts of checker/src/pr.ts.
 //! Not ported: everything else of the gate. `files` is the one new file that a draft is.
 use super::{
+    interned::Id,
     issues::{Issue, err},
     lint_notify::lint_notifications,
+    model::RepoContent,
     schema::{FINDING_TYPES, TASK_KINDS, VERDICTS},
 };
 use crate::js;
 use regex::Regex;
+use rustc_hash::FxHashSet;
 use serde_json::Value;
 use std::sync::LazyLock;
 
@@ -156,11 +159,75 @@ fn record_references_any_target(data: &Value, task_targets: &indexmap::IndexSet<
     false
 }
 
+struct KnownRepoTargets(FxHashSet<Id>);
+
+/// Whether `id` exists as an indexed graph/record node in `repo` (mirrors `indexRepo(repo).nodes.has(id)` in TS; #223131).
+pub fn repo_has_target(repo: &RepoContent, id: &str) -> bool {
+    let known = repo.memo.get(|| {
+        let mut ids = FxHashSet::default();
+        for slice in [
+            repo.pins.as_slice(),
+            &repo.tasks,
+            &repo.reviews,
+            &repo.decisions,
+            &repo.leads,
+            &repo.graveyard,
+            &repo.nodes,
+            &repo.coverage,
+        ] {
+            for r in slice {
+                if let Some(id) = r.str("id").filter(|s| !s.is_empty()) {
+                    ids.insert(Id::new(id));
+                }
+            }
+        }
+        for b in &repo.findings {
+            for r in std::iter::once(&b.finding).chain(&b.reviews).chain(&b.decisions) {
+                if let Some(id) = r.str("id").filter(|s| !s.is_empty()) {
+                    ids.insert(Id::new(id));
+                }
+            }
+        }
+        KnownRepoTargets(ids)
+    });
+    known.0.contains(id)
+}
+
 pub fn check_record_task_binding(branch: &BranchInfo, path: &str, data: &Value) -> Vec<Issue> {
     check_record_task_binding_with_targets(branch, path, data, &[])
 }
 
 pub fn check_record_task_binding_with_targets(branch: &BranchInfo, path: &str, data: &Value, task_targets: &[String]) -> Vec<Issue> {
+    check_record_task_binding_with_known_targets(branch, path, data, task_targets, None)
+}
+
+/// Same as [`check_record_task_binding_with_targets`], filtering `task_targets` against targets that exist in `repo`
+/// so tasks referencing dangling/missing graph nodes do not trap deliverables in a `record.target-mismatch` vs
+/// `link.dangling` catch-22 (#223131).
+pub fn check_record_task_binding_in_repo(
+    branch: &BranchInfo,
+    path: &str,
+    data: &Value,
+    task_targets: &[String],
+    repo: Option<&RepoContent>,
+) -> Vec<Issue> {
+    match repo {
+        Some(r) => {
+            let own_id = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+            let exists = |t: &str| own_id == Some(t) || repo_has_target(r, t);
+            check_record_task_binding_with_known_targets(branch, path, data, task_targets, Some(&exists))
+        }
+        None => check_record_task_binding_with_known_targets(branch, path, data, task_targets, None),
+    }
+}
+
+pub fn check_record_task_binding_with_known_targets(
+    branch: &BranchInfo,
+    path: &str,
+    data: &Value,
+    task_targets: &[String],
+    target_exists: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Issue> {
     static TASK_BOUND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:findings/FND-[^/]+/finding\.md|findings/coverage/COV-[^/]+\.md|graveyard/GRV-[^/]+\.md|web/dossiers/DOS-[^/]+\.md)$").unwrap());
     let Some(task) = branch.task.as_deref().filter(|_| TASK_BOUND.is_match(path)) else { return vec![] };
     let given = |key: &str| data.get(key).filter(|v| !v.is_null() && v.as_str() != Some("")).map(|v| js::string_of(Some(v)));
@@ -207,7 +274,11 @@ pub fn check_record_task_binding_with_targets(branch: &BranchInfo, path: &str, d
         }
     }
     if task != "unsolicited-finding" && !path.starts_with("web/dossiers/") {
-        let target_set: indexmap::IndexSet<&str> = task_targets.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
+        let target_set: indexmap::IndexSet<&str> = task_targets
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !t.is_empty() && target_exists.is_none_or(|exists| exists(t)))
+            .collect();
         if !target_set.is_empty() && !record_references_any_target(data, &target_set) {
             let joined = target_set.iter().copied().collect::<Vec<_>>().join(", ");
             out.push(err(path, "record.target-mismatch", format!("this record shares no target, subject, link or pin with task {task} targets ({joined})")));
@@ -480,6 +551,32 @@ pub fn check_graveyard_failed_refutation_task_kind(path: &str, data: &Value, tas
         "graveyard.failed-refutation-task-kind",
         format!("graveyard records with kind: failed-refutation are only allowed for refute-attempt tasks (this task has kind {tk}; use kind: null-result)"),
     )]
+}
+
+/// Issues #123416 & #225725: branch-aware `failed-refutation` task-kind check mirroring `checker/src/pr.ts`.
+/// Resolves the record's task from `repo.tasks` when present, falling back to `input_task_kind` (from lease verification
+/// or `validate_draft`) when `!task_kind_unverified` and the record's task matches the PR branch's / lease's task.
+pub fn check_graveyard_failed_refutation_task_kind_for_branch(
+    branch: Option<&BranchInfo>,
+    path: &str,
+    data: &Value,
+    repo: Option<&RepoContent>,
+    input_task_kind: Option<&str>,
+    task_kind_unverified: bool,
+) -> Vec<Issue> {
+    if branch.is_some_and(|b| b.kind == "maintainer") {
+        return vec![];
+    }
+    let record_task = data
+        .get("task")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| data.get("subject").and_then(Value::as_str).filter(|s| s.starts_with("TASK-")));
+    let from_repo = record_task.and_then(|tid| repo?.tasks.iter().find(|t| t.id() == tid)?.str("kind"));
+    let branch_task = branch.and_then(|b| b.task.as_deref());
+    let can_fallback = branch_task.is_none() || record_task.is_none() || branch_task == record_task;
+    let fallback_kind = (!task_kind_unverified && can_fallback).then_some(input_task_kind).flatten();
+    check_graveyard_failed_refutation_task_kind(path, data, from_repo.or(fallback_kind))
 }
 
 #[cfg(test)]

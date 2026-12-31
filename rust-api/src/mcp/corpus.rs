@@ -839,8 +839,25 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
 
     let assessment = memoized_reads(derive_ctx(ctx, Some(repo))?);
     let mut live = prev.live.clone();
+    let mut follow_up_tasks = HashMap::new();
+    let mut live_task_states = HashMap::new();
+    let tasks = ctx.db.all::<(String, String, Option<String>, i64)>(
+        "SELECT id, base_state, subject, synthetic FROM tasks WHERE synthetic = 0 OR (synthetic = 1 AND kind = 'lead-research' AND subject IS NOT NULL)", [],
+    )?;
+    for (id, state, subject, synthetic) in tasks {
+        if synthetic == 1 && let Some(subject) = subject.filter(|s| !s.is_empty()) {
+            follow_up_tasks.insert(subject, (id, state));
+        } else if synthetic == 0 {
+            if let Some(i) = prev.base.index.get(id.as_str()).filter(|i| prev.base.entries[**i as usize].kind == "task") {
+                live[*i as usize].0 = Some(Id::new(&state));
+            }
+            live_task_states.insert(id, state);
+        }
+    }
+    let live_task_states_changed = live_task_states != *prev.live_task_states;
+    let live_task_states = Arc::new(live_task_states);
     let mut outcomes = prev.outcomes.clone();
-    let mut outcome_impacted = prev.atlas_stale;
+    let mut outcome_impacted = prev.atlas_stale || live_task_states_changed;
     let mut derived_impacted = false;
 
     for (id, entry_idx, finding_idx) in finding_targets {
@@ -890,7 +907,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
             follow_ups: Some(prev.follow_ups()),
             dctx: Some(&assessment),
             assessments: Some(&prev.assessments),
-            live_task_states: Some(&prev.live_task_states),
+            live_task_states: Some(&live_task_states),
             ..Default::default()
         })?;
         (atlas, Arc::new(OnceLock::new()), now_ms)
@@ -905,8 +922,8 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
         derived_incoming,
         derived_words: OnceLock::new(),
         outcomes,
-        follow_up_tasks: prev.follow_up_tasks.clone(),
-        live_task_states: prev.live_task_states.clone(),
+        follow_up_tasks,
+        live_task_states,
         node_statuses: prev.node_statuses.clone(),
         assessments: prev.assessments.clone(),
         designations,

@@ -3223,9 +3223,12 @@ fn unlinked_retire_rule(ctx: &Ctx, t: &TaskRow) -> Res<Option<(usize, Vec<String
         return Ok(None);
     }
     let reopened = ctx.db.get::<String>("SELECT at FROM audit WHERE object = ? AND op = 'task.state' AND reason = ? ORDER BY seq DESC LIMIT 1", [&t.id, ANSWER_REVERTED])?.unwrap_or_default();
-    let rows = ctx.db.all::<(String, i64)>(
+    let raw_rows = ctx.db.all::<(String, i64)>(
         "SELECT id, holder FROM leases WHERE task = ? AND state = 'released' AND release_reason = 'already-reported' AND COALESCE(ended_at, '') > ? ORDER BY issued_at, id", [&t.id, &reopened],
     )?;
+    let ar_candidates: Vec<(String, String, i64)> = raw_rows.iter().map(|(id, h)| (id.clone(), t.id.clone(), *h)).collect();
+    let cited = crate::leases::filter_cited_already_reported_leases(ctx, &ar_candidates)?;
+    let rows: Vec<(String, i64)> = raw_rows.into_iter().filter(|(id, _)| cited.contains(id)).collect();
     // SEC-15 / SEC-29: Count distinct non-cluster / non-linked independent people so sybil accounts in a flagged cluster
     // cannot pool `already-reported` releases to retire open unanswered questions.
     let independent = if rows.is_empty() {

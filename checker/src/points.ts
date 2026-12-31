@@ -1274,6 +1274,8 @@ export interface ObjectPointsFacts {
   acceptedProofSubjects?: ReadonlySet<string>;
   /** Server-identified `#misalignment` verification-receipt or `refuted-finding` graveyard record IDs (#68744). */
   excludedGraveyardSubjects?: ReadonlySet<string>;
+  /** Optional SQLite task-kind lookup (`TASK-*` -> `TaskKind`) for synthetic tasks absent from `repo.tasks` (#225725). */
+  extraTaskKinds?: ReadonlyMap<string, string> | Record<string, string>;
 }
 
 /** One accepted object and what `objectPoints` makes of it (for the public explanation and the dry run). */
@@ -1333,7 +1335,12 @@ function proofAcceptedAt(
  * curated nodes and deliverables, and REQ-908 acceptance (`proofAcceptedAt`: accepting decision, or `prover_verified`
  * designation plus `statement_check_quorum`) for `PRF-*` proofs. Deprecated or superseded nodes are not accepted.
  */
-export function acceptedObjects(repo: RepoContent, ctx: DeriveContext, sup: ReadonlyMap<string, string[]> = supersessions(repo, ctx)): AcceptedObject[] {
+export function acceptedObjects(
+  repo: RepoContent,
+  ctx: DeriveContext,
+  sup: ReadonlyMap<string, string[]> = supersessions(repo, ctx),
+  extraTaskKinds?: ReadonlyMap<string, string> | Record<string, string>,
+): AcceptedObject[] {
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
   for (const r of repo.reviews) {
     const list = bySubject.get(r.data.subject);
@@ -1364,6 +1371,17 @@ export function acceptedObjects(repo: RepoContent, ctx: DeriveContext, sup: Read
     } else consider(n, prefix === "TVS" ? "vectors-accepted" : prefix === "ADP" ? "adapter-accepted" : prefix === "EXP" ? "explainer-approved" : prefix === "DIG" ? "web-digest-accepted" : prefix === "TOP" ? "web-topic-accepted" : undefined);
   }
   const taskKindById = new Map<string, string>();
+  if (extraTaskKinds) {
+    if (extraTaskKinds instanceof Map || typeof (extraTaskKinds as ReadonlyMap<string, string>).entries === "function") {
+      for (const [id, kind] of (extraTaskKinds as ReadonlyMap<string, string>).entries()) {
+        if (typeof id === "string" && typeof kind === "string") taskKindById.set(id, kind);
+      }
+    } else {
+      for (const [id, kind] of Object.entries(extraTaskKinds as Record<string, string>)) {
+        if (typeof kind === "string") taskKindById.set(id, kind);
+      }
+    }
+  }
   for (const t of repo.tasks) {
     if (typeof t.data.id === "string" && typeof t.data.kind === "string") taskKindById.set(t.data.id, t.data.kind);
   }
@@ -1598,7 +1616,7 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
     );
   };
 
-  const accepted = acceptedObjects(repo, ctx, sup);
+  const accepted = acceptedObjects(repo, ctx, sup, facts.extraTaskKinds);
   const objectClass = new Map<string, MissionClassification>();
   const objectStrata = new Map<string, Stratum>();
   for (const a of accepted) {

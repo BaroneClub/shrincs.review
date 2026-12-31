@@ -1,7 +1,7 @@
 // Which open PRs the train may take (ADR 5098). The PR-level rules are the merge-queue Lambda's own (imported, not
 // copied): the gate from its pinned App on the exact head and bound to this PR, no failed check on the head, no hold
 // label, no `m/` branch, no draft. The train adds: the PR's own `record-pr` job passed, the PR is not already in
-// GitHub's queue, and (checked again on the mirror) every file is a record addition. One GraphQL query reads 50 PRs.
+// GitHub's queue, and (checked again on the mirror) every file is a record addition. One GraphQL query reads 25 PRs.
 import * as Schema from "effect/Schema";
 import { failedChecks, HOLD_LABELS, pendingChecks, RECORD_ONLY_PATH_RE } from "../../lambdas/merge-queue/handler.ts";
 import type { CheckRun } from "../../lambdas/merge-queue/ports.ts";

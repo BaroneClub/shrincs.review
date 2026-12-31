@@ -434,9 +434,12 @@ fn sec15_review_debt_release_submitted_invalid_submission_guardrail_and_retire()
 
     // 2 releases from clustered accounts (5101 + 5102) + 1 from independent 5103 = only 2 independent people -> must NOT retire (< 3)!
     for (i, holder) in [(1, 5101i64), (2, 5102i64), (3, 5103i64)] {
+        let lid = format!("LSE-ar-{i}");
         ctx.db.run("INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, last_checkpoint_at, expires_at, hard_deadline, state, release_reason, ended_at)
             VALUES (?, 'TASK-lr-retire', 1, ?, 'lead-research', '{\"model\":\"claude-opus-5-5\"}', ?, ?, ?, ?, ?, 'released', 'already-reported', ?)",
-            params![format!("LSE-ar-{i}"), holder, now, now, now, future_iso, future_iso, now]).unwrap();
+            params![&lid, holder, now, now, now, future_iso, future_iso, now]).unwrap();
+        ctx.db.run("INSERT INTO notes (lease, task, author, type, content, flags, at) VALUES (?, 'TASK-lr-retire', ?, 'outcome', 'Already covered by FND-000001', '[]', ?)",
+            params![&lid, holder, now]).unwrap();
     }
     assert_eq!(settle_answered(&ctx, "TASK-lr-retire", "r-ret-1", "system:dispatcher", None).unwrap(), None, "cluster accounts must collapse; 2 independent < 3");
 
@@ -447,6 +450,8 @@ fn sec15_review_debt_release_submitted_invalid_submission_guardrail_and_retire()
     ctx.db.run("INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, last_checkpoint_at, expires_at, hard_deadline, state, release_reason, ended_at)
         VALUES ('LSE-ar-4', 'TASK-lr-retire', 1, 5104, 'lead-research', '{\"model\":\"claude-opus-5-5\"}', ?, ?, ?, ?, ?, 'released', 'already-reported', ?)",
         params![now, now, now, future_iso, future_iso, now]).unwrap();
+    ctx.db.run("INSERT INTO notes (lease, task, author, type, content, flags, at) VALUES ('LSE-ar-4', 'TASK-lr-retire', 5104, 'outcome', 'Already covered by FND-000001', '[]', ?)",
+        [&now]).unwrap();
     assert_eq!(settle_answered(&ctx, "TASK-lr-retire", "r-ret-2", "system:dispatcher", None).unwrap(), Some("retired"));
 }
 

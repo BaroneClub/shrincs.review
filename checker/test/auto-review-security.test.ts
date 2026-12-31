@@ -1,5 +1,7 @@
 // Regressions for #55951 (rejection severity bypassing high/critical confirmation) and #63500 (mirror_feedback
 // rendering with Part 8 untrusted envelopes, narrower_claim/evidence_receipts, and outcome/control/attestation rubric).
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AUTO_REVIEW_SYSTEM,
@@ -12,6 +14,7 @@ import {
   type Designation,
 } from "../src/auto-review.ts";
 import { envelope } from "../src/envelope.ts";
+import { loadPolicy } from "../src/policy.ts";
 
 const rawOutput = (verdict: string, severity: string | null) =>
   JSON.stringify({
@@ -130,5 +133,31 @@ describe("auto-review prompt mirror_feedback, review signals, and rubric (#63500
     expect(AUTO_REVIEW_SYSTEM).toMatch(/matched control/i);
     expect(AUTO_REVIEW_SYSTEM).toMatch(/error.*skipped.*proves nothing/i);
     expect(AUTO_REVIEW_SYSTEM).toMatch(/Mirror feedback/i);
+  });
+
+  it("aligns out_of_scope rules and citations across policy/severity.yaml, AUTO_REVIEW_SYSTEM, and finding-review.md (#243191)", () => {
+    const root = resolve(import.meta.dirname, "..", "..");
+    const pol = loadPolicy(root) as unknown as { severity: { out_of_scope: { id: string; summary: string }[] } };
+    const ids = pol.severity.out_of_scope.map((x) => x.id);
+    expect(ids).toEqual([
+      "timing-on-non-ct-pins",
+      "third-party-zero-days",
+      "bitcoin-qt-gui",
+      "unmodified-non-shrincs-rpc",
+      "generic-upstream-core-without-nexus",
+      "standalone-inventory-only-pins",
+    ]);
+
+    expect(AUTO_REVIEW_SYSTEM).toContain("finding-scope.ts Rule A");
+    expect(AUTO_REVIEW_SYSTEM).toContain("finding-scope.ts Rule B1");
+    expect(AUTO_REVIEW_SYSTEM).toContain("finding-scope.ts Rule B2");
+    expect(AUTO_REVIEW_SYSTEM).toContain("protocol §10.1");
+    expect(AUTO_REVIEW_SYSTEM).toContain("protocol §10.2");
+
+    const template = readFileSync(resolve(root, "protocol", "templates", "finding-review.md"), "utf8");
+    expect(template).toContain("`protocol §10.2`");
+    expect(template).toContain("`protocol §10.1`");
+    expect(template).toContain("`checker/src/finding-scope.ts` Rules A / B1 / B2");
+    expect(template).toContain("is within mission scope for review");
   });
 });

@@ -8,13 +8,13 @@
 use crate::checker::packed_json::{Fields, Json};
 use crate::{
     audit::{AuditInput, append_audit},
-    checker::{envelope::{envelope, new_boundary}, follow_ups::{Asked, follow_up_policy}},
+    checker::{envelope::{envelope, new_boundary}, follow_ups::{Asked, follow_up_policy}, pr::repo_has_target},
     context::Ctx,
     db::Args,
     implementers::{AskInput, AskKind, EntryRow, ask_policy, asks_today, contributor_text, is_implementer, open_ask_task, store_ask},
     js::{self, DAY, number_text},
     people::{PersonRow, effective_tier, is_maintainer, require_person, sync_exception},
-    replenish::{SOURCED_SUBJECT_PREFIX, after_sourced_question, check_sourced_question, require_sourcing_room, sourced_duplicate_among_new_entries, sourced_duplicate_of, sourcing_lease_for},
+    replenish::{SOURCED_SUBJECT_PREFIX, SourcingLease, after_sourced_question, check_sourced_question, require_sourcing_room, sourced_duplicate_among_new_entries, sourced_duplicate_of, sourcing_lease_for},
     task_catalog::Loose,
     tasks::{MERGED_LEASE_SQL, SlotCounts, UNBOUNDED, live_state},
     util::{ApiError, Category, Error, Object, Res, fail, invalid, string_array},
@@ -102,6 +102,30 @@ fn targets_of(v: Option<&Value>) -> Res<Vec<String>> {
         Some(t) => Ok(t.into_iter().collect::<IndexSet<_>>().into_iter().collect()),
         None => invalid(format!("targets: up to {TARGETS_MAX} record IDs (e.g. [\"FND-000012\", \"SPC-wots-c\"])")),
     }
+}
+
+/// Reject question targets absent from the merged `RepoContent` index (#223131) so intake never spawns a task whose
+/// deliverables are trapped between `link.dangling` and `record.target-mismatch`.
+fn check_question_targets_exist(ctx: &Ctx, targets: &[String], src: Option<&SourcingLease>) -> Res {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let Some(repo) = ctx.repo.as_deref().filter(|r| !r.nodes.is_empty()) else { return Ok(()) };
+    if !ctx.policy.on(&["dispatch", "mcp_validate_draft_task_targets"]) && ctx.policy.at(&["dispatch", "version"]).is_some() {
+        return Ok(());
+    }
+    for t in targets {
+        if src.is_some_and(|s| s.area == *t) || repo_has_target(repo, t) {
+            continue;
+        }
+        if t.starts_with("IMN-") && ctx.db.exists("SELECT 1 FROM implementer_entries WHERE id = ? AND kind = 'focus'", [t.as_str()])? {
+            continue;
+        }
+        return invalid(format!(
+            "targets: unknown target {t} (every target must be an existing merged record ID on main)"
+        ));
+    }
+    Ok(())
 }
 
 fn is_net_node_target(t: &str) -> bool {
@@ -332,6 +356,7 @@ pub fn ask_question(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> 
         check_sourced_question(ctx, src, &title, &question, &targets)?;
         require_sourcing_room(ctx, src)?;
     }
+    check_question_targets_exist(ctx, &targets, src_pre.as_ref())?;
     // Implementers and maintainers ask without a daily cap and never wait in the queue (owner decision 2026-12-13).
     let free = is_implementer(ctx, person)? || is_maintainer(ctx, person);
     let qp = queue_policy(ctx);
@@ -442,7 +467,66 @@ pub fn question_view(ctx: &Ctx, r: &EntryRow, boundary: Option<&str>) -> Res<Val
 pub fn question_views_page_with_total(
     ctx: &Ctx, boundary: Option<&str>, target: Option<&str>, id: Option<&str>, offset: usize, limit: Option<usize>, newest_first: bool,
 ) -> Res<(usize, Vec<Value>)> {
+    question_views_page_filtered(ctx, boundary, target, id, None, offset, limit, newest_first)
+}
+
+/// Same as [`question_views_page_with_total`], with optional live question/task `state` filtering
+/// (`open`, `closed`, `any`, or a specific live `task_state` such as `full`, `awaiting-outcome`, `paused`, `done`, `retired`).
+#[allow(clippy::too_many_arguments)]
+pub fn question_views_page_filtered(
+    ctx: &Ctx,
+    boundary: Option<&str>,
+    target: Option<&str>,
+    id: Option<&str>,
+    state: Option<&str>,
+    offset: usize,
+    limit: Option<usize>,
+    newest_first: bool,
+) -> Res<(usize, Vec<Value>)> {
     let boundary = boundary.map_or_else(|| new_boundary(ctx), str::to_owned);
+    let state = state.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("any"));
+    let derived_task_state_sql = "(CASE
+        WHEN t.id IS NULL THEN NULL
+        WHEN t.base_state != 'open' THEN t.base_state
+        WHEN typeof(t.slots) IN ('integer', 'real') THEN
+            CASE
+                WHEN t.slots = 0 THEN 'open'
+                WHEN COALESCE(occ.f, 0) >= t.slots AND COALESCE(occ.m, 0) >= t.slots THEN 'done'
+                WHEN COALESCE(occ.f, 0) >= t.slots THEN 'awaiting-outcome'
+                WHEN (COALESCE(occ.a, 0) + COALESCE(occ.f, 0)) >= t.slots THEN 'full'
+                ELSE 'open'
+            END
+        WHEN typeof(t.slots) = 'text' THEN
+            CASE
+                WHEN trim(t.slots) = '' OR trim(t.slots) IN ('0', '0.0', '-0', '+0') THEN 'done'
+                WHEN CAST(t.slots AS REAL) != 0.0 AND trim(t.slots) GLOB '[-+0-9.]*' THEN
+                    CASE
+                        WHEN COALESCE(occ.f, 0) >= CAST(t.slots AS REAL) AND COALESCE(occ.m, 0) >= CAST(t.slots AS REAL) THEN 'done'
+                        WHEN COALESCE(occ.f, 0) >= CAST(t.slots AS REAL) THEN 'awaiting-outcome'
+                        WHEN (COALESCE(occ.a, 0) + COALESCE(occ.f, 0)) >= CAST(t.slots AS REAL) THEN 'full'
+                        ELSE 'open'
+                    END
+                ELSE 'open'
+            END
+        ELSE 'open'
+    END)";
+    let open_occ_cte = format!(
+        "WITH open_occ AS (
+            SELECT l.task AS task,
+                   SUM(CASE WHEN l.state = 'active' THEN 1 ELSE 0 END) AS a,
+                   SUM(CASE WHEN l.state = 'fulfilled' THEN 1 ELSE 0 END) AS f,
+                   SUM(CASE WHEN {MERGED_LEASE_SQL} THEN 1 ELSE 0 END) AS m
+            FROM leases l
+            WHERE l.state IN ('active', 'fulfilled')
+              AND l.task IN (
+                  SELECT DISTINCT e2.round_task
+                  FROM implementer_entries e2
+                  JOIN tasks t2 ON t2.id = e2.round_task
+                  WHERE e2.kind = 'question' AND t2.base_state = 'open'
+              )
+            GROUP BY l.task
+        ) "
+    );
     let build_filter = |args: &mut Args| -> String {
         let mut filter = String::from(
             "e.kind = 'question' AND e.id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')",
@@ -457,14 +541,28 @@ pub fn question_views_page_with_total(
                 " AND (instr({target}, ',') = 0 AND instr(',' || e.link || ',', ',' || {target} || ',') > 0)"
             ));
         }
+        if let Some(st) = state {
+            match st {
+                "open" => filter.push_str(&format!(" AND ({derived_task_state_sql} IS NULL OR {derived_task_state_sql} NOT IN ('done', 'retired'))")),
+                "closed" => filter.push_str(&format!(" AND {derived_task_state_sql} IN ('done', 'retired')")),
+                other => {
+                    let param = args.put(other.to_owned());
+                    filter.push_str(&format!(" AND {derived_task_state_sql} = {param}"));
+                }
+            }
+        }
         filter
     };
     let mut count_args = Args::default();
     let count_filter = build_filter(&mut count_args);
-    let total = ctx.db.count(
-        &format!("SELECT COUNT(*) AS n FROM implementer_entries e WHERE {count_filter}"),
-        count_args.params(),
-    )? as usize;
+    let count_sql = if state.is_some() {
+        format!(
+            "{open_occ_cte}SELECT COUNT(*) AS n FROM implementer_entries e LEFT JOIN tasks t ON t.id = e.round_task LEFT JOIN open_occ occ ON occ.task = t.id WHERE {count_filter}"
+        )
+    } else {
+        format!("SELECT COUNT(*) AS n FROM implementer_entries e WHERE {count_filter}")
+    };
+    let total = ctx.db.count(&count_sql, count_args.params())? as usize;
     if total == 0 || offset >= total {
         return Ok((total, vec![]));
     }
@@ -473,13 +571,18 @@ pub fn question_views_page_with_total(
     let order = if newest_first { "e.at DESC, e.id DESC" } else { "e.at, e.id" };
     let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
     let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    let (cte_prefix, occ_join) = if state.is_some() {
+        (open_occ_cte.as_str(), "LEFT JOIN open_occ occ ON occ.task = t.id ")
+    } else {
+        ("", "")
+    };
     let sql = format!(
-        "SELECT e.id, e.kind, e.subject, e.author, e.version, e.supersedes, e.category, e.body, e.link, e.round_task, e.why, e.at,
+        "{cte_prefix}SELECT e.id, e.kind, e.subject, e.author, e.version, e.supersedes, e.category, e.body, e.link, e.round_task, e.why, e.at,
                 p.login AS asker_login, t.base_state AS task_base_state, t.slots AS task_slots, t.priority AS task_priority
          FROM implementer_entries e
          LEFT JOIN people p ON p.id = e.author
          LEFT JOIN tasks t ON t.id = e.round_task
-         WHERE {filter} ORDER BY {order} LIMIT {} OFFSET {}",
+         {occ_join}WHERE {filter} ORDER BY {order} LIMIT {} OFFSET {}",
         args.put(limit),
         args.put(offset),
     );
