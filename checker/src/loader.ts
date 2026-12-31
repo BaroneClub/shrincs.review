@@ -289,6 +289,7 @@ export function governancePaths(root: string) {
     bug_credits: join(g, "bug-credits.yaml"),
     trusted_reporters: join(g, "trusted-reporters.yaml"),
     unranked: join(g, "unranked.yaml"),
+    prize_claims: join(g, "prize-claims.yaml"),
   } satisfies Record<keyof GovernanceRoster, string>;
 }
 

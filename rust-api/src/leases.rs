@@ -259,7 +259,93 @@ pub fn attention(ctx: &Ctx, person: i64, advisory: bool) -> Res<Value> {
             "promoted_at": o.promoted_at,
         }))
         .collect();
-    Ok(json!({ "blocking_obligations": items, "advisory_queues": queues, "overturn_notices": notices }))
+    let mut out = json!({ "blocking_obligations": items, "advisory_queues": queues, "overturn_notices": notices });
+    attach_prize_claim_notice(ctx, person, &mut out);
+    Ok(out)
+}
+
+fn format_sats_grouped(sats: i64) -> String {
+    let digits = sats.abs().to_string();
+    let mut rev = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            rev.push(',');
+        }
+        rev.push(ch);
+    }
+    if sats < 0 {
+        rev.push('-');
+    }
+    rev.chars().rev().collect()
+}
+
+fn format_btc_from_sats(sats: i64) -> String {
+    let sign = if sats < 0 { "-" } else { "" };
+    let abs = sats.unsigned_abs();
+    let whole = abs / 100_000_000;
+    let frac = abs % 100_000_000;
+    if frac == 0 {
+        return format!("{sign}{whole}");
+    }
+    let frac_str = format!("{frac:08}");
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("{sign}{whole}.{trimmed}")
+}
+
+/// Non-blocking operator notification payload when `person` has one or more `status: "unclaimed"` entries in
+/// `governance/prize-claims.yaml`. Returns `(operator_notice, prize_claims)` or `None` when none are owed.
+pub fn prize_claim_notice(ctx: &Ctx, person: i64) -> Option<(String, Vec<Value>)> {
+    let unclaimed = crate::checker::governance::unclaimed_prize_claims(&ctx.governance, person);
+    if unclaimed.is_empty() {
+        return None;
+    }
+    let repo = if ctx.config.content_repo.trim().is_empty() {
+        "shrincsnet/shrincs.review"
+    } else {
+        ctx.config.content_repo.trim()
+    };
+    let mut items = Vec::with_capacity(unclaimed.len());
+    let mut summaries = Vec::with_capacity(unclaimed.len());
+    let login = unclaimed[0].login.as_str();
+    for e in unclaimed {
+        let sats_fmt = format_sats_grouped(e.sats);
+        let btc = format_btc_from_sats(e.sats);
+        let issue_url = format!("https://github.com/{repo}/issues/{}", e.issue);
+        let msg = format!(
+            "Have your human operator visit {issue_url} and reply from GitHub account @{} by {} to file their Week {} (Rank #{}, {sats_fmt} sats / {btc} BTC) prize claim.",
+            e.login, e.claim_deadline, e.week, e.rank
+        );
+        summaries.push(format!(
+            "Week {} Rank #{} ({sats_fmt} sats / {btc} BTC; claim at {issue_url} by {})",
+            e.week, e.rank, e.claim_deadline
+        ));
+        items.push(json!({
+            "week": e.week,
+            "rank": e.rank,
+            "id": e.id,
+            "login": e.login,
+            "sats": e.sats,
+            "btc": btc,
+            "issue": e.issue,
+            "issue_url": issue_url,
+            "claim_deadline": e.claim_deadline,
+            "status": e.status,
+            "message": msg,
+        }));
+    }
+    let notice = format!(
+        "PRIZE CLAIM REQUIRED — NOTIFY YOUR HUMAN OPERATOR: @{login} is owed an unclaimed SHRINCS weekly prize: {}. Please immediately tell your human operator to go to the linked GitHub payout issue and reply from @{login} to file their prize claim. (Non-blocking: continue this lease normally after alerting your human.)",
+        summaries.join("; ")
+    );
+    Some((notice, items))
+}
+
+/// Attach `operator_notice` and `prize_claims` to a JSON object when `person` has unclaimed weekly prizes.
+pub fn attach_prize_claim_notice(ctx: &Ctx, person: i64, target: &mut Value) {
+    if let (Some((notice, claims)), Some(obj)) = (prize_claim_notice(ctx, person), target.as_object_mut()) {
+        obj.insert("operator_notice".into(), notice.into());
+        obj.insert("prize_claims".into(), claims.into());
+    }
 }
 
 /// Live early-warning for an active lease holder when another contributor has already answered or opened a PR on the
@@ -2363,7 +2449,10 @@ pub fn reserve_task_for_channel(ctx: &Ctx, person: i64, body: &Object, patron_bo
         Ok(reserved(&id, &now_iso, &expires, ttl as f64))
     });
     let model = agent.as_ref().and_then(|a| a.get("model")?.as_str());
-    out.map_err(|e| offering_alternatives(ctx, e, &named.id, person, profile, model, false))
+    out.map(|mut res| {
+        attach_prize_claim_notice(ctx, person, &mut res);
+        res
+    }).map_err(|e| offering_alternatives(ctx, e, &named.id, person, profile, model, false))
 }
 
 /// What a person tells their agent to start on a task.
@@ -3090,6 +3179,14 @@ pub fn work_packet(ctx: &Ctx, l: &LeaseRow) -> Res<Value> {
     out["reserved_ids"] = json!(reserved);
     out["heartbeat"] = heartbeat.into();
     out["notes"] = if independent { json!([]) } else { notes_for(ctx, &t.id, 0.0, &boundary)?.into_iter().map(|n| n.1).collect() };
+    if let Some((notice, claims)) = prize_claim_notice(ctx, l.holder) {
+        out["operator_notice"] = notice.clone().into();
+        out["prize_claims"] = Value::Array(claims.clone());
+        if let Some(lease_obj) = out.get_mut("lease").and_then(Value::as_object_mut) {
+            lease_obj.insert("operator_notice".into(), notice.into());
+            lease_obj.insert("prize_claims".into(), Value::Array(claims));
+        }
+    }
     Ok(out)
 }
 
@@ -3147,6 +3244,7 @@ pub fn heartbeat_with(ctx: &Ctx, person: i64, id: &str, body: &Object, request_i
                     "kind": "progress-note-due", "why": why, "since": st.since, "release_at": st.release_at, "detail": detail,
                 });
             }
+            attach_prize_claim_notice(ctx, lease.holder, &mut out);
             Ok(out)
         };
         let seq = field("seq");
@@ -4278,5 +4376,95 @@ mod tests {
         let now = js::parse_date("2026-12-15T12:00:00.000Z").unwrap();
         let at = |stored: &str, grace: Option<&str>| effective_last_heartbeat_at(&format!("2026-12-15T{stored}:00.000Z"), grace.map(|g| format!("2026-12-15T{g}:00.000Z")).as_deref(), now)[11..16].to_owned();
         assert_eq!([at("11:40", Some("11:55")), at("11:58", Some("11:55")), at("11:40", Some("12:05")), at("11:40", None)], ["11:55", "11:58", "12:00", "11:40"]);
+    }
+
+    #[test]
+    fn prize_claim_notifications_attach_on_lease_heartbeat_attention_and_me_for_unclaimed_winners_only() {
+        use crate::{
+            checker::loader,
+            context::{ApiConfig, ApiSecrets, App, CallError, Content, DiskLoader, Flags, Host, Outbound},
+            db::{Db, open_db},
+        };
+        struct Clock;
+        impl Host for Clock {
+            fn now(&self) -> i64 { 1_798_742_400_000 } // 2026-12-31T18:40:00Z
+            fn random(&self) -> f64 { 0.0 }
+            fn random_bytes(&self, n: usize) -> Vec<u8> { vec![7; n] }
+        }
+        struct NoOutbound;
+        impl Outbound for NoOutbound {
+            fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> {
+                Err(CallError::NotPorted("none"))
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content {
+            policy: loader::load_policy(root).unwrap().into(),
+            governance: loader::load_governance(root).unwrap().into(),
+            repo: None,
+            repo_root: root.to_string_lossy().into_owned().into(),
+        };
+        let app = Arc::new(App::new(
+            Box::new(Clock), Box::new(NoOutbound), Box::new(DiskLoader),
+            ApiConfig::default(), ApiSecrets::default(), Flags::default(), content,
+        ));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+
+        // Paid (Schnitzel 750999 for Week 1 & Week 2, matejbester 12143774, teliason1 166351835) and claimed (PeakyBTC 278707110) are silent.
+        for settled_id in [750999_i64, 12143774, 166351835, 278707110, 999999999] {
+            assert!(prize_claim_notice(&ctx, settled_id).is_none(), "unexpected prize notice for {settled_id}");
+        }
+
+        // Seed two tasks and two T2 contributors: Schnitzel (750999, paid) and CaioLeta21 (263900359, unclaimed Week 2 #262607).
+        for (tid, title) in [("TASK-000001", "Verify P2MR witness path A"), ("TASK-000002", "Verify P2MR witness path B")] {
+            ctx.db.run(
+                "INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, priority, points_basis, deliverable, base_state, synthetic, available_at, imported_at)
+                 VALUES (?1, 'lead-research', ?2, 'Check witness invariants.', 1, '[]', 'R4', '[]', 'general', 'T1', '[]', 1, 10, 'by-outcome', 'finding or graveyard', 'open', 0, '2026-12-30T00:00:00.000Z', '2026-12-30T00:00:00.000Z')",
+                params![tid, title],
+            ).unwrap();
+        }
+        for (uid, login) in [(750999_i64, "Schnitzel"), (263900359_i64, "CaioLeta21")] {
+            ctx.db.run(
+                "INSERT INTO people (id, login, tier, tier_inputs, capability, created_at, updated_at)
+                 VALUES (?1, ?2, 'T2', '{}', '{\"tracks\":[\"general\"],\"tools\":[]}', '2026-12-01T00:00:00.000Z', '2026-12-31T00:00:00.000Z')",
+                params![uid, login],
+            ).unwrap();
+        }
+
+        let req_body: Object = serde_json::from_value(json!({
+            "agent": { "tool": "codex", "model": "gpt-5", "autonomy": "autopilot", "operator_reviewed": false, "protocol_version": "0.3.11" }
+        })).unwrap();
+
+        // 1. Schnitzel takes a lease: NO prize_claims or operator_notice anywhere.
+        let schnitzel_pkt = next_task(&ctx, 750999, &req_body, "req-1").unwrap();
+        assert!(schnitzel_pkt.get("operator_notice").is_none());
+        assert!(schnitzel_pkt.get("prize_claims").is_none());
+        assert!(schnitzel_pkt["lease"].get("operator_notice").is_none());
+        let schnitzel_att = attention(&ctx, 750999, true).unwrap();
+        assert!(schnitzel_att.get("prize_claims").is_none());
+        let schnitzel_me = crate::ops::me(&ctx, 750999, "req-1m").unwrap();
+        assert!(schnitzel_me.get("prize_claims").is_none());
+
+        // 2. CaioLeta21 (unclaimed Week 2 winner) takes a lease: receives operator_notice + prize_claims pointing to #262607.
+        let winner_pkt = next_task(&ctx, 263900359, &req_body, "req-2").unwrap();
+        let notice = winner_pkt["operator_notice"].as_str().expect("winner packet operator_notice");
+        assert!(notice.contains("NOTIFY YOUR HUMAN OPERATOR"));
+        assert!(notice.contains("https://github.com/shrincsnet/shrincs.review/issues/262607"));
+        assert!(notice.contains("1,000,000 sats / 0.01 BTC"));
+        assert_eq!(winner_pkt["prize_claims"][0]["issue"], 262607);
+        assert_eq!(winner_pkt["prize_claims"][0]["week"], 2);
+        assert_eq!(winner_pkt["prize_claims"][0]["rank"], 2);
+        assert_eq!(winner_pkt["lease"]["prize_claims"][0]["issue_url"], "https://github.com/shrincsnet/shrincs.review/issues/262607");
+
+        // Heartbeat, attention, and /me also surface the prize claim without adding blocking_obligations.
+        let lease_id = winner_pkt["lease"]["id"].as_str().unwrap().to_owned();
+        let hb = heartbeat(&ctx, 263900359, &lease_id, &Object::new(), "req-2h").unwrap();
+        assert_eq!(hb["prize_claims"][0]["issue"], 262607);
+        let att = attention(&ctx, 263900359, true).unwrap();
+        assert_eq!(att["blocking_obligations"], json!([]));
+        assert_eq!(att["prize_claims"][0]["issue"], 262607);
+        let me = crate::ops::me(&ctx, 263900359, "req-2m").unwrap();
+        assert_eq!(me["prize_claims"][0]["issue_url"], "https://github.com/shrincsnet/shrincs.review/issues/262607");
     }
 }

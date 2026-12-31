@@ -917,7 +917,7 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
     let preload = preload_eligibility(ctx, p.id)?;
     let declined = declined_tasks(ctx, p.id)?;
     let review_debt_blocks_findings = review_debt_withholds(ctx, &p, || open_review_slots_for(ctx, &p, &cap, on_probation))?;
-    let standing = json!({
+    let mut standing = json!({
         "authenticated": true, "login": p.login, "tier": tier, "throughput_source": th.profile.as_ref().map_or("default", |f| f.source),
         "throughput_profile": th.profile.as_ref().map(|f| &f.name), "active_leases": active, "max_leases": js::num(lim.leases), "active_picked_leases": picked,
         "max_picked_leases": js::num(lim.max_picked_leases), "remaining_picked_leases": js::num(remaining),
@@ -926,6 +926,7 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
         })),
         "can_pick_more": blocked.is_none(), "pick_blocked_reason": blocked,
     });
+    crate::leases::attach_prize_claim_notice(ctx, p.id, &mut standing);
     Ok(CallerOverlay {
         have_tool_keys: keys(&cap), cap: Some(cap), model: model.map(str::to_owned), has_explicit_capability, guardrail_held,
         known: Some(KnownCaller {

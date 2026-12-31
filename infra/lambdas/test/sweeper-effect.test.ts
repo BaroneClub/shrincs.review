@@ -195,7 +195,7 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
     expect(loaded.findings.map((b) => b.finding.data.id)).toEqual(["FND-000001"]);
     expect(loaded.governance).toEqual({
       maintainers: [], badges: [], exceptions: [], conflicts: [], throughput: [],
-      implementers: [], org_admins: [], bug_credits: [], trusted_reporters: [], unranked: [],
+      implementers: [], org_admins: [], bug_credits: [], trusted_reporters: [], unranked: [], prize_claims: [],
     });
     expect(extractedEntries).toEqual(["findings", "policy"]);
     expect(readdirSync(scratchDir)).toEqual([]);

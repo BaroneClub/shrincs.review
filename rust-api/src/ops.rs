@@ -161,7 +161,9 @@ pub fn me(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
     if let Value::Object(rest) = rest {
         out.extend(rest);
     }
-    Ok(out.into())
+    let mut result: Value = out.into();
+    crate::leases::attach_prize_claim_notice(ctx, p.id, &mut result);
+    Ok(result)
 }
 
 /// The whole ledger in sequence order, including reversals. Only the public snapshot asks for it.

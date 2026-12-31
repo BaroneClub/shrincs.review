@@ -166,6 +166,19 @@ pub struct Implementer {
     pub expires: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrizeClaimEntry {
+    pub week: i64,
+    pub rank: i64,
+    pub id: i64,
+    pub login: String,
+    pub sats: i64,
+    pub issue: i64,
+    pub claim_deadline: String,
+    pub status: String,
+}
+
 /// governance/*.yaml. A list TypeScript treats as optional is empty when the file is absent; `throughput` keeps the difference.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,6 +200,8 @@ pub struct GovernanceRoster {
     pub trusted_reporters: Vec<Value>,
     /// Project team accounts omitted from competitive leaderboard rankings (governance/unranked.yaml).
     pub unranked: Vec<Value>,
+    /// Weekly prize payout claim registry (governance/prize-claims.yaml).
+    pub prize_claims: Vec<PrizeClaimEntry>,
 }
 
 /// Normalize a declared agent model string to its model company / provider label.

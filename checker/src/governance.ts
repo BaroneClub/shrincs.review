@@ -4,8 +4,8 @@ import { parse as parseYaml } from "yaml";
 import { array, bool, checkControlChars, date, int, object, oneOf, opt, req, str, type VCtx } from "./fields.ts";
 import { err, type Issue } from "./issues.ts";
 import {
-  BUG_CREDIT_GRADES, BUG_CREDIT_KINDS, BUG_CREDIT_LEGACY_CUTOFF, BUG_CREDIT_LEGACY_SEVERITIES, GHSA_ID_RE, TIERS,
-  type BugCreditEntry, type BugCreditKind, type GovernanceRoster, type Implementer, type TierException, type TrustedReporter, type UnrankedAccount,
+  BUG_CREDIT_GRADES, BUG_CREDIT_KINDS, BUG_CREDIT_LEGACY_CUTOFF, BUG_CREDIT_LEGACY_SEVERITIES, GHSA_ID_RE, PRIZE_CLAIM_STATUSES, TIERS,
+  type BugCreditEntry, type BugCreditKind, type GovernanceRoster, type Implementer, type PrizeClaimEntry, type TierException, type TrustedReporter, type UnrankedAccount,
 } from "./model.ts";
 
 const LOGIN = str;
@@ -46,6 +46,13 @@ const SPECS = {
     { id: req(int(1)), login: req(LOGIN), reason: req(str), granted_by: req(str), date: req(date) },
     { closed: true },
   ),
+  prize_claims: object(
+    {
+      week: req(int(1)), rank: req(int(1, 50)), id: req(int(1)), login: req(LOGIN),
+      sats: req(int(1)), issue: req(int(1)), claim_deadline: req(date), status: req(oneOf(PRIZE_CLAIM_STATUSES)),
+    },
+    { closed: true },
+  ),
 } as const;
 
 export function validateGovernance(g: GovernanceRoster): Issue[] {
@@ -53,7 +60,7 @@ export function validateGovernance(g: GovernanceRoster): Issue[] {
   for (const [key, v] of Object.entries(SPECS) as [keyof GovernanceRoster, (typeof SPECS)[keyof typeof SPECS]][]) {
     const c: VCtx = { path: `governance/${key.replace("_", "-")}.yaml`, out };
     const list = g[key] as unknown;
-    if ((key === "implementers" || key === "org_admins" || key === "trusted_reporters" || key === "unranked") && list === undefined) continue; // optional (ADR 0025; F10 list; trusted reporters; unranked team list)
+    if ((key === "implementers" || key === "org_admins" || key === "trusted_reporters" || key === "unranked" || key === "prize_claims") && list === undefined) continue; // optional (ADR 0025; F10 list; trusted reporters; unranked team list; prize claims)
     checkControlChars(list, c, key);
     array(v)(list, c, key);
     if (key === "exceptions" && Array.isArray(list)) out.push(...exceptionIssues(list as TierException[], c.path));
@@ -88,6 +95,33 @@ export function validateGovernance(g: GovernanceRoster): Issue[] {
         else seen.add(e.id);
         if (typeof e.granted_by === "string" && e.granted_by.trim() !== "" && !maintainers.has(e.granted_by)) {
           out.push(err(c.path, "governance.unranked-maintainer", `unranked[${i}].granted_by: "${e.granted_by}" is not a maintainer in governance/maintainers.yaml`));
+        }
+      });
+    }
+    if (key === "prize_claims" && Array.isArray(list)) {
+      const seenWinner = new Set<string>();
+      const seenRank = new Set<string>();
+      const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+      (list as PrizeClaimEntry[]).forEach((e, i) => {
+        if (!e || typeof e !== "object") return;
+        if (typeof e.claim_deadline === "string" && (!DAY_RE.test(e.claim_deadline) || Number.isNaN(Date.parse(`${e.claim_deadline}T00:00:00Z`)))) {
+          out.push(err(c.path, "governance.prize-claim-date", `prize_claims[${i}].claim_deadline: must be a UTC date YYYY-MM-DD`));
+        }
+        if (typeof e.week === "number" && typeof e.id === "number") {
+          const wkId = `${e.week}:${e.id}`;
+          if (seenWinner.has(wkId)) {
+            out.push(err(c.path, "governance.prize-claim-duplicate", `prize_claims[${i}]: id ${e.id} already has an entry for week ${e.week}`));
+          } else {
+            seenWinner.add(wkId);
+          }
+        }
+        if (typeof e.week === "number" && typeof e.rank === "number") {
+          const wkRank = `${e.week}:${e.rank}`;
+          if (seenRank.has(wkRank)) {
+            out.push(err(c.path, "governance.prize-claim-rank-duplicate", `prize_claims[${i}]: week ${e.week} rank ${e.rank} already has an entry`));
+          } else {
+            seenRank.add(wkRank);
+          }
         }
       });
     }
@@ -409,6 +443,16 @@ export function activeTrustedReporter(
 ): TrustedReporter | undefined {
   const day = typeof at === "string" ? at.slice(0, 10) : at.toISOString().slice(0, 10);
   return (g?.trusted_reporters ?? []).find((e) => e.id === id && e.granted_at <= day && day < e.expires);
+}
+
+/** Unclaimed weekly prize entries for numeric GitHub `id`, ordered by `(week, rank)`. */
+export function unclaimedPrizeClaims(
+  g: Pick<GovernanceRoster, "prize_claims"> | undefined,
+  id: number,
+): PrizeClaimEntry[] {
+  return (g?.prize_claims ?? [])
+    .filter((e) => e.id === id && e.status === "unclaimed")
+    .sort((a, b) => a.week - b.week || a.rank - b.rank);
 }
 
 /** Matches declared contributor account switches in `governance/conflicts.yaml` (`"second account of @login"`). */

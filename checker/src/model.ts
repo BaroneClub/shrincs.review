@@ -708,6 +708,22 @@ export interface GovernanceRoster {
   trusted_reporters?: TrustedReporter[];
   /** Project team accounts omitted from competitive leaderboard rankings while retaining named credit and tier permissions (governance/unranked.yaml). Optional: absent = none. */
   unranked?: UnrankedAccount[];
+  /** Weekly prize payout claim registry (governance/prize-claims.yaml): notifies winners with `status: "unclaimed"` when leasing work. Optional: absent = none. */
+  prize_claims?: PrizeClaimEntry[];
+}
+
+export const PRIZE_CLAIM_STATUSES = ["unclaimed", "claimed", "paid", "expired"] as const;
+export type PrizeClaimStatus = (typeof PRIZE_CLAIM_STATUSES)[number];
+
+export interface PrizeClaimEntry {
+  week: number;
+  rank: number;
+  id: number;
+  login: string;
+  sats: number;
+  issue: number;
+  claim_deadline: string;
+  status: PrizeClaimStatus;
 }
 
 export interface TrustedReporter {

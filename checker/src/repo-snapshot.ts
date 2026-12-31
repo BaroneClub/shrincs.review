@@ -142,6 +142,7 @@ const GOVERNANCE_FILES = new Set([
   "bug-credits.yaml",
   "trusted-reporters.yaml",
   "unranked.yaml",
+  "prize-claims.yaml",
 ]);
 
 type DeltaPathClass =

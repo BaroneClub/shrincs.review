@@ -1,6 +1,6 @@
 //! Who is in force on a date. Mirrors the lookups of checker/src/governance.ts.
 //! Not ported: `validateGovernance` and the bug-credit rules (part 3).
-use super::model::{GovernanceRoster, Implementer, TierException};
+use super::model::{GovernanceRoster, Implementer, PrizeClaimEntry, TierException};
 use crate::js::{self, Ms, utc_day};
 use regex::Regex;
 use serde_json::Value;
@@ -120,4 +120,11 @@ pub fn active_trusted_reporter<'a>(reporters: &'a [Value], id: i64, at: &str) ->
         let is = |key: &str, test: fn(std::cmp::Ordering) -> bool| e.get(key).and_then(Value::as_str).is_some_and(|d| test(js::cmp(d, &day)));
         js::integer(e.get("id")) == Some(id) && is("granted_at", |o| o.is_le()) && is("expires", |o| o.is_gt())
     })
+}
+
+/// Unclaimed weekly prize entries for numeric GitHub `id`, ordered by `(week, rank)`.
+pub fn unclaimed_prize_claims(g: &GovernanceRoster, id: i64) -> Vec<&PrizeClaimEntry> {
+    let mut out: Vec<&PrizeClaimEntry> = g.prize_claims.iter().filter(|e| e.id == id && e.status == "unclaimed").collect();
+    out.sort_by_key(|e| (e.week, e.rank));
+    out
 }
