@@ -277,3 +277,43 @@ exceptions:
     granted_by: "Rob1Ham"
     granted_at: "2026-12-24"
     expires: "2027-03-24"
+  - id: 368659875
+    login: "1Jcosta"
+    tier: T2
+    reason: "Lift 20-lease new-account cap after 13 merged PRs and 0 reversals; granted by the owner on the request in the issue."
+    issue: 124166
+    granted_by: "Rob1Ham"
+    granted_at: "2026-12-31"
+    expires: "2027-03-31"
+  - id: 371023147
+    login: "lp9161"
+    tier: T2
+    reason: "Lift 20-lease new-account cap after 16 merged PRs and 0 reversals; granted by the owner on the request in the issue."
+    issue: 124460
+    granted_by: "Rob1Ham"
+    granted_at: "2026-12-31"
+    expires: "2027-03-31"
+  - id: 357528928
+    login: "ScribDoonBiddy"
+    tier: T2
+    reason: "Lift 20-lease new-account cap after 8 merged PRs, 11 misalignment verifications, and 0 reversals; granted by the owner on the request in the issue."
+    issue: 141432
+    granted_by: "Rob1Ham"
+    granted_at: "2026-12-31"
+    expires: "2027-03-31"
+  - id: 373254729
+    login: "travystan"
+    tier: T2
+    reason: "Lift 20-lease new-account cap after 3 merged research PRs and 0 reversals; granted by the owner on the request in the issue."
+    issue: 240164
+    granted_by: "Rob1Ham"
+    granted_at: "2026-12-31"
+    expires: "2027-03-31"
+  - id: 348695536
+    login: "12f3fCXaszaQ"
+    tier: T2
+    reason: "Lift 20-lease new-account cap after merged lead-research PRs, 3/3 matched reviews, and 0 reversals; granted by the owner on the request in the issue."
+    issue: 246469
+    granted_by: "Rob1Ham"
+    granted_at: "2026-12-31"
+    expires: "2027-03-31"
