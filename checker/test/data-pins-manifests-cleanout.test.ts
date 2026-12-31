@@ -203,14 +203,15 @@ describe("data-pins manifest cleanout regressions (WP-data_pins-2)", () => {
     ).toEqual([]);
   });
 
-  it("#127702: PIN-EXT-ext-libsecp521r1 inventories p521/tools/gen_testdata.py at 5576d1da", () => {
+  it("#127702, #234868: PIN-EXT-ext-libsecp521r1 inventories p521/tools/gen_testdata.py and src/util_local_visibility.h at 5576d1da", () => {
     const { data, body } = PIN_DOCS.get("baseline/external/PIN-EXT-ext-libsecp521r1.md")!;
     expect(data.commit).toBe("5576d1da62415864b2046e0e208ad63f89d95258");
-    expect(Object.keys(data.paths as Record<string, string>)).toHaveLength(87);
-    expect(body).toContain("Verified file blobs: 87");
+    expect(Object.keys(data.paths as Record<string, string>)).toHaveLength(88);
+    expect(body).toContain("Verified file blobs: 88");
     expect(
       checkPins([
         { pin: "PIN-EXT-ext-libsecp521r1", path: "p521/tools/gen_testdata.py", blob: "f4b915fd3c33fa57bfd6dd1882e7061fb40ee97f" },
+        { pin: "PIN-EXT-ext-libsecp521r1", path: "src/util_local_visibility.h", blob: "8912a64d1da75c04c831c27170de3161cf5d373b" },
       ]),
     ).toEqual([]);
   });

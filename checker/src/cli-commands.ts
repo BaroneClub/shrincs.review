@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { DuplicateHits, DuplicateSearch } from "./follow-ups.ts";
 import type { ImplementerContextIndex } from "./implementer-context.ts";
-import type { Issue } from "./issues.ts";
+import { appendIssues, type Issue } from "./issues.ts";
 import { buildKnowledgeAtlas, planDigestShards, rankGraveyardForReverification } from "./knowledge-web.ts";
 import { STRATA, type Stratum } from "./model.ts";
 import { deriveAll, defaultContext } from "./derive.ts";
@@ -90,9 +90,12 @@ async function runValidate(root: string, args: string[], flags: Set<string>, sha
       onProgress: (phase) => progress.phase(phase, true),
     };
     const parallel = process.versions.bun && resolveValidationWorkers(process.env) >= 2 && repo.tasks.length > 1000;
-    issues.push(...(parallel
-      ? await validateContentInParallel(repo, policy, options, searchDuplicates)
-      : validateContent(repo, policy, options)));
+    appendIssues(
+      issues,
+      parallel
+        ? await validateContentInParallel(repo, policy, options, searchDuplicates)
+        : validateContent(repo, policy, options),
+    );
     progress.phase("writing result", true);
     const errors = issues.filter((i) => i.level === "error");
     const warnings = issues.filter((i) => i.level === "flag");

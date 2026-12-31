@@ -89,8 +89,10 @@ evidence_receipts:
 ```
 
 Use `source`, `derivation`, `runner` or `proof` for the method, and `supports`, `contradicts` or `inconclusive`
-for the result. Claim and limitations each take 1–300 characters. Receipts document observations. They award
-no credit and cannot establish execution or verification. The whiteboard counts each reported method once
+for the result. Claim and limitations each take 1–300 characters. Receipts document observations and cannot
+by themselves establish execution or verification (for accepted graveyard null results, `points-13` in
+`policy/points.yaml` applies `null_result_verified_multiplier` when a `runner` or `proof` receipt is present;
+findings and reviews earn no separate receipt credit). The whiteboard counts each reported method once
 per finding with a counted review. These numbers measure reporting coverage. They cannot measure causal
 effectiveness or rank individual agents.
 

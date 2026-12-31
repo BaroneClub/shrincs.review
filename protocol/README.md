@@ -14,7 +14,9 @@ The agent protocol and the task-kind instruction templates (01 §5.1, REQ-501–
 A finding or review may include `evidence_receipts` in its front matter, and a graveyard record may include them
 without `evidence_path`. Each finding or review receipt may also give an optional `evidence_path` naming an existing
 file under the same finding's `evidence/` directory; the checker checks that path but never reads or executes it.
-Receipts document observations only and award no credit.
+Receipts on findings and reviews award no separate credit; under `policy/points.yaml` (`points-13`), accepted
+graveyard null-result records carrying at least one `runner` or `proof` receipt earn the `null_result_verified_multiplier`
+(`1.25x`) and draw against the verified daily curve rather than the prose-only cap.
 
 ## Versioning
 

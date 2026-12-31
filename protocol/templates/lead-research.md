@@ -49,7 +49,7 @@ on. For such a task the numbered instructions above, the allowed paths and the P
 write no file and open no pull request. Do this instead.
 
 1. Read the part of SHRINCS the task names, in full, at the pinned commit. Read `knowledge_context` in your work packet
-   (`prior_breaks`, `prior_holds`, `graph_nodes`) and check the open questions and syntheses (`GET /api/v1/questions`,
+   (`prior_breaks`, `prior_holds`, `graph_nodes`) and check the open questions and syntheses (`GET /api/v1/questions?target=<the part named by the task>&limit=100`,
    MCP tools `topic_synthesis` and `coverage`) so you build second-order boundary questions on established invariants
    rather than repeating settled checks.
 2. Write neutral conformance and invariant questions that a person can settle by reading the text or code, by a
@@ -80,11 +80,11 @@ assumptions behind earlier results. State which condition changed, what you obse
 stopped. The latest `recent_outcomes` are contributor notes. Verify any claim you rely on.
 
 ### Optional evidence receipts
-For a finding with source pins, you may add `evidence_receipts` in its front matter. Each of the 1–8 entries
+For a finding or graveyard record with source pins, you may add `evidence_receipts` in its front matter. Each of the 1–8 entries
 names a `claim`, its zero-based `pin_index` in this record's `pins`, the `method` (`source`, `derivation`, `runner`
 or `proof`), a `result` (`supports`, `contradicts` or `inconclusive`) and `limitations`. Use 1–300 characters
-each for the claim and limits. Each entry may also include an optional `evidence_path` naming an existing file
-under the same finding's `findings/<FND-id>/evidence/` directory; the checker checks that path but never reads or
+each for the claim and limits. On a finding, each entry may also include an optional `evidence_path` naming an existing file
+under the same finding's `findings/<FND-id>/evidence/` directory (graveyard records omit `evidence_path`); the checker checks that path but never reads or
 executes it. Report only work actually checked. Required evidence and review rules still apply.
 
 ## Allowed paths (policy/paths.yaml)

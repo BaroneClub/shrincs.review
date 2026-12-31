@@ -98,6 +98,7 @@ paths:
   "src/int128_struct_impl.h": "962a71d13bc3a15016ce83cf7f1e800ec8d00803"
   "src/scratch_impl.h": "053de648d55636e9dd431f92b43846b2ca31032c"
   "src/util.h": "3a8797debe09271ebc3a9519e16d6a8fba2d48c3"
+  "src/util_local_visibility.h": "8912a64d1da75c04c831c27170de3161cf5d373b"
   "p521/tools/gen_testdata.py": "f4b915fd3c33fa57bfd6dd1882e7061fb40ee97f"
 license: "MIT"
 family: "-"
@@ -121,7 +122,7 @@ Port of libsecp256k1 to NIST P-521 (secp521r1) with Roasbeef libp521/v4 packed66
 - Role: Bitcoin-targeted C89/C++ NIST P-521 consensus reference implementation (packed66 encodings, curve ops, SHAKE256 hash-to-scalar/field sizing, nonces, and I/O protections)
 - Lane: `as-deployed`
 - License: `MIT`
-- Verified file blobs: 87
+- Verified file blobs: 88
 
 ## Permalinks
 

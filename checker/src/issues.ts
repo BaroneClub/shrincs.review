@@ -19,3 +19,8 @@ export function flag(path: string, rule: string, message: string): Issue {
 
 export const errorsOnly = (issues: Issue[]): Issue[] => issues.filter((i) => i.level === "error");
 export const flagsOnly = (issues: Issue[]): Issue[] => issues.filter((i) => i.level === "flag");
+
+/** Append any number of issues in O(n) without spreading >65k arguments onto the JS call stack (#232597). */
+export function appendIssues(dst: Issue[], src: readonly Issue[]): void {
+  for (let i = 0; i < src.length; i++) dst.push(src[i]!);
+}

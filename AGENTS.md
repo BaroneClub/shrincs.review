@@ -685,8 +685,9 @@ at the pinned commit `d8b78453361927175ce9c3c4465bd9294659f26a` (pin `PIN-R4-net
 is fine (first party, A4), but build and cite an exact commit, not the moving head. Then use what the branch ships:
 
 - `test/functional/feature_p2mr.py`, with the test-only signers in `test/functional/test_framework/p2mr.py` and
-  `test/functional/test_framework/crypto/` (`shrincs.py`, `p521.py`). Run it with `TEST_DUMP_DIR` set to dump every
-  spend and its result (the format of `src/test/data/p2mr_script_vectors.json`).
+  `test/functional/test_framework/crypto/` (`shrincs.py`, `p521.py`). Run it with `TEST_DUMP_DIR` set to dump each
+  `test_cases` matrix spend and its result (the format of `src/test/data/p2mr_script_vectors.json`; the standalone
+  activation, depth-zero and Tripwire scenarios run without dumping).
 - The unit tests `src/test/p2mr_tests.cpp`, `src/test/shrincs_tests.cpp` and `src/test/p521_tests.cpp`.
 - The vectors under `src/test/data/`: `shrincs_vectors.json`, `p521_schnorr_vectors.json`, `p2mr_script_vectors.json`
   and `p2mr_hybrid_secp256k1_vectors.json` (written by `contrib/p2mr/gen_hybrid_secp256k1_vectors.py`, checked by
@@ -781,7 +782,7 @@ and `PIN-R4-bip-vectors` on `SHRINCS/shrincs-bip` `aba7b302…`, +7 commits). Ea
 - R0 records no `Version:` header value, so whether R0 corresponds to an earlier numbered version is not stated in the
   inputs. `docs/state.md` at R0 has no recorded hash, so it cannot be compared.
 - SHRINCSNET (2.7) implements yet another commit, `f6ec72bce483` of `SHRINCS/shrincs-bip`, and its wallet crate an
-  older one, `ab78e53`. R1 (normative for this review, equal to the BIP content), R0 (earlier findings) and the
+  older one, `ab78e53`. R4 (normative for this review), R1 (historical BIP snapshot), R0 (earlier findings) and the
   as-deployed commits are all in play; the spec-version map in section 1.2 orders them.
 
 Review work is against R4 (protocol 10.1, `baseline/CURRENT`). A difference between earlier baselines and R4 is not a

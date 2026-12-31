@@ -11,7 +11,7 @@ import { FOLLOW_UP_TREE_RULES, type DeferDuplicates, type DuplicateHits, type Du
 import { activeException, validateGovernance } from "./governance.ts";
 import { validateThroughput } from "./throughput.ts";
 import { indexRepo } from "./graph.ts";
-import { err, flag, type Issue } from "./issues.ts";
+import { appendIssues, err, flag, type Issue } from "./issues.ts";
 import { lintContent } from "./lint-content.ts";
 import { lintQuotes, type QuotesPolicy } from "./lint-quotes.ts";
 import { checkCycles, checkLinks, checkRequiredLinks, type SemanticLink } from "./links.ts";
@@ -810,15 +810,15 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
   } else {
     const index = indexRepo(repo);
     fullIndex = index;
-    if (scoped) issues.push(...index.issues.filter((i) => onlyPaths.has(i.path)));
-    else issues.push(...index.issues);
+    if (scoped) appendIssues(issues, index.issues.filter((i) => onlyPaths.has(i.path)));
+    else appendIssues(issues, index.issues);
     if (opts.pinIssuesByPath) {
       let strictPinMap: ReturnType<typeof buildPinMap> | undefined;
       for (const n of index.nodes.values()) {
         if (n.type === "baseline-pin") continue;
         if (scoped && !onlyPaths.has(n.path)) continue;
         const pinIss = opts.pinIssuesByPath.get(n.path);
-        if (pinIss) issues.push(...pinIss);
+        if (pinIss) appendIssues(issues, pinIss);
         if (n.type === "finding" && isSubmissionPath(n.path)) {
           strictPinMap ??= buildPinMap(repo.pins.map((p) => p.data));
           const baseline = typeof n.data.baseline === "string" ? n.data.baseline : undefined;
@@ -831,24 +831,24 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
       const requireFindingMetadata = opts.citationSubmissionPaths !== undefined
         ? opts.citationSubmissionPaths
         : submissionDay !== undefined;
-      issues.push(...checkPinCitations(repo, index, scoped ? onlyPaths : undefined, requireFindingMetadata));
+      appendIssues(issues, checkPinCitations(repo, index, scoped ? onlyPaths : undefined, requireFindingMetadata));
     }
     const { issues: linkIssues, links } = checkLinks(index, policy);
     if (scoped) {
-      issues.push(...linkIssues.filter((i) => onlyPaths.has(i.path)));
-      issues.push(...checkCycles(links, policy, index).filter((i) => onlyPaths.has(i.path)));
-      issues.push(...checkRequiredLinks(index, links).filter((i) => onlyPaths.has(i.path)));
+      appendIssues(issues, linkIssues.filter((i) => onlyPaths.has(i.path)));
+      appendIssues(issues, checkCycles(links, policy, index).filter((i) => onlyPaths.has(i.path)));
+      appendIssues(issues, checkRequiredLinks(index, links).filter((i) => onlyPaths.has(i.path)));
     } else {
-      issues.push(...linkIssues);
-      issues.push(...checkCycles(links, policy, index));
-      issues.push(...checkRequiredLinks(index, links));
+      appendIssues(issues, linkIssues);
+      appendIssues(issues, checkCycles(links, policy, index));
+      appendIssues(issues, checkRequiredLinks(index, links));
     }
     followUpIndex = index;
   }
   report("checking links, cycles, required links, follow-ups and implementer context");
   const followUpStart = issues.length;
   if (scoped && overlay && !defer) {
-    issues.push(...validateFollowUpsIncremental(
+    appendIssues(issues, validateFollowUpsIncremental(
       repo, policy, followUpIndex, onlyPaths, baseIndex!.followUps, overlay.deltaPaths, opts.tiers,
     ));
   } else if (scoped) {
@@ -875,22 +875,22 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
       defer(input, followUpStart + filteredOffset, (w, e) => combine(w, e).filter(keepScoped));
     }
   } else {
-    issues.push(...validateFollowUps(
+    appendIssues(issues, validateFollowUps(
       repo, policy, fullIndex!, opts.cache, opts.tiers,
       defer && ((input, offset, combine) => defer(input, followUpStart + offset, combine)),
     ));
   }
-  issues.push(...checkImplementerContext(repo, opts.implementerContext, scoped ? onlyPaths : undefined));
+  appendIssues(issues, checkImplementerContext(repo, opts.implementerContext, scoped ? onlyPaths : undefined));
   const designation = opts.designations ? (id: string) => opts.designations!.get(id) : undefined;
   report(`checking knowledge web (${repo.nodes.length} nodes)`);
-  issues.push(...validateKnowledgeWeb(repo, policy, {
+  appendIssues(issues, validateKnowledgeWeb(repo, policy, {
     prechecked: opts.prechecked,
     designation,
     ...(scoped ? { onlyPaths } : {}),
     ...(overlay ? { baseIds: { fndIds: overlay.getFndIdsSet(), grvIds: overlay.getGrvIdsSet() } } : {}),
   }));
   report("checking prior-work citations");
-  issues.push(...checkPriorWorkCitations(
+  appendIssues(issues, checkPriorWorkCitations(
     repo, opts.prechecked, opts.citationSubmissionPaths, opts.submissionDate,
     scoped ? onlyPaths : undefined,
     scoped && baseIndex && deltaPaths ? baseIndex : undefined,
@@ -1142,6 +1142,6 @@ export function validateRepo(root: string, opts: ValidateOptions = {}): { repo: 
   const issues: Issue[] = [];
   const policy = loadPolicy(root);
   const repo = loadRepo(root, issues);
-  issues.push(...validateContent(repo, policy, { citationSubmissionPaths: new Set(), ...opts }));
+  appendIssues(issues, validateContent(repo, policy, { citationSubmissionPaths: new Set(), ...opts }));
   return { repo, issues };
 }
