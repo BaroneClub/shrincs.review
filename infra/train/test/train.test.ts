@@ -1394,7 +1394,7 @@ describe("Train.cycle (ADR 5098)", () => {
                 ms: 1,
                 tail: [
                   "error reviews/REV-000002.md: [follow-up.duplicate] follow_ups[0] (LEAD-auto-REV-000002-1) duplicates LEAD-auto-GRV-050001-1; link to it in your notes instead",
-                  "error reviews/REV-000003.md: [prior-work.citation-required] target IMP-ext-fiat-crypto already has prior swarm records (GRV-049975); cite at least one",
+                  "error reviews/REV-000003.md: [prior-work.citation-required] target IMP-ext-fiat-crypto already has prior swarm records (GRV-049975); cite at least one in front-matter links (type cites or refines) or prior_art and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)",
                   "error reviews/REV-000004.md: [follow-up.duplicate] follow_ups[0] (LEAD-auto-REV-000004-1) duplicates LEAD-auto-REV-000001-1; link to it in your notes instead",
                 ].join("\n"),
               }],
@@ -1444,7 +1444,7 @@ describe("Train.cycle (ADR 5098)", () => {
           if (nums.includes(2)) {
             // PR 2 adds an older-dated record GRV-076000 that causes an already-merged finding on main to fail prior-work.citation-required.
             lines.push(
-              "error findings/FND-130000/finding.md: [prior-work.citation-required] target IMP-ext-p521 already has prior swarm records (GRV-076000); cite at least one",
+              "error findings/FND-130000/finding.md: [prior-work.citation-required] target IMP-ext-p521 already has prior swarm records (GRV-076000); cite at least one in front-matter links (type cites or refines) or prior_art and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)",
             );
           }
           return lines.length > 0

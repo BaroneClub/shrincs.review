@@ -158,7 +158,8 @@ const ERROR_LINE = /^error ([^\s:]+): (.*)$/gm;
 const RECORD_ID_IN_PATH = /(?:^|\/)((?:GRV|FND|LEAD|REV|COV)-\d+)(?:\/|\.md$)/;
 const FOLLOW_UP_DUP_ID = /\[follow-up\.duplicate\].*\bduplicates\s+(?:LEAD-auto-)?((?:GRV|FND|LEAD|REV|COV)-\d+)/;
 const FOLLOW_UP_PROMOTED_TWICE_ID = /\[follow-up\.promoted-twice\].*\balready promoted by\s+((?:GRV|FND|LEAD|REV|COV)-\d+)/;
-const PRIOR_WORK_CITED_IDS = /\[prior-work\.citation-required\].*\(([^)]+)\)/;
+/** The IDs after "prior swarm records". The message has more brackets later ("type cites or refines"). */
+export const PRIOR_WORK_CITED_IDS = /\[prior-work\.citation-required\].*? prior swarm records \(([^)]+)\)/;
 const SINGLE_RECORD_ID = /^(?:GRV|FND|COV)-\d+$/;
 
 /**

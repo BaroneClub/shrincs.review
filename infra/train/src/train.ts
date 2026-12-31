@@ -18,7 +18,7 @@ import * as Schema from "effect/Schema";
 import { isWaitOnlyDecision } from "../../lambdas/hygiene/gate.ts";
 import { buildBatch, type Batch, type Candidate, type DroppedEntry } from "./batch.ts";
 import { evaluate, GATE_APP, GATE_CHECK, OPEN_PRS_QUERY, pullsByNumberQuery, type GqlPull, type Verdict } from "./candidates.ts";
-import { failingRecordPaths, failureLine, type CheckOutcome } from "./checks.ts";
+import { PRIOR_WORK_CITED_IDS, failingRecordPaths, failureLine, type CheckOutcome } from "./checks.ts";
 import { GitCommandError, OID, TrainGit, type GitError, type Identity } from "./git.ts";
 import { TrainGitHub, type GitHubError } from "./github.ts";
 import { EVIDENCE_PATH, type ScopeParseError } from "./scope.ts";
@@ -1360,7 +1360,7 @@ export const layer = Layer.effect(
                 report.dropped.push({ number: n, reason: "checks-failed", detail: why });
                 continue;
               }
-              const citeMatch = /\[prior-work\.citation-required\].*\(([^)]+)\)/.exec(why);
+              const citeMatch = PRIOR_WORK_CITED_IDS.exec(why);
               if (citeMatch) {
                 const citedIds = citeMatch[1]!
                   .split(",")

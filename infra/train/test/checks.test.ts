@@ -27,7 +27,7 @@ describe("failingRecordPaths", () => {
   it("attributes reverse-order cross-record errors on an existing main path back to the batch's added record", () => {
     const tail = [
       "error graveyard/GRV-082242.md: [follow-up.duplicate] follow_ups[1] (LEAD-auto-GRV-082242-2) duplicates LEAD-auto-GRV-000001-1; link to it in your notes instead",
-      "error findings/FND-130000/finding.md: [prior-work.citation-required] target IMP-ext-fiat already has prior swarm records (GRV-000003, FND-000001); cite at least one",
+      "error findings/FND-130000/finding.md: [prior-work.citation-required] target IMP-ext-fiat already has prior swarm records (GRV-000003, FND-000001); cite at least one in front-matter links (type cites or refines) or prior_art and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)",
       "error leads/LEAD-000500.md: [follow-up.promoted-twice] from_follow_ups: LEAD-auto-GRV-010000-1 is already promoted by LEAD-000400",
     ].join("\n");
     const named = failingRecordPaths({ name: "validate", tail }, [...added, "leads/LEAD-000400.md", "findings/FND-000001/evidence/repro.txt"]);
@@ -56,7 +56,7 @@ describe("failingRecordPaths", () => {
     expect([...promoNamed.keys()]).toEqual(["findings/FND-000001/finding.md"]);
 
     const citeTail =
-      "error findings/FND-131469/finding.md: [prior-work.citation-required] target SPC-1 already has prior swarm records (GRV-000001); cite at least one";
+      "error findings/FND-131469/finding.md: [prior-work.citation-required] target SPC-1 already has prior swarm records (GRV-000001); cite at least one in front-matter links (type cites or refines) or prior_art and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)";
     const citeNamed = failingRecordPaths({ name: "validate", tail: citeTail }, added);
     expect([...citeNamed.keys()]).toEqual(["graveyard/GRV-000001.md"]);
 
