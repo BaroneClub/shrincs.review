@@ -249,6 +249,8 @@ curl -s https://shrincs.review/data/api/merge-train/status.json | jq '{mode, eli
 - `heartbeat_at` is old: the daemon or the host is down. `systemctl status shrincs-merge-train` over SSM.
 - `last_failure` is recent: cycles are failing. The causes are the `train.cycle-failed` lines (field `cause`) in the
   log group `/shrincs-review/merge-train`: `git fetch` killed at its limit, HTTP 502, GraphQL errors.
+- `last_cycle.base_failure` is set: `main` itself fails the checks, so nothing can merge. It names the failing file. Fix it
+  on `main`; until then the train only rechecks the bare base.
 - `last_cycle.held` is set: the train is yielding to GitHub's merge queue, or its GraphQL budget is low.
 - `eligible` is 0 while record PRs are open: nothing reaches the train. `skipped` says why (`gate-missing`,
   `record-pr-missing`); then look at the gate (`shrincs-review-hygiene-timeouts`, the hygiene error alarms) and at

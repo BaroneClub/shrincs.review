@@ -2671,6 +2671,58 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(r.batch?.failures).toContainEqual(expect.stringContaining("base: seed-baseline: Error: EACCES"));
   });
 
+  it("checks a base known to be broken alone, without asking for verdicts, until it moves (2026-12-31)", async () => {
+    setup([1, 2]);
+    const pusher = join(work, "fix-main");
+    const checked: number[] = [];
+    let verdictCalls = 0;
+    let broken = true;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (b) => Effect.sync(() => {
+          checked.push(b.entries.length);
+          return { ok: !broken, steps: [{ name: "seed-baseline" as const, ok: !broken, code: broken ? 1 : 0, ms: 1, tail: broken ? "AssertionError: tasks/TASK-170723.md" : "" }] };
+        }),
+      }),
+    );
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) => Effect.sync(() => {
+          verdictCalls++;
+          return new Map(prs.map((p) => [p.number, { conclusion: "success" as const, reasons: [] }]));
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2)]), { checks: checksLayer, verdict: verdictLayer });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        expect(first.batch?.baseFailure).toContain("TASK-170723");
+        expect(checked).toEqual([2, 0]);
+        const verdictsAfterFirst = verdictCalls;
+
+        const second = yield* t.cycle();
+        expect(second.pushed).toBeUndefined();
+        expect(second.batch?.baseFailure).toContain("TASK-170723");
+        expect(checked).toEqual([2, 0, 0]); // only the bare base
+        expect(verdictCalls).toBe(verdictsAfterFirst);
+
+        // The fix lands on main: the next cycle builds and pushes as usual.
+        g(work, "clone", "-q", remote, pusher);
+        g(pusher, "commit", "-q", "--allow-empty", "-m", "fix main");
+        g(pusher, "push", "-q", "origin", "HEAD:main");
+        broken = false;
+        const third = yield* t.cycle();
+        expect(third.pushed?.prs).toEqual([1, 2]);
+        expect(third.batch?.baseFailure).toBeUndefined();
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
   it("auto-closes genuine history drops with structured feedback and unparks legacy history entries on restart", async () => {
     const base = setup([1]);
     mkdirSync(work, { recursive: true });

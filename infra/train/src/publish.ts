@@ -77,6 +77,7 @@ export class StatusBook {
             batch: r.batch?.prs.length ?? 0,
             dropped: r.batch?.dropped.length ?? 0,
             pushed: r.pushed ? { prs: r.pushed.prs.length, tip: r.pushed.tip, dry_run: r.pushed.dryRun } : null,
+            base_failure: r.batch?.baseFailure ?? null,
             ms: r.ms,
           }
           : null,

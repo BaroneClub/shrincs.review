@@ -207,6 +207,8 @@ export interface CycleReport {
     checks: { name: string; ok: boolean; ms: number }[];
     /** Why each failed check run of this cycle failed, one line per failed step. */
     failures?: string[];
+    /** Why the bare base fails the checks. Nothing can merge until the base changes. */
+    baseFailure?: string;
     rebuilds: number;
     verdict?: "passed" | "skipped-local" | { failed: number[]; unavailable: number[] };
   };
@@ -426,6 +428,8 @@ interface TrainInternalState {
   firstCycleAt: number | undefined;
   lastRefPruneAt: number | undefined;
   lastPrunePackedAt: number | undefined;
+  /** The base that failed the checks on its own, until it passes or moves. */
+  brokenBase: string | undefined;
   lastTempPackSweepAt: number | undefined;
   lastGcAt: number | undefined;
   readonly parked: Map<number, ParkedEntry>;
@@ -525,6 +529,7 @@ export const layer = Layer.effect(
       firstCycleAt: undefined,
       lastRefPruneAt: undefined,
       lastPrunePackedAt: undefined,
+      brokenBase: undefined,
       lastTempPackSweepAt: undefined,
       lastGcAt: undefined,
       parked: loadParkedMap(cfg.parkFile),
@@ -1254,6 +1259,32 @@ export const layer = Layer.effect(
       return out;
     };
 
+    /** Runs the checks on the bare base, and remembers and reports one that fails them. */
+    const baseFails = Effect.fn("Train.baseFails")(function* (
+      base: string,
+      report: NonNullable<CycleReport["batch"]>,
+      ms: CycleReport["ms"],
+    ) {
+      const st = yield* Ref.get(stRef);
+      const t = yield* Clock.currentTimeMillis;
+      const result = yield* checks.run({ base, tip: base, entries: [], dropped: [], scope: { records: true, graph: false } });
+      ms.checks += (yield* Clock.currentTimeMillis) - t;
+      if (result.ok) {
+        st.brokenBase = undefined;
+        return false;
+      }
+      const detail =
+        result.steps
+          .filter((x) => !x.ok)
+          .map((x) => `${x.name}: ${failureLine(x)}`)
+          .join("; ") || "base checks failed";
+      yield* Effect.logError("train.base-checks-failed").pipe(Effect.annotateLogs({ base, detail }));
+      st.brokenBase = base;
+      report.baseFailure = detail;
+      (report.failures ??= []).push(`base: ${detail}`);
+      return true;
+    });
+
     const buildChecked = Effect.fn("Train.buildChecked")(function* (
       base: string,
       cands: readonly Candidate[],
@@ -1362,25 +1393,7 @@ export const layer = Layer.effect(
           // crash (e.g. Vitest EACCES, #108047) aborts cleanly instead of bisecting and auto-closing innocent PRs.
           if (!baseChecked) {
             baseChecked = true;
-            t = yield* Clock.currentTimeMillis;
-            const baseResult = yield* checks.run({
-              base,
-              tip: base,
-              entries: [],
-              dropped: [],
-              scope: { records: true, graph: false },
-            });
-            ms.checks += (yield* Clock.currentTimeMillis) - t;
-            if (!baseResult.ok) {
-              const baseDetail =
-                baseResult.steps
-                  .filter((x) => !x.ok)
-                  .map((x) => `${x.name}: ${failureLine(x)}`)
-                  .join("; ") || "base checks failed";
-              yield* Effect.logError("train.base-checks-failed").pipe(
-                Effect.annotateLogs({ base, detail: baseDetail }),
-              );
-              (report.failures ??= []).push(`base: ${baseDetail}`);
+            if (yield* baseFails(base, report, ms)) {
               return Option.none<Batch>();
             }
           }
@@ -1656,6 +1669,19 @@ export const layer = Layer.effect(
       }
 
       let t = yield* Clock.currentTimeMillis;
+      // A base that failed on its own is checked alone first. On 2026-12-30 one bad task file on main kept the train
+      // building 1,000-PR batches it could not merge for 13 hours, and their verdicts used up the GitHub rate limit.
+      if (st.brokenBase !== undefined) {
+        const base = yield* fetchMirror([]);
+        ms.fetch = (yield* Clock.currentTimeMillis) - t;
+        const b: NonNullable<CycleReport["batch"]> = { base, tip: base, prs: [], dropped: [], checks: [], rebuilds: 0 };
+        if (base === st.brokenBase && (yield* baseFails(base, b, ms))) {
+          report.batch = b;
+          return yield* finish();
+        }
+        st.brokenBase = undefined;
+        t = yield* Clock.currentTimeMillis;
+      }
       const confirmed = yield* confirmGates(cands, report);
       if (confirmed.length === 0) return yield* finish();
       // Ask for the merge-group verdicts of every confirmed candidate now, alongside `fetchMirror`, then join them
