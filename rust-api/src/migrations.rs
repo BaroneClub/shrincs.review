@@ -405,4 +405,7 @@ pub const MIGRATIONS: &[&str] = &[
    CREATE INDEX IF NOT EXISTS designations_provisional ON designations(at, object) WHERE effect = 'provisional' AND confirmed_by IS NULL;
    CREATE INDEX IF NOT EXISTS designations_prover_unverified ON designations(at, object) WHERE proof_related = 1 AND prover_verified_by IS NULL;
    CREATE INDEX IF NOT EXISTS lease_reservations_ended ON lease_reservations(COALESCE(ended_at, expires_at)) WHERE state != 'pending';"#,
+  // v32: partial index on merged `prs` rows so `/api/v1/status/live` rolling `prs_merged` windows count all
+  // merged PRs (task, review, graveyard, and finding PRs) in O(recent merges).
+  r#"CREATE INDEX IF NOT EXISTS prs_merged_updated ON prs(updated_at) WHERE state = 'merged';"#,
 ];

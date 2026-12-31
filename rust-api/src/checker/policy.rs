@@ -91,7 +91,7 @@ pub static DEFAULT_STRATA_POLICY: LazyLock<Value> = LazyLock::new(|| json!({
             "title": "Core Consensus-Touching Code",
             "short_title": "Core Consensus",
             "summary": "Bitcoin Core (bitcoin-dev) consensus-critical validation and tapscript integration where any discrepancy risks a chain split or invalid spend: script interpreter, P2MR witness and sighash, C++ SHRINCS and P-521 verifiers, block validation, and CHECKSIGMUX (leaf 0xc2).",
-            "pin_keys": ["csm", "net-node", "ext-hashstone-crypto", "ext-hashstone-rest", "ext-hashstone-interop"],
+            "pin_keys": ["csm", "net-node", "ext-hashstone-crypto", "ext-hashstone-rest", "ext-hashstone-crypto-r2", "ext-hashstone-rest-r2", "ext-hashstone-interop"],
         },
         "core-node": {
             "order": 3,

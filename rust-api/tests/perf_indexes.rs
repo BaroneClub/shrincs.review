@@ -20,15 +20,16 @@ fn explain(db: &Db, sql: &str) -> Vec<String> {
 
 #[test]
 fn v31_indexes_exist_and_query_plans_use_them() {
-    assert_eq!(MIGRATIONS.len(), 31);
+    assert_eq!(MIGRATIONS.len(), 32);
     let shared = open_db(None).unwrap();
     let db = Db::hold(&shared);
-    assert_eq!(db.count("SELECT version FROM schema_version", []).unwrap(), 31);
+    assert_eq!(db.count("SELECT version FROM schema_version", []).unwrap(), 32);
 
     let expected_indexes = [
         "leases_issued_at",
         "submissions_at",
         "merges_merged_at",
+        "prs_merged_updated",
         "auto_review_jobs_done_updated",
         "auto_review_jobs_dispatched_updated",
         "auto_review_jobs_queued_created",
@@ -51,6 +52,10 @@ fn v31_indexes_exist_and_query_plans_use_them() {
         ("leases_issued_at", "SELECT issued_at FROM leases WHERE issued_at >= '2026-12-01T00:00:00Z'"),
         ("submissions_at", "SELECT at FROM submissions WHERE at >= '2026-12-01T00:00:00Z'"),
         ("merges_merged_at", "SELECT merged_at FROM merges WHERE merged_at >= '2026-12-01T00:00:00Z'"),
+        (
+            "prs_merged_updated",
+            "SELECT updated_at FROM prs INDEXED BY prs_merged_updated WHERE state = 'merged' AND updated_at >= '2026-12-01T00:00:00Z'",
+        ),
         (
             "auto_review_jobs_done_updated",
             "SELECT updated_at FROM auto_review_jobs INDEXED BY auto_review_jobs_done_updated WHERE state = 'done' AND updated_at >= '2026-12-01T00:00:00Z'",

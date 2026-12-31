@@ -90,6 +90,8 @@ export const hostConfig = Config.all({
   queueStarveMinutes: Config.schema(PositiveIntFromString, "QUEUE_STARVE_MINUTES").pipe(Config.withDefault(20)),
   /** Parallel `train.verdict` invocations; the default is `VERDICT_CONCURRENCY`. Keep at or under the broker's reservation. */
   verdictConcurrency: Config.schema(PositiveIntFromString, "VERDICT_CONCURRENCY").pipe(Config.withDefault(VERDICT_CONCURRENCY)),
+  maxClosesPerCycle: Config.schema(PositiveIntFromString, "MAX_CLOSES_PER_CYCLE").pipe(Config.withDefault(60)),
+  maxNffReplays: Config.schema(PositiveIntFromString, "MAX_NFF_REPLAYS").pipe(Config.withDefault(5)),
   ignoreHoldInDryRun: Config.String("IGNORE_HOLD_IN_DRY_RUN").pipe(
     Config.map((v) => v.trim().toLowerCase() === "true" || v === "1"),
     Config.withDefault(false),
@@ -1050,7 +1052,7 @@ export function pruneStatusBook(
 }
 
 /** Maximum concurrent async hygiene invocations for the train's missing-gate backstop. */
-export const MISSING_GATE_BACKSTOP_CONCURRENCY = 4;
+export const MISSING_GATE_BACKSTOP_CONCURRENCY = 8;
 /** Hard cap on entries retained in the missing-gate backstop cooldown map. */
 export const MAX_MISSING_GATE_COOLDOWNS = 10_000;
 
@@ -1404,6 +1406,8 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       minGraphqlRemaining: cfg.minGraphqlRemaining,
       parkFile: join(cfg.workDir, "..", "parked.json"),
       closeDropped: cfg.mode === "live",
+      maxClosesPerCycle: cfg.maxClosesPerCycle,
+      maxNffReplays: cfg.maxNffReplays,
       allowMissingActionsAfterMs: 10 * 60_000,
       holdForQueue: cfg.holdForQueue,
       queueStarveMs: cfg.queueStarveMinutes * 60_000,

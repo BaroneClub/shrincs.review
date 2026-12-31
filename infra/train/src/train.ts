@@ -67,6 +67,10 @@ export interface TrainConfig {
   readonly parkFile?: string;
   /** When true in live mode, auto-close PRs dropped for actionable merge/check failures with structured feedback. */
   readonly closeDropped?: boolean;
+  /** Maximum dropped PRs to comment/close on GitHub per cycle (default `DEFAULT_MAX_CLOSES_PER_CYCLE`); excess stays queued in `pendingCloses`. */
+  readonly maxClosesPerCycle?: number;
+  /** Maximum non-fast-forward push-conflict replays per cycle when `main` advances mid-cycle (default `MAX_NFF_REPLAYS`). */
+  readonly maxNffReplays?: number;
   /** When set, accept green-gated record PRs that never received a GitHub Actions run after this grace period (ms). */
   readonly allowMissingActionsAfterMs?: number;
   /** Minimum interval (ms) between stale `refs/pull/*` prune passes (default 10 minutes). */
@@ -337,6 +341,19 @@ export const PUSH_TIMEOUT_MS = 10 * 60_000;
 export const PUSH_SETTLE_DELAY_MS = 5_000;
 /** Extra attempts of the same idempotent push when `main` is still unchanged after the settle check. */
 export const PUSH_SAME_BASE_RETRIES = 2;
+/** Maximum non-fast-forward push-conflict replays per cycle when `main` moves while a batch builds or checks. */
+export const MAX_NFF_REPLAYS = 5;
+/**
+ * Maximum dropped PRs commented/closed on GitHub per cycle. Kept below GitHub's ~80/min content-creation secondary rate
+ * limit on `POST /pulls/:n/reviews` (2026-12-31: 547–718 drops/cycle fired ~1,100 writes, tripping 60–300 s 403 penalties).
+ */
+export const DEFAULT_MAX_CLOSES_PER_CYCLE = 60;
+/** Max concurrent GitHub comment/close writes so mutating calls do not trip GitHub's concurrent-write abuse detector. */
+export const CLOSE_CONCURRENCY = 2;
+/** Cooldown after a 403/429 on dropped-PR comment/close before sending more close writes. */
+export const CLOSE_RATE_LIMIT_COOLDOWN_MS = 60_000;
+/** Upper bound on `pendingCloses` entries retained in memory across cycles. */
+export const MAX_PENDING_CLOSES = 5_000;
 /** Max time to wait for prefetched verdicts after `fetchMirror` before letting `buildChecked` proceed in parallel. */
 export const VERDICT_PREFETCH_WAIT_MS = 180_000;
 /**
@@ -1075,6 +1092,8 @@ export const layer = Layer.effect(
 
     const AUTO_CLOSE_DROP_REASONS = new Set(["checks-failed", "conflict", "gate-failed", "history"]);
     const closedInProcess = new Set<number>();
+    let closeRateLimitedUntil = 0;
+    let cycleClosesSent = 0;
 
     const closeStepFailed = (n: number, p: PendingClose, step: "comment" | "close") => (e: GitHubError) =>
       Effect.logWarning("train.close-dropped-failed").pipe(
@@ -1089,9 +1108,22 @@ export const layer = Layer.effect(
         Effect.as(false),
       );
 
-    /** Posts the feedback comment (unless already posted) and closes the PR; whatever fails waits for the next cycle. */
+    /** Posts the feedback comment (unless already posted) and closes the PR; whatever fails or exceeds budget waits for a later cycle. */
     const sendClose = Effect.fn("Train.sendClose")(function* (n: number, p: PendingClose) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      const maxCloses = Math.max(1, cfg.maxClosesPerCycle ?? DEFAULT_MAX_CLOSES_PER_CYCLE);
+      if (nowMs < closeRateLimitedUntil || cycleClosesSent >= maxCloses) return;
+      cycleClosesSent++;
       p.attempts++;
+      let rateLimited = false;
+      const onStepFailure = (step: "comment" | "close") => (e: GitHubError) =>
+        Effect.gen(function* () {
+          if (e._tag === "TrainGitHub.HttpError" && (e.status === 403 || e.status === 429)) {
+            rateLimited = true;
+            closeRateLimitedUntil = (yield* Clock.currentTimeMillis) + CLOSE_RATE_LIMIT_COOLDOWN_MS;
+          }
+          return yield* closeStepFailed(n, p, step)(e);
+        });
       if (!p.commented) {
         // Not retried within the call (a POST is not idempotent, see `RestOptions.idempotent`): the next cycle tries again.
         p.commented = yield* gh
@@ -1099,16 +1131,18 @@ export const layer = Layer.effect(
             method: "POST",
             body: { event: "COMMENT", body: formatTrainCloseComment(n, p.entry.reason, p.entry.detail) },
           })
-          .pipe(Effect.as(true), Effect.catch(closeStepFailed(n, p, "comment")));
+          .pipe(Effect.as(true), Effect.catch(onStepFailure("comment")));
       }
-      if (!p.closed) {
+      if (!p.closed && !rateLimited) {
+        // Not retried within the call: `pendingCloses` retries across cycles without blocking `cycle()` on 60–300 s
+        // GitHub secondary rate-limit sleeps when hundreds of PRs drop in one batch.
         p.closed = yield* gh
           .rest(`/repos/${cfg.owner}/${cfg.name}/pulls/${n}`, {
             method: "PATCH",
             body: { state: "closed" },
-            idempotent: true,
+            idempotent: false,
           })
-          .pipe(Effect.as(true), Effect.catch(closeStepFailed(n, p, "close")));
+          .pipe(Effect.as(true), Effect.catch(onStepFailure("close")));
       }
       if (p.closed) {
         closedInProcess.delete(n);
@@ -1127,18 +1161,21 @@ export const layer = Layer.effect(
       const st = yield* Ref.get(stRef);
       const p: PendingClose = { entry: d, head: st.eligible.get(d.number)?.headOid, commented: false, closed: false, attempts: 0 };
       pendingCloses.set(d.number, p);
+      trimMap(pendingCloses, MAX_PENDING_CLOSES);
       yield* sendClose(d.number, p);
     });
 
     /**
-     * Each cycle: send the comments and closes that failed before. A PR that has moved on since (closed, or a new head
-     * pushed) has already left `pendingCloses` in `applyPull`.
+     * Post-push drain of comments and closes queued in earlier cycles. A PR that has moved on since (closed, or a new
+     * head pushed) has already left `pendingCloses` during `catchUp()` (`applyPull` / `scanFullSlice`).
      */
-    const retryPendingCloses = Effect.fn("Train.retryPendingCloses")(function* () {
+    const retryPendingCloses = Effect.fn("Train.retryPendingCloses")(function* (eligibleNums: ReadonlySet<number>) {
+      const entries = [...pendingCloses].filter(([n]) => eligibleNums.has(n));
+      if (entries.length === 0) return;
       yield* Effect.forEach(
-        [...pendingCloses],
+        entries,
         ([n, p]) => sendClose(n, p),
-        { concurrency: 6, discard: true },
+        { concurrency: CLOSE_CONCURRENCY, discard: true },
       );
     });
 
@@ -1620,6 +1657,9 @@ export const layer = Layer.effect(
     const cycle = Effect.fn("Train.cycle")(function* () {
       const st = yield* Ref.get(stRef);
       const t0 = yield* Clock.currentTimeMillis;
+      cycleClosesSent = 0;
+      const priorPendingCloses = new Set(pendingCloses.keys());
+      let scannedForPendingCloses = false;
       const stats0 = yield* gh.stats();
       const ms = { fetch: 0, build: 0, checks: 0, verify: 0, verdict: 0, push: 0, total: 0 };
       const report: CycleReport = { at: DateTime.formatIso(DateTime.makeUnsafe(t0)), candidates: 0, ms, graphqlPoints: 0 };
@@ -1630,6 +1670,9 @@ export const layer = Layer.effect(
       const finish = Effect.fnUntraced(function* (idle = false) {
         // A cycle that ends before its verdict step never leaves verdict calls running into the next cycle.
         if (verdictPrefetch !== undefined) yield* Fiber.interrupt(verdictPrefetch);
+        // Drain prior-cycle pending closes only after `catchUp()` has pruned moved/closed PRs and after any push has
+        // landed, so close writes never rate-limit GraphQL scans or delay pushing the batch.
+        if (scannedForPendingCloses) yield* retryPendingCloses(priorPendingCloses);
         yield* pruneStalePullRefs();
         const gcRan = yield* runMirrorGc({ idle });
         if (!gcRan) {
@@ -1653,8 +1696,7 @@ export const layer = Layer.effect(
 
       yield* confirmPushed(report);
       yield* catchUp();
-      // After the scan, so a PR closed or pushed to since its drop is no longer closed.
-      yield* retryPendingCloses();
+      scannedForPendingCloses = true;
       const nowPick = yield* Clock.currentTimeMillis;
       const cands = pick(st, nowPick);
       report.candidates = cands.length;
@@ -1722,12 +1764,13 @@ export const layer = Layer.effect(
         }
         yield* Effect.forEach(
           drops,
-          (d) =>
-            Effect.all([
-              stateSink.prState(d.number, "dropped", { reason: d.reason, ...(d.detail ? { detail: d.detail } : {}) }),
-              notifyAndCloseDropped(d, { force: escalated.has(d.number) }),
-            ]),
-          { concurrency: 6, discard: true },
+          (d) => stateSink.prState(d.number, "dropped", { reason: d.reason, ...(d.detail ? { detail: d.detail } : {}) }),
+          { concurrency: 16, discard: true },
+        );
+        yield* Effect.forEach(
+          drops,
+          (d) => notifyAndCloseDropped(d, { force: escalated.has(d.number) }),
+          { concurrency: CLOSE_CONCURRENCY, discard: true },
         );
       });
 
@@ -1994,7 +2037,8 @@ export const layer = Layer.effect(
             );
             continue;
           }
-          if (nffReplays >= 2) {
+          const maxNffReplays = Math.max(1, cfg.maxNffReplays ?? MAX_NFF_REPLAYS);
+          if (nffReplays >= maxNffReplays) {
             return yield* pushResult.error;
           }
           nffReplays++;
@@ -2016,14 +2060,15 @@ export const layer = Layer.effect(
           b.prs = batch.entries.map((e) => e.number);
           b.rebuilds++;
 
-          const vt = yield* Clock.currentTimeMillis;
-          const liveReplay = yield* refresh(b.prs);
-          ms.verify += (yield* Clock.currentTimeMillis) - vt;
-          const staleReplay = batch.entries.filter((e) => {
-            const v = st.eligible.get(e.number);
-            return !liveReplay.has(e.number) || !v || v.headOid !== e.headOid;
-          });
-          if (staleReplay.length > 0) {
+          for (let staleRound = 0; ; staleRound++) {
+            const vt = yield* Clock.currentTimeMillis;
+            const liveReplay = yield* refresh(b.prs);
+            ms.verify += (yield* Clock.currentTimeMillis) - vt;
+            const staleReplay = batch.entries.filter((e) => {
+              const v = st.eligible.get(e.number);
+              return !liveReplay.has(e.number) || !v || v.headOid !== e.headOid;
+            });
+            if (staleReplay.length === 0) break;
             const staleDrops: DroppedEntry[] = staleReplay.map((e) => ({
               number: e.number,
               reason: "head-moved",
@@ -2036,7 +2081,7 @@ export const layer = Layer.effect(
               .filter((e) => !staleSet.has(e.number))
               .map((e) => confirmed.find((c) => c.number === e.number))
               .filter((c): c is Candidate => c !== undefined);
-            if (keepAfterStale.length === 0) return yield* finish();
+            if (staleRound >= 3 || keepAfterStale.length === 0) return yield* finish();
             const dropsBeforeStaleRebuild = b.dropped.length;
             const rebuiltCleanOpt = yield* buildChecked(newBase, keepAfterStale, when, b, ms);
             yield* processDrops(b.dropped.slice(dropsBeforeStaleRebuild));
@@ -2045,23 +2090,6 @@ export const layer = Layer.effect(
             b.tip = batch.tip;
             b.prs = batch.entries.map((e) => e.number);
             b.rebuilds++;
-            const vt2 = yield* Clock.currentTimeMillis;
-            const liveAgain = yield* refresh(b.prs);
-            ms.verify += (yield* Clock.currentTimeMillis) - vt2;
-            const staleAgain = batch.entries.filter((e) => {
-              const v = st.eligible.get(e.number);
-              return !liveAgain.has(e.number) || !v || v.headOid !== e.headOid;
-            });
-            if (staleAgain.length > 0) {
-              const staleAgainDrops: DroppedEntry[] = staleAgain.map((e) => ({
-                number: e.number,
-                reason: "head-moved",
-                detail: "changed during push replay",
-              }));
-              b.dropped.push(...staleAgainDrops);
-              yield* processDrops(staleAgainDrops);
-              return yield* finish();
-            }
           }
 
           if (Option.isNone(verdictOpt)) return yield* finish();
@@ -2072,16 +2100,32 @@ export const layer = Layer.effect(
             `train-${batch.tip.slice(0, 12)}`,
           );
           ms.verdict += (yield* Clock.currentTimeMillis) - verdictStart;
-          const replayFailed = batch.entries.filter((e) => {
-            const vd = replayVerdict.get(e.number);
-            return vd?.conclusion === "failure" && !isWaitOnlyDecision(vd);
-          }).map((e) => e.number);
-          const replayUnavailable = batch.entries.filter((e) => {
-            const vd = replayVerdict.get(e.number);
-            return !vd || vd.conclusion === "unavailable" || isWaitOnlyDecision(vd);
-          }).map((e) => e.number);
-          if (replayFailed.length > 0 || replayUnavailable.length > 0) {
-            b.verdict = { failed: replayFailed, unavailable: replayUnavailable };
+          const replayHeadMoved = batch.entries
+            .filter((e) => isHeadMovedVerdict(replayVerdict.get(e.number)))
+            .map((e) => e.number);
+          const replayFailed = batch.entries
+            .filter((e) => {
+              const vd = replayVerdict.get(e.number);
+              return vd?.conclusion === "failure" && !isWaitOnlyDecision(vd) && !isHeadMovedVerdict(vd);
+            })
+            .map((e) => e.number);
+          const replayUnavailable = batch.entries
+            .filter((e) => {
+              const vd = replayVerdict.get(e.number);
+              return !vd || vd.conclusion === "unavailable" || isWaitOnlyDecision(vd);
+            })
+            .map((e) => e.number);
+          if (replayFailed.length > 0 || replayUnavailable.length > 0 || replayHeadMoved.length > 0) {
+            const prevVerdict: { readonly failed: readonly number[]; readonly unavailable: readonly number[] } | undefined =
+              typeof b.verdict === "object" ? b.verdict : undefined;
+            b.verdict = {
+              failed: [...(prevVerdict?.failed ?? []), ...replayFailed],
+              unavailable: [...(prevVerdict?.unavailable ?? []), ...replayUnavailable, ...replayHeadMoved],
+            };
+            for (const n of replayHeadMoved) {
+              b.dropped.push({ number: n, reason: "head-moved", detail: "changed before verdict" });
+              yield* park(n, "head-moved", true);
+            }
             for (const n of replayFailed) {
               yield* park(n, "gate-failed");
               const reasons = [...(replayVerdict.get(n)?.reasons ?? [])];
@@ -2095,9 +2139,43 @@ export const layer = Layer.effect(
               yield* notifyAndCloseDropped(droppedEntry);
             }
             for (const n of replayUnavailable) yield* park(n, "verdict-unavailable", true);
-            return yield* finish();
+            // Drop only the PRs that failed or could not be verified on `newBase`, rebuild the surviving PRs (whose
+            // replayed verdicts on `newBase` already succeeded), re-check, and re-verify head freshness before pushing
+            // (2026-12-31 18:23Z: 1 failed PR out of 283 threw away 282 healthy PRs after 50 minutes).
+            const replayOut = new Set([...replayFailed, ...replayUnavailable, ...replayHeadMoved]);
+            const keepAfterVerdict = batch.entries
+              .filter((e) => !replayOut.has(e.number))
+              .map((e) => confirmed.find((c) => c.number === e.number))
+              .filter((c): c is Candidate => c !== undefined);
+            if (keepAfterVerdict.length === 0) return yield* finish();
+            const dropsBeforeVerdictRebuild = b.dropped.length;
+            const rebuiltSurvivorsOpt = yield* buildChecked(newBase, keepAfterVerdict, when, b, ms);
+            yield* processDrops(b.dropped.slice(dropsBeforeVerdictRebuild));
+            if (Option.isNone(rebuiltSurvivorsOpt)) return yield* finish();
+            batch = rebuiltSurvivorsOpt.value;
+            b.tip = batch.tip;
+            b.prs = batch.entries.map((e) => e.number);
+            b.rebuilds++;
+            const vtAfter = yield* Clock.currentTimeMillis;
+            const liveAfter = yield* refresh(b.prs);
+            ms.verify += (yield* Clock.currentTimeMillis) - vtAfter;
+            const staleAfterVerdict = batch.entries.filter((e) => {
+              const v = st.eligible.get(e.number);
+              return !liveAfter.has(e.number) || !v || v.headOid !== e.headOid;
+            });
+            if (staleAfterVerdict.length > 0) {
+              const staleDrops: DroppedEntry[] = staleAfterVerdict.map((e) => ({
+                number: e.number,
+                reason: "head-moved",
+                detail: "changed during push replay",
+              }));
+              b.dropped.push(...staleDrops);
+              yield* processDrops(staleDrops);
+              return yield* finish();
+            }
+          } else if (b.verdict === undefined) {
+            b.verdict = "passed";
           }
-          b.verdict = "passed";
         }
         yield* Effect.forEach(
           batch.entries,

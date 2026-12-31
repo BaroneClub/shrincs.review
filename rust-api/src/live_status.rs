@@ -308,6 +308,13 @@ fn read_throughput(ctx: &Ctx, now: Ms) -> Res<Throughput> {
     for at in ctx.db.all::<String>("SELECT merged_at FROM merges WHERE merged_at >= ?", [&day])? {
         t.add(&at, Some(2), |w| w.merged += 1);
     }
+    for at in ctx.db.all::<String>(
+        "SELECT updated_at FROM prs INDEXED BY prs_merged_updated WHERE state = 'merged' AND updated_at >= ?1
+         AND NOT EXISTS (SELECT 1 FROM intake i JOIN merges m ON m.subject = i.id WHERE i.pr = prs.pr)",
+        [&day],
+    )? {
+        t.add(&at, Some(2), |w| w.merged += 1);
+    }
     for at in ctx.db.all::<String>("SELECT at FROM submissions WHERE at >= ?", [&day])? {
         t.add(&at, Some(3), |w| w.submissions += 1);
     }

@@ -10,7 +10,6 @@ import { Readable } from "node:stream";
 import { createGunzip } from "node:zlib";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
-import * as Stream from "effect/Stream";
 
 export interface TarLimits {
   maxCompressedBytes: number;
@@ -39,9 +38,11 @@ export const STREAM_BYTES_FACTOR = 4;
 export const DEFAULT_TAR_LIMITS: TarLimits = {
   maxCompressedBytes: 1024 * 1024 * 1024,
   maxTotalBytes: 4 * 1024 * 1024 * 1024,
-  maxEntries: 800_000,
+  maxEntries: 2_000_000,
   maxFileBytes: 20 * 1024 * 1024,
 };
+
+const ZERO_BLOCK = Buffer.alloc(512);
 
 /** Selects repository-relative paths to materialize (exact path set or predicate). */
 export type TarPathFilter = ReadonlySet<string> | ((relPath: string) => boolean);
@@ -129,6 +130,32 @@ function paxMeta(data: Buffer): { path?: string; size?: number } {
 
 /** Repository-relative path after stripping the top directory, or undefined when unsafe/empty. */
 export function safeRelative(name: string): string | undefined {
+  // Fast path for normal `<owner>-<repo>-<sha>/<relPath>` entries without array allocations across 400k+ files.
+  if (!name.includes("\\") && !name.includes("\0")) {
+    let start = 0;
+    while (start < name.length && name.charCodeAt(start) === 47) start++;
+    const slash = name.indexOf("/", start);
+    if (slash > start && name.slice(start, slash) !== ".") {
+      let restStart = slash + 1;
+      while (restStart < name.length && name.charCodeAt(restStart) === 47) restStart++;
+      if (restStart < name.length && name.charCodeAt(name.length - 1) !== 47) {
+        const rest = name.slice(restStart);
+        if (
+          rest !== "." &&
+          rest !== ".." &&
+          !rest.includes("//") &&
+          !rest.startsWith("./") &&
+          !rest.startsWith("../") &&
+          !rest.endsWith("/.") &&
+          !rest.endsWith("/..") &&
+          !rest.includes("/./") &&
+          !rest.includes("/../")
+        ) {
+          return rest;
+        }
+      }
+    }
+  }
   const parts = name.split("/").filter((p) => p !== "" && p !== ".");
   parts.shift();
   if (parts.length === 0 || parts.some((p) => p === ".." || p.includes("\\") || p.includes("\0"))) return undefined;
@@ -230,13 +257,16 @@ export const extractTarGzEffect = Effect.fn("tar.extractTarGz")(
       total += chunk.length;
       if (total > maxStreamBytes) throw new TarLimitError("archive stream larger than the decompressed stream limit");
       if (done) return;
-      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      const work = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      let off = 0;
+      const len = work.length;
       for (;;) {
+        const avail = len - off;
         if (state.kind === "header") {
-          if (buf.length < 512) break;
-          const h = buf.subarray(0, 512);
-          buf = buf.subarray(512);
-          if (h.every((x) => x === 0)) {
+          if (avail < 512) break;
+          const h = work.subarray(off, off + 512);
+          off += 512;
+          if (h[0] === 0 && h.equals(ZERO_BLOCK)) {
             done = true;
             break;
           }
@@ -267,9 +297,16 @@ export const extractTarGzEffect = Effect.fn("tar.extractTarGz")(
             const rel = safeRelative(rawName);
             res.special.push(rel ?? rawName);
           } else if (type === "5") {
-            const dirParts = rawName.split("/").filter((p) => p !== "" && p !== ".");
-            if (dirParts.some((p) => p === ".." || p.includes("\\") || p.includes("\0"))) {
+            if (rawName.includes("\\") || rawName.includes("\0")) {
               res.special.push(rawName);
+            } else {
+              const dirParts = rawName.split("/");
+              for (let i = 0; i < dirParts.length; i++) {
+                if (dirParts[i] === "..") {
+                  res.special.push(rawName);
+                  break;
+                }
+              }
             }
           }
           const collect = meta ? type !== "g" && size <= 1024 * 1024 : regular && path !== undefined && size <= limits.maxFileBytes;
@@ -277,26 +314,49 @@ export const extractTarGzEffect = Effect.fn("tar.extractTarGz")(
           continue;
         }
         if (state.remaining > 0) {
-          if (buf.length === 0) break;
-          const take = Math.min(state.remaining, buf.length);
-          state.chunks?.push(Buffer.from(buf.subarray(0, take)));
-          buf = buf.subarray(take);
+          if (avail === 0) break;
+          const take = Math.min(state.remaining, avail);
+          state.chunks?.push(Buffer.from(work.subarray(off, off + take)));
+          off += take;
           state.remaining -= take;
           if (state.remaining > 0) break;
         }
-        if (buf.length < state.pad) break;
-        buf = buf.subarray(state.pad);
+        if (len - off < state.pad) break;
+        off += state.pad;
         finish(state);
         state = { kind: "header" };
       }
+      buf = done || off >= len ? Buffer.alloc(0) : Buffer.from(work.subarray(off));
     };
 
-    yield* Stream.fromAsyncIterable(pipeline.gunzip as AsyncIterable<Buffer>, (e) => e).pipe(
-      Stream.runForEach((chunk) => Effect.try({ try: () => consumeChunk(chunk), catch: (e) => e })),
-      Effect.onInterrupt(() =>
-        Effect.sync(() => pipeline.teardown(new DOMException("The operation was aborted.", "AbortError"))),
-      ),
-    );
+    yield* Effect.callback<void, unknown>((resume) => {
+      let settled = false;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        pipeline.teardown(err instanceof Error ? err : new Error(String(err)));
+        resume(Effect.fail(err));
+      };
+      pipeline.gunzip.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        try {
+          consumeChunk(chunk);
+        } catch (err) {
+          fail(err);
+        }
+      });
+      pipeline.gunzip.on("error", fail);
+      pipeline.input.on("error", fail);
+      pipeline.gunzip.on("end", () => {
+        if (settled) return;
+        settled = true;
+        resume(Effect.void);
+      });
+      return Effect.sync(() => {
+        settled = true;
+        pipeline.teardown(new DOMException("The operation was aborted.", "AbortError"));
+      });
+    });
     return res;
   },
   Effect.scoped,

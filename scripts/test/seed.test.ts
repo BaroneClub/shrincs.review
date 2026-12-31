@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -39,6 +40,31 @@ function parseDir<F>(dir: string, pred: (p: string) => boolean, prefilter?: (tex
   return out;
 }
 
+async function parseDirAsync<F>(
+  dir: string,
+  pred: (p: string) => boolean,
+  prefilter?: (text: string) => boolean,
+  concurrency = 64,
+): Promise<RecordFile<F>[]> {
+  const files = walkFiles(join(root, dir), pred);
+  const matched: (RecordFile<F> | undefined)[] = Array.from({ length: files.length });
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, files.length) }, async () => {
+    for (;;) {
+      const idx = cursor++;
+      if (idx >= files.length) break;
+      const abs = files[idx]!;
+      const text = await readFile(abs, "utf8");
+      if (prefilter && !prefilter(text)) continue;
+      const rel = relative(root, abs).replaceAll("\\", "/");
+      const { data, body } = parseFrontMatter(text, rel);
+      matched[idx] = { path: rel, data: data as F, body };
+    }
+  });
+  await Promise.all(workers);
+  return matched.filter((x): x is RecordFile<F> => x !== undefined);
+}
+
 const byName = (re: RegExp) => (p: string) => re.test(basename(p));
 const pins = parseDir<PinFrontMatter>("baseline", byName(/^PIN-(?:R\d+|EXT)-.+\.md$/));
 const nodes = [
@@ -48,7 +74,7 @@ const nodes = [
   ...parseDir<CommonFrontMatter>("crosstest/vectors", byName(/^TVS-.+\.md$/)),
   ...parseDir<CommonFrontMatter>("crosstest/adapters", isAdapterRecord),
 ];
-const seedPackTasks = parseDir<TaskFrontMatter>("tasks", byName(/^TASK-\d+\.md$/), (t) => t.includes("seed-pack"));
+const seedPackTasks = await parseDirAsync<TaskFrontMatter>("tasks", byName(/^TASK-\d+\.md$/), (t) => t.includes("seed-pack"));
 
 // Every record ID in the live repo, not only graph nodes and pins: contributors link nodes to findings, leads and
 // tasks as work merges. Collect non-parsed record IDs from their canonical filenames to avoid parsing 35k+ YAML files.

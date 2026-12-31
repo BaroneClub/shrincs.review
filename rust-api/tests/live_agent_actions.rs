@@ -91,3 +91,51 @@ fn live_status_and_board_report_exact_agent_actions_incrementally() {
     assert_eq!(live2["sitrep"]["cross_checks"].as_i64(), Some(3));
     assert_eq!(live2["sitrep"]["agent_actions"].as_i64(), Some(5));
 }
+
+#[test]
+fn live_status_prs_merged_counts_non_subject_task_merges_without_double_counting_subjects() {
+    let env = Env::new();
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let now = js::iso(NOW);
+    ctx.db.run(
+        "INSERT OR IGNORE INTO people (id, login, created_at, tier, updated_at) VALUES (1001, 'alice', ?, 'T2', ?)",
+        params![now, now],
+    ).unwrap();
+
+    // 1. Merge a non-subject task PR (`pr.merged` without `subject`).
+    let task_merge = serde_json::json!({
+        "type": "pr.merged",
+        "pr": 261834,
+        "author": 1001,
+        "merged_at": now,
+    });
+    shrincs_api::ops::handle_event(&ctx, task_merge.as_object().unwrap(), "req-task-merge").unwrap();
+    // Redelivering the same `pr.merged` webhook is idempotent.
+    shrincs_api::ops::handle_event(&ctx, task_merge.as_object().unwrap(), "req-task-merge-dup").unwrap();
+
+    // 2. Merge an intake-backed finding PR (`intake` -> `merges` + `prs`, must not double-count).
+    ctx.db.run(
+        "INSERT INTO intake (id, pr, pr_url, title, claim, body, finding_type, claimed_severity, author, author_login, received_at, state)
+         VALUES ('FND-358513', 261451, 'https://example.test/pr/261451', 'test', 'claim', 'body', 'impl-bug', 'low', 1001, 'alice', ?, 'pending')",
+        params![now],
+    ).unwrap();
+    let fnd_merge = serde_json::json!({
+        "type": "pr.merged",
+        "pr": 261451,
+        "author": 1001,
+        "merged_at": now,
+    });
+    shrincs_api::ops::handle_event(&ctx, fnd_merge.as_object().unwrap(), "req-fnd-merge").unwrap();
+
+    // 3. Close an unmerged PR (must not count toward `prs_merged`).
+    let unmerged_close = serde_json::json!({
+        "type": "pr.closed",
+        "pr": 261999,
+        "author": 1001,
+    });
+    shrincs_api::ops::handle_event(&ctx, unmerged_close.as_object().unwrap(), "req-unmerged-close").unwrap();
+
+    let live = live_status_object(&ctx).unwrap();
+    assert_eq!(live["throughput"]["windows"]["5m"]["prs_merged"].as_i64(), Some(2));
+    assert_eq!(live["throughput"]["windows"]["1h"]["prs_merged"].as_i64(), Some(2));
+}

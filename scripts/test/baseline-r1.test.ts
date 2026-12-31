@@ -1,5 +1,6 @@
 // Baseline R1 (ADR 0021): re-anchored on the current spec and the deployed code, cut from the operator's audit.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseFrontMatter, type PinFrontMatter, type RecordFile, type TaskFrontMatter } from "../../checker/src/index.ts";
@@ -27,54 +28,88 @@ const SEED_TASK_IDS = new Set(["TASK-000301", "TASK-000302", "TASK-000303", "TAS
 // V8 strings, which does not fit the 192 MB Vitest worker heap (vitest.config.ts). Bodies are re-read one at a time.
 interface TaskSummary {
   path: string;
+  hasQuestion: boolean;
+  hasContact: boolean;
   data: { id: string; baseline?: string; pins?: { pin: string }[]; targets?: string[] };
 }
-// V8 keeps a substring of 13 or more characters as a slice of the whole string, so a pin name taken straight from
-// the match would keep its whole task file in memory. Copy it.
+// V8 and JSC keep regex capture substrings backed by the whole file string; copy every retained field so 170k+ task
+// bodies are eligible for GC immediately under `--smol`.
 const detach = (s: string) => Buffer.from(s).toString();
+const QUESTION_RE = /\n\*\*Question:\*\* [^\n]+\?\n/;
+const CONTACT_RE = /\b(contact|reach out|notify|email|mailing list|comment on)\b/i;
+const TASK_READ_CONCURRENCY = 64;
 
-function fastParseTask(rel: string, raw: string): TaskSummary | undefined {
-  const norm = raw.replace(/\r\n/g, "\n");
-  if (!norm.startsWith("---\n")) return undefined;
-  const end = norm.indexOf("\n---", 4);
-  if (end < 0) return undefined;
-  const fm = norm.slice(4, end);
-  const idMatch = /^id:\s*"?(TASK-\d+)"?\s*$/m.exec(fm);
-  if (!idMatch || SEED_TASK_IDS.has(idMatch[1]!)) return undefined;
-  const baseMatch = /^baseline:\s*"?([A-Za-z0-9_-]+)"?\s*$/m.exec(fm);
-  if (/^pins:\s*\[/m.test(fm) && !/^pins:\s*\[\s*\]\s*$/m.test(fm)) return undefined;
-  const pins: { pin: string }[] = [];
-  for (const m of fm.matchAll(/^\s*-\s*pin:\s*"?([^"\n]+?)"?\s*$/gm)) pins.push({ pin: detach(m[1]!) });
-  return { path: rel, data: { id: idMatch[1]!, baseline: baseMatch?.[1], pins } };
+function summarizeTask(rel: string, raw: string): TaskSummary {
+  const norm = raw.includes("\r") ? raw.replace(/\r\n/g, "\n") : raw;
+  const hasQuestion = QUESTION_RE.test(norm);
+  const hasContact = CONTACT_RE.test(norm);
+  if (norm.startsWith("---\n")) {
+    const end = norm.indexOf("\n---", 4);
+    if (end >= 0) {
+      const fm = norm.slice(4, end);
+      const idMatch = /^id:\s*"?(TASK-\d+)"?\s*$/m.exec(fm);
+      if (idMatch && !SEED_TASK_IDS.has(idMatch[1]!)) {
+        const baseMatch = /^baseline:\s*"?([A-Za-z0-9_-]+)"?\s*$/m.exec(fm);
+        if (!(/^pins:\s*\[/m.test(fm) && !/^pins:\s*\[\s*\]\s*$/m.test(fm))) {
+          const pins: { pin: string }[] = [];
+          for (const m of fm.matchAll(/^\s*-\s*pin:\s*"?([^"\n]+?)"?\s*$/gm)) pins.push({ pin: detach(m[1]!) });
+          return {
+            path: rel,
+            hasQuestion,
+            hasContact,
+            data: { id: detach(idMatch[1]!), baseline: baseMatch ? detach(baseMatch[1]!) : undefined, pins },
+          };
+        }
+      }
+    }
+  }
+  const { data } = parseFrontMatter(raw, rel);
+  const parsed = data as unknown as TaskFrontMatter;
+  return {
+    path: rel,
+    hasQuestion,
+    hasContact,
+    data: {
+      id: detach(parsed.id),
+      baseline: parsed.baseline ? detach(parsed.baseline) : undefined,
+      pins: (parsed.pins ?? []).map((p) => ({ pin: detach(String(p.pin)) })),
+      targets: parsed.targets?.map(detach),
+    },
+  };
 }
 
-function loadTasks(base: string): TaskSummary[] {
-  const out: TaskSummary[] = [];
+async function loadTasks(base: string): Promise<TaskSummary[]> {
+  const files: { abs: string; rel: string }[] = [];
   const walk = (dir: string) => {
     if (!existsSync(dir)) return;
     for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const p = join(dir, ent.name);
       if (ent.isSymbolicLink() ? statSync(p).isDirectory() : ent.isDirectory()) walk(p);
       else if (/^TASK-\d+\.md$/.test(ent.name)) {
-        const rel = relative(root, p).split("\\").join("/");
-        const raw = readFileSync(p, "utf8");
-        const fast = fastParseTask(rel, raw);
-        if (fast) out.push(fast);
-        else {
-          const { data } = parseFrontMatter(raw, rel);
-          out.push({ path: rel, data: data as unknown as TaskFrontMatter });
-        }
+        files.push({ abs: p, rel: relative(root, p).split("\\").join("/") });
       }
     }
   };
   walk(base);
+  const out = Array.from<TaskSummary>({ length: files.length });
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(TASK_READ_CONCURRENCY, files.length) }, async () => {
+    for (;;) {
+      const idx = cursor++;
+      if (idx >= files.length) break;
+      const f = files[idx]!;
+      const raw = await readFile(f.abs, "utf8");
+      out[idx] = summarizeTask(f.rel, raw);
+    }
+  });
+  await Promise.all(workers);
   return out;
 }
 
 const repo = {
   baselineCurrent: readFileSync(join(root, "baseline", "CURRENT"), "utf8").trim(),
   pins: loadRecords<PinFrontMatter>(join(root, "baseline"), /^PIN-R\d+-.+\.md$/),
-  tasks: loadTasks(join(root, "tasks")),
+  tasks: await loadTasks(join(root, "tasks")),
 };
 const r1 = new Map(repo.pins.filter((p) => p.data.baseline === "R1").map((p) => [p.data.key, p]));
 const r0Keys = repo.pins.filter((p) => p.data.baseline === "R0").map((p) => p.data.key);
@@ -174,10 +209,14 @@ describe("R1 board (session 10b, ADR 0026)", () => {
     expect(r1.length).toBeGreaterThanOrEqual(165);
   });
   it("opens every new task with a one-line question and keeps contact out", () => {
-    for (const t of repo.tasks.filter((x) => n(x.data.id) >= 306)) {
-      const body = readFileSync(join(root, t.path), "utf8");
-      expect(body, t.path).toMatch(/\n\*\*Question:\*\* [^\n]+\?\n/);
-      expect(body, t.path).not.toMatch(/\b(contact|reach out|notify|email|mailing list|comment on)\b/i);
+    const missingQuestion: string[] = [];
+    const withContact: string[] = [];
+    for (const t of repo.tasks) {
+      if (n(t.data.id) < 306) continue;
+      if (!t.hasQuestion) missingQuestion.push(t.path);
+      if (t.hasContact) withContact.push(t.path);
     }
+    expect(missingQuestion).toEqual([]);
+    expect(withContact).toEqual([]);
   });
 });

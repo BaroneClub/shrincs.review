@@ -63,8 +63,8 @@ export const USER_AGENT = "shrincs-review-bot";
 export const DEFAULT_API = "https://api.github.com";
 /** Default per-request HTTP timeout (ms) so a stalled GitHub connection never burns a Lambda's timeout. */
 export const DEFAULT_TIMEOUT_MS = 15_000;
-/** Default per-hop download timeout (ms) for tarballs and release assets (covers streamed transfer + extraction). */
-export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
+/** Default per-hop download timeout (ms) for tarballs and release assets (covers streamed transfer + extraction of 400k+ entries). */
+export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 300_000;
 /** Default cap on a single retry/rate-limit sleep (ms). */
 export const DEFAULT_MAX_WAIT_MS = 8_000;
 

@@ -1150,9 +1150,8 @@ describe("Train.cycle (ADR 5098)", () => {
       });
     });
 
-    it("fails closed when replayed train.verdict fails (does not push, parks and closes the failed PR)", async () => {
+    it("drops, parks, and closes a PR whose replayed train.verdict fails while rebuilding and pushing surviving PRs (and pushes nothing when all fail)", async () => {
       setup([1, 2]);
-      let movedMainTip = "";
       let verdictAttempt = 0;
       const restCalls: { path: string; method?: string; body?: unknown }[] = [];
       const verdictLayer = Layer.succeed(
@@ -1162,7 +1161,7 @@ describe("Train.cycle (ADR 5098)", () => {
             Effect.sync(() => {
               verdictAttempt++;
               if (verdictAttempt === 1) {
-                movedMainTip = advanceRemoteMain({ "governance/policy.yaml": "updated\n" });
+                advanceRemoteMain({ "governance/policy.yaml": "updated\n" });
                 return new Map<number, VerdictDecision>(prs.map((p) => [p.number, { conclusion: "success", reasons: ["ok"] }]));
               }
               return new Map<number, VerdictDecision>(
@@ -1191,15 +1190,110 @@ describe("Train.cycle (ADR 5098)", () => {
         }).pipe(Effect.provide(layer)),
       );
       expect(verdictAttempt).toBe(2);
-      expect(r.pushed).toBeUndefined();
+      expect(r.pushed).toMatchObject({ prs: [1], dryRun: false });
       expect(r.batch?.verdict).toEqual({ failed: [2], unavailable: [] });
       expect(r.batch?.dropped).toContainEqual({ number: 2, reason: "gate-failed", detail: "merge-group gate: lease-revoked" });
-      expect(g(remote, "rev-parse", "main")).toBe(movedMainTip);
+      expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(2)!, "main")).toThrow();
+      expect(g(remote, "merge-base", "--is-ancestor", heads.get(1)!, "main")).toBe("");
       expect(states).toContainEqual([2, "dropped"]);
+      expect(states).toContainEqual([1, "merged"]);
       expect(restCalls).toEqual([
         expect.objectContaining({ path: "/repos/o/r/pulls/2/reviews", method: "POST" }),
         expect.objectContaining({ path: "/repos/o/r/pulls/2", method: "PATCH", body: { state: "closed" } }),
       ]);
+
+      // When every PR in the replay fails train.verdict, nothing is pushed and main stays at the moved tip.
+      setup([3]);
+      let movedTipAllFail = "";
+      let attemptAllFail = 0;
+      const allFailVerdict = Layer.succeed(
+        VerdictProvider,
+        VerdictProvider.of({
+          evaluate: (prs) =>
+            Effect.sync(() => {
+              attemptAllFail++;
+              if (attemptAllFail === 1) {
+                movedTipAllFail = advanceRemoteMain({ "governance/policy.yaml": "updated-again\n" });
+                return new Map<number, VerdictDecision>(prs.map((p) => [p.number, { conclusion: "success", reasons: ["ok"] }]));
+              }
+              return new Map<number, VerdictDecision>(prs.map((p) => [p.number, { conclusion: "failure", reasons: ["lease-revoked"] }]));
+            }),
+        }),
+      );
+      const rAllFail = await Effect.runPromise(
+        Effect.gen(function* () {
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          return yield* t.cycle();
+        }).pipe(
+          Effect.provide(
+            makeTrainLayer(cfg("live", { closeDropped: true }), fakeGitHubLayer(() => [pull(3)], { rest: () => ({}) }), {
+              verdict: allFailVerdict,
+            }),
+          ),
+        ),
+      );
+      expect(rAllFail.pushed).toBeUndefined();
+      expect(g(remote, "rev-parse", "main")).toBe(movedTipAllFail);
+    });
+
+    it("caps per-cycle close writes and circuit-breaks on 403 secondary rate limits without blocking batch pushes", async () => {
+      setup([1, 2, 3, 4]);
+      const restCalls: string[] = [];
+      let fail403 = true;
+      const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2), pull(3), pull(4)], {
+        rest: ((path: string, o?: { method?: string }) => {
+          restCalls.push(`${o?.method} ${path}`);
+          if (fail403 && o?.method === "POST") {
+            return Effect.fail(new GitHubHttpError({ status: 403, path, message: "You have exceeded a secondary rate limit." }));
+          }
+          return {};
+        }) as unknown as (path: string) => unknown,
+      });
+      const checkLayer = Layer.succeed(
+        CheckRunner,
+        CheckRunner.of({
+          run: (batch: Batch) =>
+            Effect.succeed(
+              batch.entries.some((e) => e.number <= 3)
+                ? {
+                  ok: false,
+                  steps: [{
+                    name: "validate",
+                    ok: false,
+                    code: 1,
+                    ms: 1,
+                    tail: [1, 2, 3]
+                      .filter((k) => batch.entries.some((e) => e.number === k))
+                      .map((k) => `error reviews/REV-00000${k}.md: [schema.missing] missing field`)
+                      .join("\n"),
+                  }],
+                }
+                : passOutcome,
+            ),
+        }),
+      );
+      const layer = makeTrainLayer(cfg("live", { closeDropped: true, maxClosesPerCycle: 2 }), ghLayer, { checks: checkLayer }).pipe(
+        Layer.merge(TestClock.layer()),
+      );
+      const r = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-20T12:00:00Z"));
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          const first = yield* t.cycle();
+          fail403 = false;
+          // Advance past the 60 s close rate-limit cooldown, then drain up to maxClosesPerCycle (2) in cycle 2.
+          yield* TestClock.adjust(Duration.seconds(61));
+          yield* t.cycle();
+          return first;
+        }).pipe(Effect.provide(layer)),
+      );
+      expect(r.pushed?.prs).toEqual([4]);
+      // Cycle 1 stopped immediately after PR 1's 403 on POST (skipping PATCH on PR 1 and deferring PRs 2 & 3);
+      // Cycle 2 drained 2 of the 3 pending closes under maxClosesPerCycle=2.
+      expect(restCalls.filter((c) => c.startsWith("POST "))).toHaveLength(3);
+      expect(restCalls.filter((c) => c.startsWith("PATCH "))).toHaveLength(2);
     });
 
     it("parks, records prState, and auto-closes a PR that conflicts during NFF push replay buildChecked", async () => {

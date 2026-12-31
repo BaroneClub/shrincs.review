@@ -211,7 +211,7 @@ export const MISSING_GATE_GRACE_MS = 5 * 60_000;
 /** Cooldown before re-triggering hygiene backstop for the same `(pr, headOid)`. */
 export const MISSING_GATE_BACKSTOP_COOLDOWN_MS = 15 * 60_000;
 /** Maximum missing-gate PRs triggered per merge-train cycle. */
-export const MISSING_GATE_BACKSTOP_MAX = 25;
+export const MISSING_GATE_BACKSTOP_MAX = 100;
 
 /** Cooldown key for a PR head in the missing-gate backstop. */
 export const missingGateKey = (info: Pick<MissingGateInfo, "number" | "headOid">): string =>

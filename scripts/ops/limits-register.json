@@ -68,10 +68,10 @@
     {
       "id": "lambda-tarball-entries",
       "name": "Repository tarball, entries counted by the Lambdas",
-      "cap": 800000,
+      "cap": 2000000,
       "unit": "count",
       "defined": [
-        { "file": "infra/lambdas/lib/tar.ts", "text": "maxEntries: 800_000,", "value": "800_000" }
+        { "file": "infra/lambdas/lib/tar.ts", "text": "maxEntries: 2_000_000,", "value": "2_000_000" }
       ],
       "measure": "tarball.headers",
       "stops": "The gate, the sweeper and mirror-sync fail with \"too many archive entries\"; the merge train merges nothing.",
