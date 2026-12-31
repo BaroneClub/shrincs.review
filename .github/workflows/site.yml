@@ -108,15 +108,31 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           mkdir -p "$RUNNER_TEMP/last-good"
-          uploaders=$(gh api "repos/$REPO/releases/tags/site-current" \
-            --jq '[.assets[] | select(.name == "site-current.json" or .name == "site.tgz") | .uploader.login] | sort | join(",")') \
-            || { echo "::notice::no site-current release to fall back on"; exit 0; }
+          uploaders=""
+          for delay in 5 15 0; do
+            if uploaders=$(gh api "repos/$REPO/releases/tags/site-current" \
+              --jq '[.assets[] | select(.name == "site-current.json" or .name == "site.tgz") | .uploader.login] | sort | join(",")'); then
+              break
+            fi
+            [ "$delay" -eq 0 ] && { echo "::notice::no site-current release to fall back on"; exit 0; }
+            sleep "$delay"
+          done
           if [ "$uploaders" != "github-actions[bot],github-actions[bot]" ]; then
             echo "::warning::site-current assets were not both uploaded by github-actions[bot] (uploaders: ${uploaders:-none}); not using them as a fallback"
             exit 0
           fi
-          gh release download site-current --repo "$REPO" --pattern site-current.json --pattern site.tgz --dir "$RUNNER_TEMP/last-good" \
-            || echo "::notice::no site-current release to fall back on"
+          for delay in 5 15 0; do
+            rm -f "$RUNNER_TEMP/last-good/site-current.json" "$RUNNER_TEMP/last-good/site.tgz"
+            if gh release download site-current --repo "$REPO" --pattern site-current.json --pattern site.tgz --dir "$RUNNER_TEMP/last-good"; then
+              break
+            fi
+            if [ "$delay" -eq 0 ]; then
+              echo "::warning::failed to download site-current fallback assets after 3 attempts"
+              rm -f "$RUNNER_TEMP/last-good/site-current.json" "$RUNNER_TEMP/last-good/site.tgz"
+              break
+            fi
+            sleep "$delay"
+          done
       # Before install, so a malformed API_SNAPSHOT_URL fails fast. Node builtins only.
       - name: resolve API snapshot (fresh, else last good, else fail)
         env:

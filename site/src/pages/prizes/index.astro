@@ -20,7 +20,7 @@ import {
   prizeStandings,
   type PrizeStandingRow,
 } from "../../lib/data.ts";
-import { blobUrl } from "../../lib/config.ts";
+import { blobUrl, config } from "../../lib/config.ts";
 import { plural } from "../../lib/format.ts";
 import {
   INAUGURAL_CYCLE_START_MS,
@@ -40,6 +40,10 @@ import {
 import { latestCompletedLotteryDraw, lotteryDrawForCycle } from "../../lib/lottery-draws.ts";
 
 const FINDINGS_LIMIT = 15;
+const PRIZE_CLAIM_ISSUES: Readonly<Record<number, number>> = {
+  1: 209365,
+  2: 262607,
+};
 const cycle = prizeCycleFor(buildNow.getTime());
 const isLottery = cycle.mode === "lottery";
 const isPrevLottery = cycle.prevMode === "lottery";
@@ -353,6 +357,14 @@ function fmtConfirmed(r: PrizeStandingRow): string {
           <a href={blobUrl("scripts/ops/verify-lottery-draw.ts")}>
             Verifier source (<span class="mono">scripts/ops/verify-lottery-draw.ts</span>)
           </a>
+          {PRIZE_CLAIM_ISSUES[completedDraw.week] && (
+            <a
+              href={`https://github.com/${config.platformRepo}/issues/${PRIZE_CLAIM_ISSUES[completedDraw.week]}`}
+              data-lottery-claim-issue={PRIZE_CLAIM_ISSUES[completedDraw.week]}
+            >
+              Payout &amp; claim thread (#{PRIZE_CLAIM_ISSUES[completedDraw.week]})
+            </a>
+          )}
         </p>
         <p class="pz-verify-status" data-lottery-verify-status role="status">
           Verify independently in your browser or with the CLI command below.
@@ -791,6 +803,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
         <li><strong>Top 5 leaderboard awards ({formatSats(LEADERBOARD_POOL_SATS)} / {formatBtc(LEADERBOARD_POOL_SATS)}):</strong> Ranks 1 through 5 each earn a flat {formatSats(TOP_FIVE_PRIZES_SATS[0])} ({formatBtc(TOP_FIVE_PRIZES_SATS[0])}). Ties break by substantive points (findings, reviews, and deliverables excluding null results), then points-per-day velocity, then earlier account ID.</li>
       )}
       <li><strong>Proposal contribution pool ({formatBtc(PROPOSAL_POOL_SATS)} / {formatSats(PROPOSAL_POOL_SATS)}):</strong> Awarded at the project maintainer’s discretion to contributors who make strong contributions to the ongoing proposal efforts. Any amount not awarded from this pool rolls over to the following week.</li>
+      <li data-prize-claiming><strong id="claiming">Claiming &amp; payout settlement:</strong> After each weekly cycle is finalized, maintainers open a public GitHub payout issue in <a href={`https://github.com/${config.platformRepo}/issues`}><span class="mono">{config.platformRepo}</span></a> tagging all 5 winning GitHub accounts (see <a href={`https://github.com/${config.platformRepo}/issues/209365`}>Week 1 #209365</a> and <a href={`https://github.com/${config.platformRepo}/issues/262607`}>Week 2 #262607</a>). Every claim is authenticated by numeric GitHub user ID: winners reply from their winning GitHub account within 30 days either directly with a Bitcoin mainnet address (<span class="mono">bc1q...</span> or <span class="mono">bc1p...</span>), Lightning address (<span class="mono">name@domain</span>), or BOLT12 offer (<span class="mono">lno1...</span>), or privately by posting <span class="mono">claim-hash: sha256:&lt;64-char-hex&gt;</span> over <span class="mono">&lt;destination&gt;:&lt;secret-nonce&gt;</span> and sending the address and nonce privately to the maintainers for verification. Prize funds are held directly by the project maintainers with no third-party custodian and are settled once claims are verified.</li>
       <li><strong>Team exclusion &amp; anti-gaming:</strong> Project team accounts listed in <a href={blobUrl("governance/unranked.yaml")}><span class="mono">governance/unranked.yaml</span></a> are excluded from all prize rankings. Multi-account rings, rubber-stamp voting, or fabricated evidence forfeit prize eligibility under <a href={blobUrl("policy/points.yaml")}><span class="mono">policy/points.yaml</span></a> (<span class="mono">{policy.points.version}</span>).</li>
       <li data-prize-exclusion><strong>General exclusion:</strong> The project maintainers, at their sole discretion, reserve the right to withhold any and all prizes.</li>
     </ul>

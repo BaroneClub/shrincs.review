@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { API_SNAPSHOT, CONTENT_ROOT, REPO_ROOT } from "./config.ts";
 import { buildNow, loginOf, policy, prizeStandings, snapshot } from "./data.ts";
 import {
   LOTTERY_DRAW_ORDER,
@@ -18,8 +19,6 @@ import {
   type LotteryDrawStatus,
   type LotteryDrawsBundle,
 } from "./prizes.ts";
-
-const REPO_ROOT = resolve(import.meta.dirname, "../../..");
 
 function sha256Utf8(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -37,7 +36,7 @@ function validateArtifact(raw: unknown): LotteryCycleDrawArtifact | null {
 
 function loadCommittedDraws(): Map<string, LotteryCycleDrawArtifact> {
   const out = new Map<string, LotteryCycleDrawArtifact>();
-  const dir = join(REPO_ROOT, "config", "lottery-draws");
+  const dir = join(CONTENT_ROOT, "config", "lottery-draws");
   if (!existsSync(dir)) return out;
   for (let week = 1; week <= 520; week++) {
     const file = join(dir, `week-${week}.json`);
@@ -56,7 +55,12 @@ function loadEnvBundle(): Map<string, LotteryCycleDrawArtifact> {
   const out = new Map<string, LotteryCycleDrawArtifact>();
   const rawPath = process.env.LOTTERY_DRAWS_FILE?.trim();
   if (!rawPath) return out;
-  const candidates = [resolve(rawPath), resolve(REPO_ROOT, rawPath)];
+  const candidates = [
+    resolve(rawPath),
+    resolve(CONTENT_ROOT, rawPath),
+    ...(API_SNAPSHOT ? [resolve(join(API_SNAPSHOT, ".."), rawPath)] : []),
+    resolve(REPO_ROOT, rawPath),
+  ];
   const file = candidates.find((p) => existsSync(p));
   if (!file) return out;
   try {

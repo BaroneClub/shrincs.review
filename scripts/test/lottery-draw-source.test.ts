@@ -9,12 +9,14 @@ import {
 import {
   computeCycleEntrantsFromSnapshot,
   fetchSequentialBlocksAfterCutoff,
+  loadCommittedLotteryDraws,
   resolveLotteryDrawsBundle,
   sha256HexUtf8,
   type BitcoinBlockProvider,
   type EsploraBlock,
   type SnapshotInput,
 } from "../ops/lottery-draw-source.ts";
+import { resolve } from "node:path";
 
 function makeSyntheticChain(
   startHeight: number,
@@ -302,5 +304,57 @@ describe("lottery-draw-source: entrant computation, freezing, and Bitcoin block 
     });
     expect(post3Calls.count).toBe(0);
     expect(post3.bundle.draws["2026-12-22T14:00:00Z"]!.draws).toEqual(w2Final.draws);
+
+    // Cold rebuild hours after cutoff when last-good is unreadable/null (#232658):
+    // post-cutoff ledger adjustments (at >= endMs) are excluded by the exact cutoff horizon,
+    // preserving the identical cutoff entrant pool and winners!
+    const coldNoLastGood = await resolveLotteryDrawsBundle({
+      nowMs: Date.parse("2026-12-30T10:00:00Z"),
+      snapshot: mutatedSnap,
+      unrankedIds: new Set([700]),
+      policyVersion: "points-12",
+      committedDraws: new Map(),
+      lastGoodBundle: null,
+      providers: [
+        makeMockProvider("mempool.space", finalChain),
+        makeMockProvider("blockstream.info", finalChain),
+      ],
+    });
+    const w2Cold = coldNoLastGood.bundle.draws["2026-12-22T14:00:00Z"]!;
+    expect(w2Cold.entrantsSha256).toBe(w2Final.entrantsSha256);
+    expect(w2Cold.totalTickets).toBe(30);
+    expect(w2Cold.draws).toEqual(w2Final.draws);
+  });
+
+  it("loads committed config/lottery-draws/week-2.json and locks finalized Week 2 winners against any snapshot drift (#232658)", async () => {
+    const repoRoot = resolve(import.meta.dirname, "../..");
+    const committed = loadCommittedLotteryDraws(repoRoot);
+    const w2 = committed.get("2026-12-22T14:00:00Z");
+    expect(w2).toBeDefined();
+    expect(w2!.week).toBe(2);
+    expect(w2!.finalized).toBe(true);
+    expect(w2!.totalEntrants).toBe(267);
+    expect(w2!.totalTickets).toBe(44_840);
+    expect(w2!.blocks.map((b) => b.height)).toEqual([982_179, 982_180, 982_181, 982_182, 982_183]);
+    expect(w2!.draws.map((d) => d.winner.login)).toEqual([
+      "Schnitzel",
+      "banshutech-dev",
+      "jfeldis",
+      "CaioLeta21",
+      "PeakyBTC",
+    ]);
+
+    const calls = { count: 0 };
+    const resolved = await resolveLotteryDrawsBundle({
+      nowMs: Date.parse("2027-01-03T15:00:00Z"),
+      snapshot: null,
+      unrankedIds: new Set(),
+      policyVersion: "points-13",
+      committedDraws: committed,
+      lastGoodBundle: null,
+      providers: [makeMockProvider("mempool.space", [], { fail: true, calls })],
+    });
+    expect(calls.count).toBe(0);
+    expect(resolved.bundle.draws["2026-12-22T14:00:00Z"]!.draws).toEqual(w2!.draws);
   });
 });

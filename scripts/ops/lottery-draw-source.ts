@@ -150,7 +150,11 @@ export function computeCycleEntrantsFromSnapshot(
     return (p?.tier ?? "T1") !== "T0";
   };
 
-  const rankingLedger = snapshot.ledger.filter((e) => Date.parse(e.at) <= cutoffAsOfMs);
+  const postCutoff = Number.isFinite(snapMs) && snapMs >= endMs;
+  const rankingLedger = snapshot.ledger.filter((e) => {
+    const t = Date.parse(e.at);
+    return postCutoff ? t < endMs : t <= cutoffAsOfMs;
+  });
   const ledgerBySeq = new Map(rankingLedger.map((e) => [e.seq, e]));
   const effectiveAtBySeq = buildEffectiveAtBySeq(rankingLedger, ledgerBySeq);
 
@@ -507,19 +511,36 @@ export async function fetchSequentialBlocksAfterCutoff(
 }
 
 /** Read previously embedded `_build/lottery-draws.json` from a digest-checked `site-current` tarball. */
-export async function readLastGoodLotteryDraws(dir: string): Promise<LotteryDrawsBundle | null> {
+export async function readLastGoodLotteryDraws(
+  dir: string,
+  onWarning?: (msg: string) => void,
+): Promise<LotteryDrawsBundle | null> {
   const pointerFile = join(dir, "site-current.json");
   const tgzFile = join(dir, "site.tgz");
-  if (!existsSync(pointerFile) || !existsSync(tgzFile)) return null;
+  const hasPointer = existsSync(pointerFile);
+  const hasTgz = existsSync(tgzFile);
+  if (!hasPointer && !hasTgz) return null;
+  if (!hasPointer || !hasTgz) {
+    onWarning?.(warn(`last-good directory ${dir} is missing ${!hasPointer ? "site-current.json" : "site.tgz"}; ignoring partial download`));
+    return null;
+  }
   try {
     const pointer = parsePointer(readFileSync(pointerFile));
     const digest = await sha256File(tgzFile);
-    if (digest !== pointer.digest) return null;
+    if (digest !== pointer.digest) {
+      onWarning?.(warn(`last-good site.tgz digest (${digest.slice(0, 12)}) did not match site-current.json (${pointer.digest.slice(0, 12)}); release may be mid-upload`));
+      return null;
+    }
     const body = await readTarGzEntry(() => createReadStream(tgzFile), EMBEDDED_LOTTERY_DRAWS);
     if (!body) return null;
     const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)) as unknown;
-    return parseLotteryDrawsBundle(parsed);
-  } catch {
+    const bundle = parseLotteryDrawsBundle(parsed);
+    if (!bundle) {
+      onWarning?.(warn(`last-good ${EMBEDDED_LOTTERY_DRAWS} failed schema validation`));
+    }
+    return bundle;
+  } catch (err) {
+    onWarning?.(warn(`failed reading last-good lottery draws: ${(err as Error).message}`));
     return null;
   }
 }
@@ -797,7 +818,11 @@ async function main(argv: string[]): Promise<number> {
   const unrankedIds = loadUnrankedIds(repoRoot);
   const policyVersion = loadPointsPolicyVersion(repoRoot);
   const committedDraws = loadCommittedLotteryDraws(repoRoot);
-  const lastGoodBundle = lastGoodDir ? await readLastGoodLotteryDraws(lastGoodDir) : null;
+  const lastGoodWarnings: string[] = [];
+  const lastGoodBundle = lastGoodDir
+    ? await readLastGoodLotteryDraws(lastGoodDir, (w) => lastGoodWarnings.push(w))
+    : null;
+  for (const w of lastGoodWarnings) console.log(w);
   const providers = offline
     ? []
     : [
