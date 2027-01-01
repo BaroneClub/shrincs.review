@@ -1,0 +1,70 @@
+# Rebuild of unmodified pinned p521/src/secp521r1.c @5576d1da, LoongArch32 9x58 (-DUSE_FORCE_WIDEMUL_INT128_STRUCT -DECMULT_WINDOW_SIZE=13 --target=loongarch32-unknown-elf)
+Ubuntu clang version 18.1.3 (1ubuntu1)
+clang version 22.1.8
+== c18 -O1
+p521_fe_impl_mul             0 | 
+p521_fe_impl_sqr             0 | 
+p521_modinv64                0 | 
+p521_modinv64_update_de_62   0 | 
+p521_modinv64_var            0 | 
+== c18 -O2
+p521_fe_impl_mul             0 | 
+p521_fe_impl_sqr             0 | 
+p521_modinv64                0 | 
+p521_modinv64_update_de_62   0 | 
+p521_modinv64_var            0 | 
+== c18 -O3
+p521_fe_impl_mul             0 | 
+p521_fe_impl_sqr             0 | 
+p521_modinv64                0 | 
+p521_modinv64_update_de_62   0 | 
+p521_modinv64_var            0 | 
+== c18 -Os
+p521_fe_impl_mul             0 | 
+p521_fe_impl_sqr             0 | 
+p521_modinv64                0 | 
+p521_modinv64_update_de_62   0 | 
+p521_modinv64_var            0 | 
+== c22 -O1
+p521_fe_impl_mul             81 |  int128_struct_impl.h:65=80 int128_struct_impl.h:70=1
+p521_fe_impl_sqr             45 |  int128_struct_impl.h:65=44 int128_struct_impl.h:70=1
+p521_modinv64                6 |  int128_struct_impl.h:126=6
+p521_modinv64_update_de_62   10 |  int128_struct_impl.h:126=10
+p521_modinv64_var            6 |  int128_struct_impl.h:126=6
+== c22 -O2
+p521_fe_impl_mul             81 |  int128_struct_impl.h:65=80 int128_struct_impl.h:70=1
+p521_fe_impl_sqr             45 |  int128_struct_impl.h:65=44 int128_struct_impl.h:70=1
+p521_modinv64                6 |  int128_struct_impl.h:126=6
+p521_modinv64_update_de_62   10 |  int128_struct_impl.h:126=10
+p521_modinv64_var            6 |  int128_struct_impl.h:126=6
+== c22 -O3
+p521_fe_impl_mul             81 |  int128_struct_impl.h:65=80 int128_struct_impl.h:70=1
+p521_fe_impl_sqr             45 |  int128_struct_impl.h:65=44 int128_struct_impl.h:70=1
+p521_modinv64                6 |  int128_struct_impl.h:126=6
+p521_modinv64_update_de_62   10 |  int128_struct_impl.h:126=10
+p521_modinv64_var            6 |  int128_struct_impl.h:126=6
+== c22 -Os
+p521_fe_impl_mul             81 |  int128_struct_impl.h:65=80 int128_struct_impl.h:70=1
+p521_fe_impl_sqr             45 |  int128_struct_impl.h:65=44 int128_struct_impl.h:70=1
+p521_modinv64                6 |  int128_struct_impl.h:126=6
+p521_modinv64_update_de_62   10 |  int128_struct_impl.h:126=10
+p521_modinv64_var            6 |  int128_struct_impl.h:126=6
+
+== asm, clang 22.1.8 -O2, p521_fe_impl_mul, first carry branch (int128_struct_impl.h:65-66 r->hi += hi + (r->lo < lo))
+
+== asm, clang 22.1.8 -O2, p521_fe_impl_mul, first carry branch (inlined secp256k1_u128_accum_mul, int128_struct_impl.h:65-66: r->lo += lo; r->hi += hi + (r->lo < lo)), via secp521r1_field_mul.h:170 <- field_9x58_impl.h:332
+	st.w	$t0, $sp, 232                   # 4-byte Folded Spill
+	.loc	37 164 56 is_stmt 1             # up/p521/src/curves/secp521r1_field_mul.h:164:56 @[ up/p521/src/field_9x58_impl.h:332:5 ]
+	srli.w	$a5, $t0, 31
+	.loc	37 0 56 is_stmt 0               # up/p521/src/curves/secp521r1_field_mul.h:0:56
+	st.w	$a6, $sp, 228                   # 4-byte Folded Spill
+	.loc	37 164 56                       # up/p521/src/curves/secp521r1_field_mul.h:164:56 @[ up/p521/src/field_9x58_impl.h:332:5 ]
+	slli.w	$a7, $a6, 1
+	.loc	35 65 10 is_stmt 1              # up/src/int128_struct_impl.h:65:10 @[ up/p521/src/curves/secp521r1_field_mul.h:170:5 @[ up/p521/src/field_9x58_impl.h:332
+	beq	$a0, $s0, .LBB117_2
+# %bb.1:
+	.loc	35 0 10 is_stmt 0               # up/src/int128_struct_impl.h:0:10
+	sltu	$t2, $a0, $s0
+.LBB117_2:
+	st.w	$t2, $sp, 124                   # 4-byte Folded Spill
+	ld.w	$a4, $a1, 44
