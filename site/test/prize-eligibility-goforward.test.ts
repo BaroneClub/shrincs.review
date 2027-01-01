@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { SnapshotLedgerEntry } from "@shrincs/checker";
 import { computeCycleEntrantsFromSnapshot } from "../../scripts/ops/lottery-draw-source.ts";
@@ -84,5 +86,18 @@ describe("strictly go-forward BTC prize eligibility (>= 2027-01-01T18:00:00Z)", 
       { id: 30, centipoints: 200, tickets: 2 },
     ]);
     expect(out.totalTickets).toBe(11);
+  });
+
+  it("publishes the 2027-01-01T18:00:00Z cutoff and all four excluded event names in both /prizes/ rule blocks (#274437)", () => {
+    const prizesAstro = readFileSync(resolve(import.meta.dirname, "../src/pages/prizes/index.astro"), "utf8");
+    expect((prizesAstro.match(/2027-01-01T18:00:00Z/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    for (const ev of [
+      "graveyard-mission-check",
+      "misalignment-promoted",
+      "misalignment-verify-matched",
+      "misalignment-verify-mismatched",
+    ]) {
+      expect((prizesAstro.match(new RegExp(ev, "g")) ?? []).length).toBeGreaterThanOrEqual(2);
+    }
   });
 });

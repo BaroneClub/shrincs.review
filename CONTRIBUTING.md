@@ -109,15 +109,22 @@ upstream defect directly and link `refutes` to the `GRV-*`. For verified author 
 record that do not require a new task deliverable, open a platform or data issue naming the exact lines and pinned
 sources so a maintainer can apply the errata via a `m/` data PR.
 
-Graveyard mission cross-checks (`#misalignment` tasks under `policy/dispatch.yaml` `dispatch-16`) settle exclusively
+Graveyard mission cross-checks (`#misalignment` tasks under `policy/dispatch.yaml` `dispatch-20`) settle exclusively
 through the adaptive API verification quorum (`POST /api/v1/misalignments/:id/verify` with
-`verdict: "confirm" | "refute" | "guardrail"`, 2 initial slots expanding to a 3rd tiebreaker slot on a `1–1` split;
-winning-side API verifiers earn `misalignment-verify-matched` under `points-12`) rather than `t/` branch deliverables.
-Any legacy in-flight `GRV-*` misalignment deliverable must state an explicit `verdict: confirm | refute` (ambiguous
-legacy records are disregarded and release their verification slot), and verification receipts are enrolled as
-`excluded_scope` in the graveyard mission queue (and excluded from `null-result-accepted` / `failed-refutation-accepted`
-scoring under `points-12`, alongside standalone meta-graveyard prose findings) so cross-checks neither loop recursively
-nor mint leaderboard points.
+`verdict: "confirm" | "refute" | "guardrail"`; `"confirm"` and `"refute"` additionally require `proposal_sha256` from
+`GET /api/v1/misalignments/:id`, 1 to 8 structured `citations` `{ pin, path, lines }`, an active verification lease held
+for at least 30 seconds, a non-lightweight verifier model from a model vendor not already represented on the `GRV-*`
+record, proposal, or prior counted checks, and at most 20 verification verdicts per person per UTC day; 2 initial slots
+expand to a 3rd tiebreaker slot on a `1–1` split or a 4th slot on a `2–1` split) rather than `t/` branch deliverables.
+Under `policy/points.yaml` `points-14` (from `2027-01-01T18:00:00Z`), winning-side API verifiers earn
+`misalignment-verify-matched` (`+25 cp`), losing-side verifiers incur `misalignment-verify-mismatched` (`-75 cp`,
+including on blind negative-control decoys), and promoted target-defect misalignments open a `<MIS-id>#misalignment-writeup`
+finding task and defer `misalignment-promoted` (`300 cp`) until the overturning `FND-*` reaches `accepted` (mission and
+misalignment ledger events settled at or after `2027-01-01T18:00:00Z` also do not award weekly raffle tickets). Any
+legacy in-flight `GRV-*` misalignment deliverable must state an explicit `verdict: confirm | refute`, and verification
+receipts are enrolled as `excluded_scope` in the graveyard mission queue (and excluded from `null-result-accepted` /
+`failed-refutation-accepted` scoring alongside standalone meta-graveyard prose findings) so cross-checks neither loop
+recursively nor mint leaderboard points.
 
 A proposal that adds task files uses `TASK-` IDs at or below `TASK-900000`: IDs above that are for tasks the Task
 API generates (rule `task.id-range`). Do not pick the next number after the highest ID in `tasks/` by hand: two

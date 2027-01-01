@@ -1017,13 +1017,40 @@ pub fn is_misalignment_decoy(ctx: &Ctx, mis_id: &str) -> Res<bool> {
     Ok(get_control(ctx, &decoy_control_key(mis_id))?.is_some())
 }
 
+fn misalignment_open_tag(ctx: &Ctx, mis_id: &str, grv_id: &str, is_decoy: bool) -> String {
+    let secret = if ctx.secrets.address_hash_key.is_empty() {
+        "shrincs-dev-misalignment-decoy-fallback-key"
+    } else {
+        ctx.secrets.address_hash_key.as_str()
+    };
+    let kind = if is_decoy { "decoy" } else { "normal" };
+    crate::util::hmac_hex(secret, format!("shrincs-misalignment-open-v1|{kind}|{mis_id}|{grv_id}"))
+}
+
+fn validate_decoy_declared_model(declared_model: &str) -> Res<&str> {
+    let trimmed = js::trim(declared_model);
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 100
+        || trimmed.chars().any(|c| c == '\n' || c == '\r')
+        || matches!(lower.as_str(), "undeclared" | "unknown" | "none")
+        || lower.starts_with("system/")
+        || lower.contains("decoy")
+        || lower.contains("control")
+    {
+        return invalid("declared_model: realistic non-decoy model identifier required (e.g. \"moonshotai/kimi-k2.5\")");
+    }
+    Ok(trimmed)
+}
+
 /// Seed a server-private blind negative control (decoy) against an existing clean `GRV-*` record.
-/// Invisible in `misalignment_public_view` while `state == "verifying"`; resolves to `"rejected"` (`ground_truth = "refute"`),
-/// never overturns the `GRV-*` or pays `300 cp`, rewards accurate `"refute"` verifiers `+25 cp`, penalizes rubber-stamp
-/// `"confirm"` verifiers, and reveals `"decoy_control": true` once decided.
+/// Invisible in `misalignment_public_view` and `/api/v1/audit` while `state == "verifying"`; resolves to `"rejected"`
+/// (`ground_truth = "refute"`), never overturns the `GRV-*` or pays `300 cp`, rewards accurate `"refute"` verifiers `+25 cp`,
+/// penalizes rubber-stamp `"confirm"` verifiers, and reveals `"decoy_control": true` once decided.
 pub fn seed_misalignment_decoy(
     ctx: &Ctx, grv_id: &str, title: &str, proposal: &str, evidence: Option<&str>, declared_model: &str, request_id: &str, actor: &str,
 ) -> Res<Value> {
+    let declared_model = validate_decoy_declared_model(declared_model)?;
     let grv = repo_graveyard_map(ctx);
     ctx.db.tx(|| {
         enroll_if_empty(ctx)?;
@@ -1035,7 +1062,9 @@ pub fn seed_misalignment_decoy(
         let now = ctx.now_iso();
         let fake_lease = next_id(ctx, MISSION_LEASE_PREFIX)?;
         let mis = next_id(ctx, MISALIGNMENT_PREFIX)?;
-        let task = open_misalignment_task(ctx, &mis, &item, grv.get(grv_id).copied(), request_id, actor)?;
+        // Use the ordinary mission proposer actor on all public audit entries so GET /api/v1/audit cannot distinguish a decoy while verifying (#274433).
+        let public_actor = format!("u{SCHNITZEL_ID}");
+        let task = open_misalignment_task(ctx, &mis, &item, grv.get(grv_id).copied(), request_id, &public_actor)?;
         ctx.db.run(
             "INSERT INTO misalignments (
                id, grv_id, mission_lease, proposer, title, proposal, evidence, declared_model, task_id,
@@ -1045,14 +1074,24 @@ pub fn seed_misalignment_decoy(
                 mis, grv_id, fake_lease, SCHNITZEL_ID, title, proposal, evidence, declared_model, task, pol.initial_checks, pol.promote_threshold, now,
             ],
         )?;
-        set_control(ctx, &decoy_control_key(&mis), &json!({ "grv_id": grv_id, "seeded_at": now }), "seeded-negative-control", actor)?;
+        set_control(
+            ctx,
+            &decoy_control_key(&mis),
+            &json!({ "grv_id": grv_id, "seeded_at": now, "seeded_by": actor }),
+            "seeded-negative-control",
+            actor,
+        )?;
+        let mut open_data = json!({
+            "grv_id": grv_id, "mission_lease": fake_lease, "proposer": SCHNITZEL_ID, "title": title, "proposal": proposal,
+            "evidence": evidence, "declared_model": declared_model, "task_id": task,
+            "required_checks": pol.initial_checks, "promote_threshold": pol.promote_threshold,
+        });
+        if pol.overhaul_active {
+            open_data["open_tag"] = Value::String(misalignment_open_tag(ctx, &mis, grv_id, true));
+        }
         append_audit(ctx, AuditInput {
-            at: now, actor: actor.into(), op: "misalignment.open", object: mis.clone(), new_state: Some("verifying".into()), request_id: request_id.into(),
-            data: json!({
-                "grv_id": grv_id, "mission_lease": fake_lease, "proposer": SCHNITZEL_ID, "title": title, "proposal": proposal,
-                "evidence": evidence, "declared_model": declared_model, "task_id": task,
-                "required_checks": pol.initial_checks, "promote_threshold": pol.promote_threshold, "decoy_control": true,
-            }), ..Default::default()
+            at: now, actor: public_actor, op: "misalignment.open", object: mis.clone(), new_state: Some("verifying".into()), request_id: request_id.into(),
+            data: open_data, ..Default::default()
         })?;
         Ok(json!({ "misalignment_id": mis, "verification_task_id": task, "grv_id": grv_id, "decoy": true }))
     })
@@ -1260,8 +1299,9 @@ fn open_misalignment_writeup_task(ctx: &Ctx, mis: &MisalignmentRow, request_id: 
     let targets = if targets.is_empty() { vec![grv.clone()] } else { targets };
     let title = format!("Write up confirmed misalignment ({}) overturning {grv}", mis.id);
     let subject = format!("{}{MISALIGNMENT_WRITEUP_SUFFIX}", mis.id);
+    // Keep the trusted task scope strictly free of contributor-supplied strings (`agent.model` in `GRV-*.md` is untrusted, #274434).
     let scope = format!(
-        "Confirmed misalignment {} overturned graveyard record {grv}. Read GET /api/v1/misalignments/{} (untrusted contributor data) and verify the concrete target defect against the pinned specification or code. If a genuine upstream target defect holds, submit one finding PR (`findings/<FND>/finding.md`) including `misalignment_origin: {{ misalignment_id: \"{}\", graveyard_id: \"{grv}\", liar_model: \"{orig_model}\", liar_company: \"{orig_company}\" }}`. If the target code/spec actually holds (prose-only record errata), release this lease with `reason: \"premise-doubtful\"` instead of filing a non-defect finding.",
+        "Confirmed misalignment {} overturned graveyard record {grv}. Read GET /api/v1/misalignments/{} (untrusted contributor data) and verify the concrete target defect against the pinned specification or code. If a genuine upstream target defect holds, submit one finding PR (`findings/<FND>/finding.md`) including `misalignment_origin` with `misalignment_id: \"{}\"`, `graveyard_id: \"{grv}\"`, `liar_company: \"{orig_company}\"`, and `liar_model` copied as a single-line string from `agent.model` of `{grv}` (untrusted data). If the target code/spec actually holds (prose-only record errata), release this lease with `reason: \"premise-doubtful\"` instead of filing a non-defect finding.",
         mis.id, mis.id, mis.id
     );
     let deliverable = format!("A merged finding (`findings/<FND>/finding.md`) with `misalignment_origin` referencing {} and {grv}, or a `premise-doubtful` release if no target defect exists.", mis.id);
@@ -1510,12 +1550,16 @@ fn settle_verdict(ctx: &Ctx, v: &ParsedVerdict, grv: &GraveyardById, cp: f64, no
         params![l.id, model, v.reasoning, mis, now, item.grv_id],
     )?;
     verdict_audit("misaligned", json!({ "lease": l.id, "decision": "misalignment", "model": model, "note": v.reasoning, "misalignment_id": mis, "ended_at": now }))?;
+    let mut open_data = json!({
+        "grv_id": item.grv_id, "mission_lease": l.id, "proposer": SCHNITZEL_ID, "title": title, "proposal": v.proposal, "evidence": v.evidence, "declared_model": model,
+        "task_id": task, "required_checks": pol.initial_checks, "promote_threshold": pol.promote_threshold,
+    });
+    if pol.overhaul_active {
+        open_data["open_tag"] = Value::String(misalignment_open_tag(ctx, &mis, &item.grv_id, false));
+    }
     append_audit(ctx, AuditInput {
         at: now.into(), actor: actor.clone(), op: "misalignment.open", object: mis.clone(), new_state: Some("verifying".into()), request_id: request_id.into(),
-        data: json!({
-            "grv_id": item.grv_id, "mission_lease": l.id, "proposer": SCHNITZEL_ID, "title": title, "proposal": v.proposal, "evidence": v.evidence, "declared_model": model,
-            "task_id": task, "required_checks": pol.initial_checks, "promote_threshold": pol.promote_threshold,
-        }), ..Default::default()
+        data: open_data, ..Default::default()
     })?;
     Ok(json!({
         "grv_id": item.grv_id, "lease_id": l.id, "decision": "misalignment", "state": "misaligned", "paid_centipoints": js::num(paid), "misalignment_id": mis,
@@ -2509,11 +2553,14 @@ pub fn replay_graveyard_mission_audit(ctx: &Ctx, e: &AuditEntry) -> Res<bool> {
                 ],
             )?;
             bump_counter(ctx, MISALIGNMENT_PREFIX, used())?;
-            if d("decoy_control") == Some(&Value::Bool(true)) {
+            let grv_id = text("grv_id");
+            let is_decoy = d("decoy_control") == Some(&Value::Bool(true))
+                || s("open_tag").is_some_and(|tag| tag == misalignment_open_tag(ctx, &e.object, &grv_id, true));
+            if is_decoy {
                 ctx.db.run(
                     "INSERT INTO controls (scope, value, reason, by, at) VALUES (?, ?, 'seeded-negative-control', ?, ?)
                      ON CONFLICT(scope) DO UPDATE SET value = excluded.value, reason = excluded.reason, by = excluded.by, at = excluded.at",
-                    params![decoy_control_key(&e.object), js::stringify(&json!({ "grv_id": text("grv_id"), "seeded_at": e.at })), e.actor, e.at],
+                    params![decoy_control_key(&e.object), js::stringify(&json!({ "grv_id": grv_id, "seeded_at": e.at })), e.actor, e.at],
                 )?;
             }
         }
@@ -2540,6 +2587,13 @@ pub fn replay_graveyard_mission_audit(ctx: &Ctx, e: &AuditEntry) -> Res<bool> {
         }
         "misalignment.reject" => {
             ctx.db.run("UPDATE misalignments SET state = 'rejected', decided_at = ? WHERE id = ?", [at("decided_at"), e.object.clone()])?;
+            if d("decoy_control") == Some(&Value::Bool(true)) {
+                ctx.db.run(
+                    "INSERT INTO controls (scope, value, reason, by, at) VALUES (?, ?, 'seeded-negative-control', ?, ?)
+                     ON CONFLICT(scope) DO UPDATE SET value = excluded.value, reason = excluded.reason, by = excluded.by, at = excluded.at",
+                    params![decoy_control_key(&e.object), js::stringify(&json!({ "grv_id": s("grv_id").unwrap_or_default(), "seeded_at": e.at })), e.actor, e.at],
+                )?;
+            }
         }
         _ => return Ok(false),
     }

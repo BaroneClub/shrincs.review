@@ -39,7 +39,7 @@ fn seed_decoy(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value>
     let Some(grv_id) = text("grv_id") else { return invalid("grv_id required") };
     let Some(title) = text("title") else { return invalid("title required") };
     let Some(proposal) = text("proposal") else { return invalid("proposal required") };
-    let model = text("declared_model").unwrap_or("system/decoy-control");
+    let Some(model) = text("declared_model") else { return invalid("declared_model required") };
     mission::seed_misalignment_decoy(ctx, grv_id, title, proposal, text("evidence"), model, &c.request_id, &format!("u{}", a.person))
 }
 

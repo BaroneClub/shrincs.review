@@ -852,18 +852,40 @@ fn review_one(ctx: &Ctx, maintainer: i64, id: &str, d: &Value, request_id: &str)
 pub fn how_to_ask(ctx: &Ctx) -> Res<Value> {
     let pol = ask_policy(ctx, AskKind::Question);
     let qp = queue_policy(ctx);
+    let ip = crate::question_intake::intake_policy(ctx);
+    let body = json!({
+        "title": format!("required, one line, at most {TITLE_MAX} characters"), "question": format!("required, at most {QUESTION_MAX} characters"),
+        "why": format!("optional, at most {WHY_MAX} characters"),
+        "targets": format!("optional list of up to {TARGETS_MAX} record IDs; under a question-sourcing lease, required and must include the lease's area target ID"),
+        "lease": "only under a question-sourcing lease (ADR 0040): your lease ID; the question then counts toward that batch, not toward your daily limit",
+    });
+    if ip.pre_publication_quarantine {
+        return Ok(json!({
+            "route": "POST /api/v1/questions",
+            "mcp": "the ask_question tool of POST /api/v1/mcp with the same bearer token (no Idempotency-Key); draft_question and the ask-question prompt help word it",
+            "auth": "Authorization: Bearer <access token> (protocol Part 3 device sign-in) and an Idempotency-Key header",
+            "who": "any signed-in person. Non-lease submissions enter the private pre-publication safety & anti-redirection review pipeline (state \"pending-review\", public false, task null) until a maintainer approves them; track your private receipts at GET /api/v1/me/questions. Under an active question-sourcing lease (with \"lease\" set), the question counts toward that sourcing batch",
+            "body": body,
+            "limits": {
+                "pre_publication_quarantine": true,
+                "per_person_per_utc_day": ip.community_submissions_per_day,
+                "community_per_person_per_utc_day": ip.community_submissions_per_day,
+                "community_max_pending": ip.community_max_pending,
+                "trusted_per_person_per_utc_day": ip.trusted_submissions_per_day,
+                "trusted_max_pending": ip.trusted_max_pending,
+                "implementers_and_maintainers": "no daily cap",
+                "open": true,
+            },
+            "result": "for non-lease submissions, a private pending-review receipt (trackable at GET /api/v1/me/questions) that opens a lead-research task once approved by a maintainer; the asker cannot claim it; near-duplicates of open questions and follow-ups are refused with the existing ID",
+        }));
+    }
     let tiers = if qp.review_tiers.is_empty() { "No tier".into() } else { qp.review_tiers.join(", ") };
     Ok(json!({
         "route": "POST /api/v1/questions",
         "mcp": "the ask_question tool of POST /api/v1/mcp with the same bearer token (no Idempotency-Key); draft_question and the ask-question prompt help word it",
         "auth": "Authorization: Bearer <access token> (protocol Part 3 device sign-in) and an Idempotency-Key header",
         "who": format!("any signed-in person. T1 or above, maintainers and implementers: the task opens at once. {tiers}: the question waits in the review queue (GET /api/v1/questions/queue) until a maintainer approves it"),
-        "body": {
-            "title": format!("required, one line, at most {TITLE_MAX} characters"), "question": format!("required, at most {QUESTION_MAX} characters"),
-            "why": format!("optional, at most {WHY_MAX} characters"),
-            "targets": format!("optional list of up to {TARGETS_MAX} record IDs; under a question-sourcing lease, required and must include the lease's area target ID"),
-            "lease": "only under a question-sourcing lease (ADR 0040): your lease ID; the question then counts toward that batch, not toward your daily limit",
-        },
+        "body": body,
         "limits": {
             "per_person_per_utc_day": pol.auto_tasks_per_person_per_day.map(js::num), "implementers_and_maintainers": "no daily cap",
             "queued_per_person_per_utc_day": js::num(qp.queue_per_person_per_day), "queue_max_pending": js::num(qp.queue_max_pending), "open": pol.auto_task,
