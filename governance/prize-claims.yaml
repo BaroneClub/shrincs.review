@@ -55,7 +55,7 @@ prize_claims:
     sats: 1000000
     issue: 262607
     claim_deadline: "2027-01-30"
-    status: claimed
+    status: paid
   - week: 2
     rank: 2
     id: 263900359
@@ -71,7 +71,7 @@ prize_claims:
     sats: 1000000
     issue: 262607
     claim_deadline: "2027-01-30"
-    status: unclaimed
+    status: paid
   - week: 2
     rank: 4
     id: 209363718
