@@ -12,13 +12,13 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "npm"
+  - package-ecosystem: "bun"
     directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
     groups:
-      npm-dependencies:
+      bun-dependencies:
         patterns:
           - "*"
 
@@ -49,5 +49,15 @@ updates:
       day: "monday"
     groups:
       terraform-bootstrap:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "terraform"
+    directory: "/infra/envs/mail"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      terraform-mail:
         patterns:
           - "*"

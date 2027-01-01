@@ -25,6 +25,20 @@ export function file(name: string, description: string, data: unknown[]): Export
   return { name, description, sha256: h, path: `/data/content/${h}.json`, bytes: Buffer.byteLength(body), records: data.length, body };
 }
 
+function fileFromSerializedRows(name: string, description: string, serializedRows: string[]): ExportFile {
+  const body = `{"name":${JSON.stringify(name)},"records":[${serializedRows.join(",")}]}\n`;
+  const h = createHash("sha256").update(body).digest("hex");
+  return {
+    name,
+    description,
+    sha256: h,
+    path: `/data/content/${h}.json`,
+    bytes: Buffer.byteLength(body),
+    records: serializedRows.length,
+    body,
+  };
+}
+
 export function shardedFiles(
   name: string,
   description: string,
@@ -32,29 +46,31 @@ export function shardedFiles(
   maxRecords = EXPORT_SHARD_MAX_RECORDS,
   maxBytes = EXPORT_SHARD_MAX_BYTES,
 ): ExportFile[] {
-  const chunks: unknown[][] = [];
+  const chunks: string[][] = [];
   const envelopeBytes = Buffer.byteLength(JSON.stringify({ name: `${name}-part-999`, records: [] })) + 1;
-  let current: unknown[] = [];
+  let current: string[] = [];
   let currentBytes = envelopeBytes;
 
   for (const row of data) {
-    const rowBytes = Buffer.byteLength(JSON.stringify(row));
+    // Serialize each row once and reuse its JSON text when assembling the chunk body (cuts JSON.stringify CPU 2x across 1M+ rows).
+    const rowJson = JSON.stringify(row) ?? "null";
+    const rowBytes = Buffer.byteLength(rowJson);
     const added = rowBytes + (current.length > 0 ? 1 : 0);
     if (current.length > 0 && (current.length >= maxRecords || currentBytes + added > maxBytes)) {
       chunks.push(current);
-      current = [row];
+      current = [rowJson];
       currentBytes = envelopeBytes + rowBytes;
     } else {
-      current.push(row);
+      current.push(rowJson);
       currentBytes += added;
     }
   }
   if (current.length > 0 || chunks.length === 0) chunks.push(current);
 
-  if (chunks.length === 1) return [file(name, description, chunks[0]!)];
+  if (chunks.length === 1) return [fileFromSerializedRows(name, description, chunks[0]!)];
   const total = chunks.length;
   return chunks.map((slice, i) => {
     const partName = i === 0 ? name : `${name}-part-${i + 1}`;
-    return file(partName, `${description} (part ${i + 1} of ${total}).`, slice);
+    return fileFromSerializedRows(partName, `${description} (part ${i + 1} of ${total}).`, slice);
   });
 }

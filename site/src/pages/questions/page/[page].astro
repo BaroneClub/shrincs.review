@@ -7,7 +7,7 @@ import Base from "../../../layouts/Base.astro";
 import AskedQuestionsTable from "../../../components/AskedQuestionsTable.astro";
 import { askedQuestions, type AskedQuestionView } from "../../../lib/data.ts";
 import { QUESTIONS_PAGE_SIZE, olderListPages } from "../../../lib/list-pages.ts";
-import { isPrimaryShard, isSampledBuild, samplePages } from "../../../lib/route-partition.ts";
+import { partitionShardedRoute, samplePages } from "../../../lib/route-partition.ts";
 
 interface Props {
   page: number;
@@ -15,14 +15,11 @@ interface Props {
   total: number;
 }
 
-export const getStaticPaths = (() => {
-  if (!isPrimaryShard()) return [];
-  const all = olderListPages(askedQuestions, QUESTIONS_PAGE_SIZE).map((props) => ({
+export const getStaticPaths = (() =>
+  partitionShardedRoute(olderListPages(askedQuestions, QUESTIONS_PAGE_SIZE), samplePages).map((props) => ({
     params: { page: String(props.page) },
     props,
-  }));
-  return isSampledBuild ? samplePages(all) : all;
-}) satisfies GetStaticPaths;
+  }))) satisfies GetStaticPaths;
 
 const { page, items, total } = Astro.props;
 ---

@@ -124,14 +124,22 @@ jobs:
             echo "records=true" >> "$GITHUB_OUTPUT"
           fi
       # Reuse immutable Git objects, never the index, working tree, refs or Git configuration.
-      # The sparse clone fetches any missing blobs from the current commit on a warm run.
+      # Roll the cache key once per UTC day on main while restoring the newest recent pack via restore-keys so
+      # warm PR/queue delta prefetches stay well under CI_LIVE_PREFETCH_BATCH_MAX instead of falling back to --refetch.
+      - name: live pack cache epoch
+        if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
+        id: pack-epoch
+        run: &pack-epoch echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
       - name: live Git objects
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
         id: records
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: &record-pack
           path: .git/objects/pack
-          key: live-pack-v1-${{ hashFiles('bun.lock') }}
+          key: live-pack-v2-${{ hashFiles('bun.lock') }}-${{ steps.pack-epoch.outputs.day }}
+          restore-keys: |
+            live-pack-v2-${{ hashFiles('bun.lock') }}-
+            live-pack-v1-${{ hashFiles('bun.lock') }}
       - name: restore platform files
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
         run: &restore-platform |
@@ -142,7 +150,7 @@ jobs:
       - name: check out every live record
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
         env: &record-pack-hit
-          PACK_HIT: ${{ steps.records.outputs.cache-hit }}
+          PACK_HIT: ${{ (steps.records.outputs.cache-hit == 'true' || steps.records.outputs.cache-matched-key != '') && 'true' || 'false' }}
         run: bash scripts/ci-live-tree.sh start
       - name: content-addressed validation batches
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
@@ -187,10 +195,9 @@ jobs:
       - name: validate
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
         env: &validate-env
-          SHRINCS_VALIDATE_WORKERS: "4"
           SHRINCS_VALIDATE_BATCH_DIR: ${{ runner.temp }}/checked
           SHRINCS_VALIDATE_COMMIT: ${{ github.sha }}
-        run: bun run validate "$LIVE_ROOT" ${IC_ARG:-}
+        run: bun run validate --quiet-flags "$LIVE_ROOT" ${IC_ARG:-}
       - name: graph consistency
         if: steps.scope.outputs.graph == 'true' && steps.scope.outputs.tasks != 'true'
         run: bun run --cwd "$LIVE_ROOT" test scripts/test/seed.test.ts -t 'graph seed'
@@ -241,6 +248,10 @@ jobs:
           fetch-depth: 1
           sparse-checkout-cone-mode: false
           sparse-checkout: ${{ env.PLATFORM_PATHS }}
+      - name: live pack cache epoch
+        if: matrix.suite == 'meta'
+        id: pack-epoch
+        run: *pack-epoch
       - name: live Git objects
         if: matrix.suite == 'meta'
         id: records
@@ -300,33 +311,26 @@ jobs:
       - name: validate
         if: matrix.suite == 'meta'
         env: *validate-env
-        run: bun run validate "$LIVE_ROOT" ${IC_ARG:-}
+        run: bun run validate --quiet-flags "$LIVE_ROOT" ${IC_ARG:-}
       - name: live record tests
         if: matrix.suite == 'meta'
         run: bun run --cwd "$LIVE_ROOT" test --project live
+      - name: compact Git object packs before cache save
+        if: matrix.suite == 'meta' && github.ref == 'refs/heads/main' && steps.records.outputs.cache-hit != 'true'
+        run: GIT_NO_LAZY_FETCH=1 git repack -a -d -q
       - name: save live Git objects
         if: matrix.suite == 'meta' && github.ref == 'refs/heads/main' && steps.records.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: *record-pack
+        with:
+          path: .git/objects/pack
+          key: live-pack-v2-${{ hashFiles('bun.lock') }}-${{ steps.pack-epoch.outputs.day }}
       - name: save validation batches
         if: matrix.suite == 'meta' && github.ref == 'refs/heads/main' && steps.validation.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *validation-cache
-      - name: subprocess tests
+      - name: unit, integration and subprocess tests
         if: matrix.suite == 'tests'
-        env:
-          SHRINCS_VITEST_MAX_WORKERS: "4"
-        run: bun run test --project process
-      - name: integration tests
-        if: matrix.suite == 'tests'
-        env:
-          SHRINCS_VITEST_MAX_WORKERS: "4"
-        run: bun run test --project integration
-      - name: fixture tests
-        if: matrix.suite == 'tests'
-        env:
-          SHRINCS_VITEST_MAX_WORKERS: "4"
-        run: bun run test --project fast --project isolated
+        run: bun run test --project process --project integration --project fast --project isolated
 
   check-e2e:
     strategy:
@@ -433,32 +437,14 @@ jobs:
           fetch-depth: 1
           sparse-checkout-cone-mode: false
           sparse-checkout: ${{ env.PLATFORM_PATHS }}
-      - name: live Git objects
-        if: matrix.suite == 'rules'
-        id: records
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: *record-pack
-      - name: check out every live record
-        if: matrix.suite == 'rules'
-        env: *record-pack-hit
-        run: bash scripts/ci-live-tree.sh start
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
       - name: install
         run: bun install --frozen-lockfile --ignore-scripts
-      - name: start live rules generator during Rust cache restore
+      - name: check out rule sample
         if: matrix.suite == 'rules'
-        working-directory: rust-api
-        run: |
-          dir=$(mktemp -d "$RUNNER_TEMP/rules.XXXXXXXX")
-          echo "RULES_DIR=$dir" >> "$GITHUB_ENV"
-          mkfifo "$dir/status"
-          (
-            trap 'echo "$?" > "$dir/status"' EXIT
-            bash ../scripts/ci-live-tree.sh finish
-            bun ../scripts/ci-rust-tests.ts rules generate "$dir"
-          ) > "$dir/generator.log" 2>&1 < /dev/null &
+        run: bun scripts/ci-rust-tests.ts sample
       - name: read pinned Rust version
         id: compiler
         run: &read-rust-version |
@@ -605,7 +591,7 @@ jobs:
         run: bash scripts/ci-live-tree.sh finish unit
       - name: validate
         env: *validate-env
-        run: bun run validate "$LIVE_ROOT" ${IC_ARG:-}
+        run: bun run validate --quiet-flags "$LIVE_ROOT" ${IC_ARG:-}
       # Loads and derives 100% of live records in data.ts while rendering a stratified template sample across every
       # record kind and finding state; site.yml renders and publishes the full static tree after merge.
       - env:
@@ -622,6 +608,9 @@ jobs:
     steps:
       - *queue-checkout
       - *record-scope
+      - name: live pack cache epoch
+        id: pack-epoch
+        run: *pack-epoch
       - name: live Git objects
         id: records
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -642,9 +631,7 @@ jobs:
       - *queue-install
       - name: require complete checkout
         run: bash scripts/ci-live-tree.sh finish unit
-      - env:
-          SHRINCS_VITEST_MAX_WORKERS: "4"
-        run: bun run --cwd "$LIVE_ROOT" test
+      - run: bun run --cwd "$LIVE_ROOT" test
         if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
       - run: bun run --cwd "$LIVE_ROOT" test scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts scripts/test/baseline-r3.test.ts scripts/test/baseline-r4.test.ts
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
@@ -738,6 +725,12 @@ jobs:
         with:
           tofu_version: "1.13.11"
           tofu_wrapper: false
+      - name: OpenTofu provider plugin cache
+        id: tofu-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &tofu-plugin-cache
+          path: ${{ runner.temp }}/tf-plugin-cache
+          key: tofu-plugins-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
       - name: tofu fmt
         run: tofu fmt -check -recursive -diff infra
       - name: bootstrap init + validate
@@ -752,3 +745,13 @@ jobs:
           mkdir -p "$TF_PLUGIN_CACHE_DIR"
           tofu -chdir=infra/envs/prod init -backend=false -input=false
           tofu -chdir=infra/envs/prod validate
+      - name: envs/mail init + validate
+        run: |
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/tf-plugin-cache"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          tofu -chdir=infra/envs/mail init -backend=false -input=false
+          tofu -chdir=infra/envs/mail validate
+      - name: save OpenTofu provider plugin cache
+        if: github.ref == 'refs/heads/main' && steps.tofu-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *tofu-plugin-cache

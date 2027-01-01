@@ -30,9 +30,9 @@ record formats:
 - `proofs/registry/PRF-<number>.md`
 - `crosstest/vectors/TVS-<number>.md`
 
-These PRs materialize the live tree from the read-only `live-pack-v1` cache (`scripts/ci-live-tree.sh`) and run
-full-tree `validate` with 4 Bun workers, read-only `validation-v1` batch caches, and the same implementer context lookup
-as the merge queue. Graph, explainer, proof-registry, and vector-set additions also run the `graph seed` tests against
+These PRs materialize the live tree from the read-only daily-rolling `live-pack-v2` cache (`scripts/ci-live-tree.sh`)
+and run full-tree `validate --quiet-flags` with read-only `validation-v1` batch caches and the same implementer context
+lookup as the merge queue. Graph, explainer, proof-registry, and vector-set additions also run the `graph seed` tests against
 the live records. PRs and merge groups that only add or update regular `tasks/TASK-<number>.md` proposal files
 (optionally alongside record additions) emit `tasks=true` and fast-track through `validate` plus the `seed` and
 `baseline-r1`/`r3`/`r4` suites without triggering full platform site builds. All other PRs (including record edits,
@@ -64,10 +64,9 @@ disabled. Fixture jobs omit only the root tasks, findings, graveyard and reviews
 - `check-e2e` (4 Playwright shards): `tests/e2e/shard-reporter.ts` balances parallel tests by estimated cost and keeps
   describe blocks together. The browser install reuses a lockfile-keyed download cache saved on `main`. On `build/**`
   shard 1 also builds the sampled live site.
-- `check-rust` (2 shards: `rules`, `core`): `rules` compiles its Cargo targets, then generates the `content` and
-  `cases` TypeScript inputs one after the other against the full live tree (each loads every record; run together
-  with Cargo they exhausted the 16 GB runner), checks both, then checks out the deterministic sample and runs `generated`,
-  `kat_pin` and `import_prepared`; `core` runs Clippy, library/binaries/examples/doctests, and all remaining Cargo
+- `check-rust` (2 shards: `rules`, `core`): `rules` checks out the deterministic `O(1)` ~1.5k-record rule sample
+  (`bun scripts/ci-rust-tests.ts sample`) and runs `rules`, `kat_pin` and `import_prepared` (`SHRINCS_FULL_REAL_REPO_TESTS=1`
+  runs full-corpus parity); `core` runs Clippy, library/binaries/examples/doctests, and all remaining Cargo
   integration targets discovered from Cargo metadata (running `server`'s disconnect test in isolation last). Without
   `SHRINCS_RULES_SHARD`, `cargo test --locked` still runs the complete suite.
 

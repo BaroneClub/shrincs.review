@@ -88,30 +88,38 @@ if (import.meta.main) {
   if (!tests?.length) throw new Error(`Rust CI: unknown or empty shard ${shard}`);
 
   if (shard === "rules") {
-    // Generate live content + cases inputs while Cargo compiles all rules-shard binaries.
-    const dir = sparse ? process.env.RULES_DIR! : mkdtempSync(join(tmpdir(), "rules-input-"));
     const allArgs = ["test", "--locked", ...tests.flatMap(name => ["--test", name])];
-    const rulesOnly = ["test", "--locked", "--test", "rules"];
-    try {
-      const local = sparse ? undefined : generateLiveRuleInputs(dir, REPO_ROOT);
-      execFileSync("cargo", [...allArgs, "--no-run"], { stdio: "inherit" });
-      const generated = local ? await local :
-        execFileSync("timeout", ["300", "cat", join(dir, "status")], { encoding: "utf8" }).trim();
-      if (sparse) process.stdout.write(readFileSync(join(dir, "generator.log")));
-      if (String(generated) !== "0") throw new Error(`Rust CI: rules generator exited ${generated}`);
-      for (const part of ["content", "cases"] as const) {
-        execFileSync("cargo", rulesOnly, {
-          stdio: "inherit",
-          env: { ...process.env, SHRINCS_RULES_SHARD: part, SHRINCS_RULES_INPUT_DIR: dir },
-        });
-      }
-      // Checkout the deterministic sample only after the background live-tree worktree has finished.
+    const fullCorpus = process.env.SHRINCS_FULL_REAL_REPO_TESTS === "1" || Boolean(process.env.RULES_DIR);
+    if (!fullCorpus) {
+      // Default O(1) rules parity (rust-api/tests/rules/main.rs SHRINCS_RULES_SLICE=1):
+      // uses the deterministic ~1.5k-record sample so CI runtime stays O(1) as the corpus grows.
       if (sparse) checkoutRuleSample();
-      const generatedEnv: NodeJS.ProcessEnv = { ...process.env, SHRINCS_RULES_SHARD: "generated" };
-      delete generatedEnv.SHRINCS_RULES_INPUT_DIR;
-      execFileSync("cargo", allArgs, { stdio: "inherit", env: generatedEnv });
-    } finally {
-      if (!sparse) rmSync(dir, { force: true, recursive: true });
+      execFileSync("cargo", allArgs, { stdio: "inherit" });
+    } else {
+      // Full-corpus parity (SHRINCS_FULL_REAL_REPO_TESTS=1): generate live content + cases inputs while Cargo compiles.
+      const dir = sparse && process.env.RULES_DIR ? process.env.RULES_DIR : mkdtempSync(join(tmpdir(), "rules-input-"));
+      const rulesOnly = ["test", "--locked", "--test", "rules"];
+      try {
+        const local = sparse && process.env.RULES_DIR ? undefined : generateLiveRuleInputs(dir, REPO_ROOT);
+        execFileSync("cargo", [...allArgs, "--no-run"], { stdio: "inherit" });
+        const generated = local ? await local :
+          execFileSync("timeout", ["300", "cat", join(dir, "status")], { encoding: "utf8" }).trim();
+        if (sparse && process.env.RULES_DIR) process.stdout.write(readFileSync(join(dir, "generator.log")));
+        if (String(generated) !== "0") throw new Error(`Rust CI: rules generator exited ${generated}`);
+        for (const part of ["content", "cases"] as const) {
+          execFileSync("cargo", rulesOnly, {
+            stdio: "inherit",
+            env: { ...process.env, SHRINCS_RULES_SHARD: part, SHRINCS_RULES_INPUT_DIR: dir },
+          });
+        }
+        // Checkout the deterministic sample only after the background live-tree worktree has finished.
+        if (sparse) checkoutRuleSample();
+        const generatedEnv: NodeJS.ProcessEnv = { ...process.env, SHRINCS_RULES_SHARD: "generated" };
+        delete generatedEnv.SHRINCS_RULES_INPUT_DIR;
+        execFileSync("cargo", allArgs, { stdio: "inherit", env: generatedEnv });
+      } finally {
+        if (!(sparse && process.env.RULES_DIR)) rmSync(dir, { force: true, recursive: true });
+      }
     }
   } else if (shard === "core") {
     const other = tests.filter(name => name !== "server");

@@ -8,7 +8,7 @@ pipe="$RUNNER_TEMP/live-checkout"
 log="$RUNNER_TEMP/live-checkout.log"
 attempt_timeout="${CI_LIVE_ATTEMPT_TIMEOUT_S:-150}"
 finish_timeout="${CI_LIVE_FINISH_TIMEOUT_S:-330}"
-prefetch_batch_max="${CI_LIVE_PREFETCH_BATCH_MAX:-20000}"
+prefetch_batch_max="${CI_LIVE_PREFETCH_BATCH_MAX:-50000}"
 shm_min_bytes="${CI_LIVE_SHM_MIN_BYTES:-15032385536}"
 temp_min_bytes="${CI_LIVE_TEMP_MIN_BYTES:-6442450944}"
 
@@ -93,7 +93,7 @@ prefetch_missing_objects() {
     log_line "attempt=$attempt phase=prefetch batch missing=$missing_count"
     rc=0
     run_bounded "$attempt" "prefetch" \
-      git -c protocol.version=2 -c fetch.negotiationAlgorithm=noop fetch --quiet --no-tags --no-write-fetch-head --recurse-submodules=no --no-filter --stdin origin \
+      git -c protocol.version=2 -c fetch.negotiationAlgorithm=noop -c fetch.unpackLimit=1 fetch --quiet --no-tags --no-write-fetch-head --recurse-submodules=no --no-filter --stdin origin \
       < "$missing_file" || rc=$?
     rm -f "$missing_file"
     return "$rc"

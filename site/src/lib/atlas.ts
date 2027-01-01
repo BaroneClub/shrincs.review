@@ -12,6 +12,7 @@ import {
   type TopicCluster,
 } from "@shrincs/checker";
 import { blobUrl } from "./config.ts";
+import { isSampledBuild } from "./route-partition.ts";
 import {
   deriveCtx,
   followUps,
@@ -40,7 +41,7 @@ export const knowledgeAtlas: KnowledgeAtlas = buildKnowledgeAtlas(repo, {
   nodeStatuses,
   followUps,
   liveTaskStates,
-  computeAllShas: true,
+  computeAllShas: !isSampledBuild,
 });
 
 export const digestShards: DigestShardPlan[] = planDigestShards(knowledgeAtlas);

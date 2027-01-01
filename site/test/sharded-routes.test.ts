@@ -46,7 +46,7 @@ describe("sharded site route merge contract", () => {
     expect([...SHARD_WORKER_PAGES].sort()).toEqual(shardedRelPages);
   });
 
-  it("ensures none of the 5 worker shard pages import atlas.ts, atlas-pages.ts, export.ts, or graph-data.ts", () => {
+  it("ensures none of the worker shard pages import atlas.ts, atlas-pages.ts, export.ts, or graph-data.ts", () => {
     for (const rel of SHARD_WORKER_PAGES) {
       const src = readFileSync(join(PAGES_ROOT, rel), "utf8");
       expect(src, rel).not.toMatch(/\/(?:atlas|atlas-pages|export|graph-data)\.ts/);

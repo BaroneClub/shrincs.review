@@ -18,7 +18,7 @@ import { gunzipSync } from "node:zlib";
 import { TASK_STATES } from "../../checker/src/model.ts";
 import { reviewRecordedAtProblems } from "../../checker/src/snapshot.ts";
 import { parsePointer } from "../../infra/lambdas/site-deployer/handler.ts";
-import { readTarGzEntry } from "../../infra/lambdas/site-deployer/untar.ts";
+import { streamSelectedTarGz } from "../../infra/lambdas/site-deployer/untar.ts";
 
 export const SNAPSHOT_SCHEMA = "shrincs-api-snapshot/1";
 export const SNAPSHOT_URL_SUFFIX = "/api/v1/snapshot";
@@ -26,6 +26,8 @@ export const SNAPSHOT_SITE_URL_SUFFIX = "/api/v1/snapshot/site";
 /** Where a build stores the snapshot it used, inside site/dist (and so inside site.tgz and on the site). */
 export const EMBEDDED_SNAPSHOT = "_build/api-snapshot.json.gz";
 const LEGACY_EMBEDDED_SNAPSHOT = "_build/api-snapshot.json";
+const EMBEDDED_LOTTERY_DRAWS_ENTRY = "_build/lottery-draws.json";
+export const VERIFIED_LOTTERY_CACHE_FILE = ".verified-lottery-draws.cache.json";
 export const ATTEMPTS = 3;
 const ARRAYS = ["tasks", "leases", "audit", "ledger", "people", "intake", "orchestrator_runs"] as const;
 
@@ -136,12 +138,28 @@ export async function readLastGood(dir: string): Promise<LastGood> {
     const pointer = parsePointer(readFileSync(pointerFile));
     const digest = await sha256File(tgzFile);
     if (digest !== pointer.digest) return { ok: false, reason: "site.tgz does not match the site-current.json digest (release mid-update?)" };
-    let body = await readTarGzEntry(() => createReadStream(tgzFile), EMBEDDED_SNAPSHOT);
+    const targets = new Set([EMBEDDED_SNAPSHOT, LEGACY_EMBEDDED_SNAPSHOT, EMBEDDED_LOTTERY_DRAWS_ENTRY]);
+    const extracted = new Map<string, Uint8Array>();
+    for await (const entry of streamSelectedTarGz(() => createReadStream(tgzFile), targets)) {
+      extracted.set(entry.path, entry.body);
+      if (extracted.has(EMBEDDED_SNAPSHOT) && extracted.has(EMBEDDED_LOTTERY_DRAWS_ENTRY)) break;
+    }
+    try {
+      const lotteryRaw = extracted.get(EMBEDDED_LOTTERY_DRAWS_ENTRY);
+      const lotteryText = lotteryRaw ? new TextDecoder("utf-8", { fatal: true }).decode(lotteryRaw) : null;
+      writeFileSync(
+        join(dir, VERIFIED_LOTTERY_CACHE_FILE),
+        JSON.stringify({ digest: pointer.digest, rawText: lotteryText }),
+      );
+    } catch {
+      // Best-effort sidecar cache for lottery-draw-source.ts; fallback reads site.tgz directly.
+    }
+    let body = extracted.get(EMBEDDED_SNAPSHOT);
     let sourceName = EMBEDDED_SNAPSHOT;
     if (body) {
       body = gunzipSync(body);
     } else {
-      body = await readTarGzEntry(() => createReadStream(tgzFile), LEGACY_EMBEDDED_SNAPSHOT);
+      body = extracted.get(LEGACY_EMBEDDED_SNAPSHOT);
       sourceName = LEGACY_EMBEDDED_SNAPSHOT;
     }
     if (!body) return { ok: false, reason: `the published site.tgz (${pointer.sha.slice(0, 7)}) has no ${EMBEDDED_SNAPSHOT} or ${LEGACY_EMBEDDED_SNAPSHOT}` };

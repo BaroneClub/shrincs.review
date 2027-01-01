@@ -5,16 +5,13 @@ import Base from "../../../layouts/Base.astro";
 import GraveyardPage from "../../../components/GraveyardPage.astro";
 import { graveyardEntries } from "../../../lib/graveyard-pages.ts";
 import { GRAVEYARD_PAGE_SIZE, olderListPages } from "../../../lib/list-pages.ts";
-import { isPrimaryShard, isSampledBuild, samplePages } from "../../../lib/route-partition.ts";
+import { partitionShardedRoute, samplePages } from "../../../lib/route-partition.ts";
 
-export const getStaticPaths = (() => {
-  if (!isPrimaryShard()) return [];
-  const all = olderListPages(graveyardEntries, GRAVEYARD_PAGE_SIZE).map((props) => ({
+export const getStaticPaths = (() =>
+  partitionShardedRoute(olderListPages(graveyardEntries, GRAVEYARD_PAGE_SIZE), samplePages).map((props) => ({
     params: { page: String(props.page) },
     props,
-  }));
-  return isSampledBuild ? samplePages(all) : all;
-}) satisfies GetStaticPaths;
+  }))) satisfies GetStaticPaths;
 ---
 <Base
   title={`Graveyard, page ${Astro.props.page}`}

@@ -17,6 +17,10 @@ const strip = <T extends { body?: string }>(x: T): Omit<T, "body"> => {
   return out as Omit<T, "body">;
 };
 
+const SAMPLED_EXPORT_CAP = 240;
+const sampleExportSlice = <T>(items: T[]): T[] =>
+  isSampledBuild && items.length > SAMPLED_EXPORT_CAP ? items.slice(0, SAMPLED_EXPORT_CAP) : items;
+
 const nodeExportRows = !isPrimaryShard()
   ? []
   : (isSampledBuild ? sampleNodeEntries([...nodeIndex.values()]) : [...nodeIndex.values()]).map((n) => ({
@@ -27,7 +31,7 @@ export const exportFiles: ExportFile[] = !isPrimaryShard() ? [] : [
   ...shardedFiles(
     "findings",
     "Every finding record (front matter and metadata; full Markdown bodies live on the record pages and in git) with its reviews, decisions, withdrawal and evidence list, plus the derived outcome.",
-    repo.findings.map((b) => ({
+    sampleExportSlice(repo.findings).map((b) => ({
       finding: strip(b.finding),
       reviews: b.reviews.map(strip),
       decisions: b.decisions.map(strip),
@@ -37,14 +41,14 @@ export const exportFiles: ExportFile[] = !isPrimaryShard() ? [] : [
     })),
   ),
   file("findings-index", "Index rows shown on /findings, including intake records without a merged finding.",
-    findings.map((f) => ({ id: f.id, title: f.title, finding_type: f.finding_type, state: f.state, claimed: f.claimed, verified: f.verified, targets: f.targets, authors: f.authors, source: f.source, ...(f.misalignment_origin ? { misalignment_origin: f.misalignment_origin } : {}) }))),
+    sampleExportSlice(findings).map((f) => ({ id: f.id, title: f.title, finding_type: f.finding_type, state: f.state, claimed: f.claimed, verified: f.verified, targets: f.targets, authors: f.authors, source: f.source, ...(f.misalignment_origin ? { misalignment_origin: f.misalignment_origin } : {}) }))),
   ...shardedFiles("nodes", "All indexed records, including graph nodes, tasks, pins, findings, reviews, coverage notes, decisions, leads and graveyard files (front matter and metadata; full Markdown bodies live on the record pages and in git).", nodeExportRows),
-  ...shardedFiles("tasks", "Task board rows: definitions joined with live slot state.", tasks.map(({ data: _d, ...t }) => t)),
+  ...shardedFiles("tasks", "Task board rows: definitions joined with live slot state.", sampleExportSlice(tasks).map(({ data: _d, ...t }) => t)),
   file("pins", "Baseline pin files.", repo.pins),
-  ...shardedFiles("graveyard", "Derived and submitted graveyard entries.", graveyard),
+  ...shardedFiles("graveyard", "Derived and submitted graveyard entries.", sampleExportSlice(graveyard)),
   file("people", "People with their public facts.", allPeopleIds().map((id) => personInfo(id))),
   file("governance", "Maintainer roster, badges, tier overrides and conflicts register.", [repo.governance]),
-  ...shardedFiles("activity", "Activity feed items.", activity),
+  ...shardedFiles("activity", "Activity feed items.", sampleExportSlice(activity)),
   file("policy-versions", "Versions of every policy file used for this build.", Object.entries(policy).map(([k, v]) => ({ policy: k, version: (v as { version?: string }).version ?? null }))),
   file("protocol", "Protocol versions mirrored on this site.", protocol.versions.map((v) => ({ version: v.version, sha256: v.sha256 }))),
   file("web-atlas", "4-stratum Distributed Knowledge Web overview with segregated counts and content-addressed topic pointers.",

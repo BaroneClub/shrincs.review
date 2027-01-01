@@ -10,7 +10,7 @@ import { config } from "../../../../lib/config.ts";
 import { openFollowUps } from "../../../../lib/data.ts";
 import { num } from "../../../../lib/format.ts";
 import { FOLLOW_UPS_PAGE_SIZE, listPageWindow, olderListPages } from "../../../../lib/list-pages.ts";
-import { isPrimaryShard, isSampledBuild, samplePages } from "../../../../lib/route-partition.ts";
+import { partitionShardedRoute, samplePages } from "../../../../lib/route-partition.ts";
 
 interface Props {
   page: number;
@@ -18,14 +18,11 @@ interface Props {
   total: number;
 }
 
-export const getStaticPaths = (() => {
-  if (!isPrimaryShard()) return [];
-  const all = olderListPages(openFollowUps, FOLLOW_UPS_PAGE_SIZE).map((props) => ({
+export const getStaticPaths = (() =>
+  partitionShardedRoute(olderListPages(openFollowUps, FOLLOW_UPS_PAGE_SIZE), samplePages).map((props) => ({
     params: { page: String(props.page) },
     props,
-  }));
-  return isSampledBuild ? samplePages(all) : all;
-}) satisfies GetStaticPaths;
+  }))) satisfies GetStaticPaths;
 
 const { page, items, total } = Astro.props;
 const range = listPageWindow(total, page, FOLLOW_UPS_PAGE_SIZE, "/questions/follow-ups/");

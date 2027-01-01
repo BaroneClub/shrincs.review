@@ -61,7 +61,7 @@ describe("CODEOWNERS (REQ-701)", () => {
 });
 
 describe("dependabot.yml", () => {
-  it("configures weekly grouped update checks for github-actions, npm, cargo, and terraform", () => {
+  it("configures weekly grouped update checks for github-actions, bun, cargo, and terraform", () => {
     const cfg = parse(readFileSync(join(GH, "dependabot.yml"), "utf8")) as {
       version: number;
       updates: { "package-ecosystem": string; directory: string; schedule: { interval: string }; groups?: Record<string, { patterns: string[] }> }[];
@@ -71,10 +71,11 @@ describe("dependabot.yml", () => {
     expect(entries).toEqual(
       expect.arrayContaining([
         "github-actions:/",
-        "npm:/",
+        "bun:/",
         "cargo:/rust-api",
         "terraform:/infra/envs/prod",
         "terraform:/infra/bootstrap",
+        "terraform:/infra/envs/mail",
       ]),
     );
     for (const u of cfg.updates) {

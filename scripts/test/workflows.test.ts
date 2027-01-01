@@ -239,7 +239,7 @@ describe("workflow files", () => {
       'bun run --cwd "$LIVE_ROOT" test', 'bun run --cwd "$LIVE_ROOT" test scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts scripts/test/baseline-r3.test.ts scripts/test/baseline-r4.test.ts',
     ]));
     expect(jobs["queue-build"]!.steps!.map(s => s.run)).toEqual(expect.arrayContaining([
-      "bun run lint", "bun run typecheck", 'bun run validate "$LIVE_ROOT" ${IC_ARG:-}', 'bun run --cwd "$LIVE_ROOT" build',
+      "bun run lint", "bun run typecheck", 'bun run validate --quiet-flags "$LIVE_ROOT" ${IC_ARG:-}', 'bun run --cwd "$LIVE_ROOT" build',
     ]));
     expect(jobs["record-pr"]!.if).toBe("github.event_name == 'pull_request'");
     expect(jobs["record-pr"]!.outputs).toEqual({
@@ -279,7 +279,7 @@ describe("workflow files", () => {
       expect(checkE2e, step).toContain(step);
     }
     const infra = JSON.stringify(jobs.infra);
-    for (const s of ["tofu fmt -check", "infra/bootstrap", "infra/envs/prod", "-backend=false", "validate", '"1.13.11"']) expect(infra, s).toContain(s);
+    for (const s of ["tofu fmt -check", "infra/bootstrap", "infra/envs/prod", "infra/envs/mail", "-backend=false", "validate", '"1.13.11"']) expect(infra, s).toContain(s);
   });
 
   it("keeps every platform shard in the verdict and runs each fixture partition once", () => {
@@ -302,7 +302,7 @@ describe("workflow files", () => {
     expect(unit.steps!.indexOf(complete)).toBeLessThan(unit.steps!.findIndex(step => step.name === "validate"));
     expect(unit.steps!.indexOf(complete)).toBeLessThan(unit.steps!.findIndex(step => step.name === "live record tests"));
     expect(unit.steps!.map(step => step.run)).toEqual(expect.arrayContaining([
-      'bun run --cwd "$LIVE_ROOT" test --project live', "bun run test --project process", "bun run test --project integration", "bun run test --project fast --project isolated",
+      'bun run --cwd "$LIVE_ROOT" test --project live', "bun run test --project process --project integration --project fast --project isolated",
     ]));
     const e2e = jobs["check-e2e"]!;
     const command = e2e.steps!.find(step => step.name === "e2e")!.run!;
@@ -674,7 +674,7 @@ describe("ci.yml: record PR routing", () => {
     const runs = jobs[job]!.steps!.map(s => s.run ?? "");
     const context = runs.findIndex(run => run.includes("https://shrincs.review/api/v1/implementer/context-index"));
     expect(runs[context]).toContain("IC_ARG=--implementer-context=$RUNNER_TEMP/implementer-context.json");
-    expect(runs.indexOf('bun run validate "$LIVE_ROOT" ${IC_ARG:-}')).toBeGreaterThan(context);
+    expect(runs.indexOf('bun run validate --quiet-flags "$LIVE_ROOT" ${IC_ARG:-}')).toBeGreaterThan(context);
   });
 
   it("runs the workflow's classifier against real merge trees, including mixed and non-regular additions", () => {

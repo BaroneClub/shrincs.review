@@ -527,6 +527,24 @@ export async function readLastGoodLotteryDraws(
   }
   try {
     const pointer = parsePointer(readFileSync(pointerFile));
+    const cacheFile = join(dir, ".verified-lottery-draws.cache.json");
+    if (existsSync(cacheFile)) {
+      try {
+        const cached = JSON.parse(readFileSync(cacheFile, "utf8")) as { digest?: unknown; rawText?: unknown };
+        if (cached && cached.digest === pointer.digest) {
+          if (cached.rawText === null) return null;
+          if (typeof cached.rawText === "string") {
+            const bundle = parseLotteryDrawsBundle(JSON.parse(cached.rawText) as unknown);
+            if (!bundle) {
+              onWarning?.(warn(`last-good ${EMBEDDED_LOTTERY_DRAWS} failed schema validation`));
+            }
+            return bundle;
+          }
+        }
+      } catch {
+        // Fall through to full digest + tarball verification if sidecar cache cannot be read.
+      }
+    }
     const digest = await sha256File(tgzFile);
     if (digest !== pointer.digest) {
       onWarning?.(warn(`last-good site.tgz digest (${digest.slice(0, 12)}) did not match site-current.json (${pointer.digest.slice(0, 12)}); release may be mid-upload`));

@@ -33,14 +33,28 @@ const SITE_DIR = join(REPO_ROOT, "site");
 const ASTRO_BIN = join(SITE_DIR, "node_modules", ".bin", "astro");
 
 /** Output subdirectories merged back from shards 1..N-1 into shard 0 (must cover every `partitionShardedRoute` page). */
-export const SHARD_MERGE_DIRS = ["findings", "questions", "leads", "people", join("activity", "page")] as const;
+export const SHARD_MERGE_DIRS = [
+  "findings",
+  "questions",
+  join("questions", "page"),
+  join("questions", "follow-ups", "page"),
+  "leads",
+  "people",
+  join("graveyard", "page"),
+  "activity",
+  join("activity", "page"),
+] as const;
 
 /** Exact sharded pages copied into worker shards (k >= 1), avoiding atlas/export/graph-data imports in workers. */
 export const SHARD_WORKER_PAGES = [
   "findings/[id].astro",
   "questions/[id].astro",
+  "questions/page/[page].astro",
+  "questions/follow-ups/page/[page].astro",
   "leads/[id].astro",
   "people/[key].astro",
+  "graveyard/page/[page].astro",
+  "activity/[type]/page/[page].astro",
   "activity/page/[page].astro",
 ] as const;
 
