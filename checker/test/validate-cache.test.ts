@@ -11,7 +11,7 @@ import type { Issue } from "../src/issues.ts";
 import { computeInputsMerkleRoot, recordContentSha256 } from "../src/knowledge-web.ts";
 import { loadRepo } from "../src/loader.ts";
 import { loadPolicy } from "../src/policy.ts";
-import { loadValidatedRepoAsync, resolveCacheDir, resolveValidationWorkers } from "../src/validate-cache.ts";
+import { MAX_CACHE_GENERATIONS, cacheFileName, loadValidatedRepoAsync, pruneCacheGenerations, resolveCacheDir, resolveValidationWorkers } from "../src/validate-cache.ts";
 import { checkPriorWorkCitations, validateContent } from "../src/validate.ts";
 import { ROOT, bundle, common, conRec, emptyRepo, findingData, pinRec, rec, reviewRec, spcRec } from "./fixtures.ts";
 
@@ -469,7 +469,7 @@ describe("validate-cache", () => {
     expect(second.issues.filter((i) => i.path === "graph/concepts/CON-sym.md").map((i) => i.rule)).toContain("content.html-comment");
   });
 
-  it("matches loadRepo on malformed findings (skipping child reviews) and fails open on corrupt SQLite DB", async () => {
+  it("matches loadRepo on malformed findings (skipping child reviews)", async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), "vcache-err-"));
     dirs.push(cacheDir);
     const { root } = makeCheckout();
@@ -482,11 +482,101 @@ describe("validate-cache", () => {
     const cached2 = await runCached(root, cacheDir);
     expect(cached1.issues).toEqual(ref);
     expect(cached2.issues).toEqual(ref);
+  });
 
-    // Corrupt cache.sqlite -> must fail open to uncached validation with identical results
-    writeFileSync(join(cacheDir, "cache.sqlite"), "not a sqlite database");
-    const fallback = await runCached(root, cacheDir);
-    expect(fallback.issues).toEqual(ref);
+  it("keeps each generation in its own file, prunes by deleting files, and fails open on a corrupt one", () => {
+    // bun:sqlite exists only under Bun, so the cached runs happen in a Bun child.
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-gen-"));
+    dirs.push(cacheDir);
+    const { root } = makeCheckout();
+    const script = `
+      import assert from "node:assert/strict";
+      import { appendFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      import { Database } from "bun:sqlite";
+      import { loadPolicy } from "./checker/src/policy.ts";
+      import { loadValidatedRepoAsync } from "./checker/src/validate-cache.ts";
+      import { validateContent } from "./checker/src/validate.ts";
+
+      const [root, cacheDir] = process.argv.slice(1);
+      const files = () => readdirSync(cacheDir).filter((f) => f.endsWith(".sqlite")).sort();
+      const age = (f, hours) => { const t = Date.now() / 1000 - hours * 3600; utimesSync(join(cacheDir, f), t, t); };
+      const run = async () => {
+        const policy = loadPolicy(root);
+        const issues = [];
+        const res = await loadValidatedRepoAsync(root, policy, issues, { env: { SHRINCS_VALIDATE_CACHE_DIR: cacheDir } });
+        issues.push(...validateContent(res.repo, policy, { prechecked: res.prechecked, pinIssuesByPath: res.pinIssuesByPath }));
+        return { stats: res.cacheStats, issues };
+      };
+      // A policy edit changes the context digest and so starts a generation.
+      const nextGeneration = async () => {
+        const before = files();
+        appendFileSync(join(root, "policy/content-lint.yaml"), "# generation\\n");
+        const { stats } = await run();
+        assert.equal(stats.misses, 5);
+        return files().find((f) => !before.includes(f));
+      };
+
+      const first = await run();
+      assert.equal(first.stats.misses, 5);
+      const [g1] = files();
+      const db = new Database(join(cacheDir, g1));
+      assert.equal(db.query("SELECT COUNT(DISTINCT context_sha) AS n FROM l2_record").get().n, 1);
+      db.close(); // the last close also removes -wal, whose timestamp counts as use
+
+      writeFileSync(join(cacheDir, "cache.sqlite"), "old shared cache");
+      const g2 = await nextGeneration();
+      const g3 = await nextGeneration();
+      // All recent: nothing is deleted, not even beyond the limit.
+      const g4 = await nextGeneration();
+      assert.deepEqual(files(), ["cache.sqlite", g1, g2, g3, g4].sort());
+      age(g1, 4); age(g2, 3); age(g3, 2); age("cache.sqlite", 25);
+      const g5 = await nextGeneration();
+      assert.deepEqual(files(), [g3, g4, g5].sort());
+
+      const warm = await run();
+      assert.deepEqual(warm.stats, { l1Hits: 5, l2Hits: 0, misses: 0 });
+      writeFileSync(join(cacheDir, g5), "not a sqlite database");
+      const corrupt = await run();
+      assert.equal(corrupt.stats, undefined);
+      assert.deepEqual(corrupt.issues, warm.issues);
+    `;
+    const result = spawnSync("bun", ["--smol", "-e", script, root, cacheDir], { cwd: ROOT, encoding: "utf8", timeout: 30_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("prunes only idle cache files: old ones, those beyond the newest generations, and the old shared file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vcache-prune-"));
+    dirs.push(dir);
+    const now = Date.now();
+    const gen = (n: number) => cacheFileName(Buffer.alloc(32, n));
+    const put = (name: string, idleHours: number) => {
+      writeFileSync(join(dir, name), "x");
+      const t = now / 1000 - idleHours * 3600;
+      utimesSync(join(dir, name), t, t);
+    };
+    const left = () => readdirSync(dir).sort();
+    expect(MAX_CACHE_GENERATIONS).toBe(3);
+
+    put(gen(1), 500); // current, however old its timestamp
+    put(gen(2), 2);
+    put(gen(3), 3);
+    put(gen(4), 4); // fourth generation
+    put(`${gen(4)}-wal`, 4);
+    put(`${gen(4)}-shm`, 4);
+    put("slot-0.lock", 9_999); // validation-slot.ts shares the directory
+    put("cache.sqlite", 30);
+    put("cache.sqlite-wal", 1); // an older checkout still writes to it
+    expect(pruneCacheGenerations(dir, gen(1), now)).toEqual([gen(4)]);
+    expect(left()).toEqual([gen(1), gen(2), gen(3), "cache.sqlite", "cache.sqlite-wal", "slot-0.lock"].sort());
+
+    put("cache.sqlite-wal", 25);
+    put(gen(3), 15 * 24);
+    expect(pruneCacheGenerations(dir, gen(1), now).sort()).toEqual([gen(3), "cache.sqlite"].sort());
+    expect(left()).toEqual([gen(1), gen(2), "slot-0.lock"].sort());
+
+    expect(pruneCacheGenerations(join(dir, "missing"), gen(1), now)).toEqual([]);
   });
 
   it("preserves mentionedPriorIds across warm L1 and L2 runs after body compaction", async () => {
@@ -591,7 +681,9 @@ describe("validate-cache", () => {
       const { Database } = await import("bun:sqlite");
       const [root, dir] = process.argv.slice(-2);
       const res = await loadValidatedRepoAsync(root, loadPolicy(root), [], { env: { SHRINCS_VALIDATE_CACHE_DIR: dir } });
-      const db = new Database(dir + "/cache.sqlite", { readonly: true });
+      const { readdirSync } = await import("node:fs");
+      const file = readdirSync(dir).find((f) => f.endsWith(".sqlite"));
+      const db = new Database(dir + "/" + file, { readonly: true });
       const written = db.query("SELECT DISTINCT written_ns AS v FROM l1_stat").all().map((r) => Math.floor(Number(BigInt(r.v) / 1_000_000_000n)));
       const used = db.query("SELECT DISTINCT last_used_s AS v FROM l2_record").all().map((r) => r.v);
       console.log(JSON.stringify({ stats: res.cacheStats, written, used }));

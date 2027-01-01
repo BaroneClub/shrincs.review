@@ -1,6 +1,8 @@
 // Cross-worktree persistent cache + bounded async file reader for CLI `validate`.
 //
-// Two-level SQLite WAL cache under `<git-common-dir>/shrincs-validate/cache.sqlite`:
+// Two-level SQLite WAL cache under `<git-common-dir>/shrincs-validate/`, one file per generation
+// (`cache-<context_sha prefix>.sqlite`, see `cacheFileName`). A checker, policy or pin change starts a new file, and
+// old generations are dropped by deleting their files:
 //   L1 (per worktree): (worktree_id, rel_path) -> (dev, ino, size, mtime_ns, ctime_ns, written_ns, content_sha)
 //      Uses bounded async stat() with a 2 s racy-mtime/ctime guard; symlinks always bypass L1.
 //   L2 (shared across all worktrees): (content_sha, rel_path, kind, context_sha) -> (parse_error, issues_json, compact_json)
@@ -12,13 +14,13 @@
 // Any SQLite error fails open to uncached bounded-async validation.
 //
 // SHRINCS_VALIDATE_CACHE      0 or "off" to disable (default: on locally, off when CI is set)
-// SHRINCS_VALIDATE_CACHE_DIR  override directory for cache.sqlite (default: <git-common-dir>/shrincs-validate)
+// SHRINCS_VALIDATE_CACHE_DIR  override directory for the cache files (default: <git-common-dir>/shrincs-validate)
 // SHRINCS_VALIDATE_WORKERS    Bun workers for uncached loads: 2–8, or 0/1/off/false for serial (default: min(8, cpus); 1 below 3 CPUs)
 // SHRINCS_VALIDATE_BATCH_DIR  optional content-addressed worker cache; never uses file timestamps
 // SHRINCS_VALIDATE_COMMIT     CI only: use blob IDs for batches in a fresh, clean checkout
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -57,7 +59,15 @@ const UNCACHED_CHUNK = 512;
 /** Flush queued SQLite L1/L2 cache writes once this many rows accumulate so cold rebuilds stay memory-bounded and resumable. */
 export const CACHE_FLUSH_THRESHOLD = 4096;
 const RACY_NS = 2_000_000_000n; // 2 s racy-mtime/ctime safety margin
-const PRUNE_AGE_S = 14 * 86_400;
+const PRUNE_AGE_MS = 14 * 86_400_000;
+/** Cache generations kept, the current one included: enough to switch between branches without a cold run. */
+export const MAX_CACHE_GENERATIONS = 3;
+/** A generation used this recently is never deleted: another `validate` may be opening it. */
+const PRUNE_MIN_IDLE_MS = 3_600_000;
+/** The single file every generation shared before 2027-01-01. Older checkouts still use it, so it gets a day. */
+const LEGACY_CACHE_FILE = "cache.sqlite";
+const LEGACY_MIN_IDLE_MS = 86_400_000;
+const GENERATION_FILE = /^cache-[0-9a-f]{32}\.sqlite$/;
 
 type Env = Record<string, string | undefined>;
 const truthy = (v: string | undefined) => v !== undefined && v !== "" && v !== "0" && v.toLowerCase() !== "false";
@@ -407,7 +417,55 @@ export function resolveCacheDir(root: string, env: Env = process.env): string | 
   return common ? join(common, "shrincs-validate") : undefined;
 }
 
-async function openCacheDb(dir: string): Promise<SqliteDatabase | undefined> {
+/** Name of the cache file that holds the generation `contextSha`. */
+export function cacheFileName(contextSha: Buffer): string {
+  return `cache-${contextSha.toString("hex").slice(0, 32)}.sqlite`;
+}
+
+/**
+ * Deletes cache files of old generations: beyond the newest `MAX_CACHE_GENERATIONS`, or unused for 14 days. Returns
+ * the deleted names. Never throws.
+ *
+ * This only unlinks files, so its cost does not depend on how much they hold. Until 2027-01-01 all generations shared
+ * one file, pruned by a `DELETE ... WHERE last_used_s < ?` that had to read every row. On the merge-train host that
+ * was 27 generations and 26.7 GB per run, and because it ran in the transaction of the run's last cache writes, a run
+ * killed while pruning lost those rows and so pruned again next time: nothing merged for 12 hours.
+ */
+export function pruneCacheGenerations(dir: string, current: string, nowMs: number): string[] {
+  const removed: string[] = [];
+  try {
+    const others: { name: string; usedMs: number }[] = [];
+    for (const name of readdirSync(dir)) {
+      if (name === current || (name !== LEGACY_CACHE_FILE && !GENERATION_FILE.test(name))) continue;
+      let usedMs = 0;
+      for (const suffix of ["", "-wal"]) {
+        const st = statSync(join(dir, name + suffix), { throwIfNoEntry: false });
+        if (st) usedMs = Math.max(usedMs, st.mtimeMs);
+      }
+      others.push({ name, usedMs });
+    }
+    others.sort((a, b) => b.usedMs - a.usedMs);
+    let kept = 1; // the current generation
+    for (const { name, usedMs } of others) {
+      const idleMs = nowMs - usedMs;
+      const legacy = name === LEGACY_CACHE_FILE;
+      const drop = legacy
+        ? idleMs > LEGACY_MIN_IDLE_MS
+        : idleMs > PRUNE_MIN_IDLE_MS && (kept >= MAX_CACHE_GENERATIONS || idleMs > PRUNE_AGE_MS);
+      if (!drop) {
+        if (!legacy) kept++;
+        continue;
+      }
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(join(dir, name + suffix), { force: true });
+      removed.push(name);
+    }
+  } catch {
+    // Best effort: a file left behind costs disk space, not correctness.
+  }
+  return removed;
+}
+
+async function openCacheDb(dir: string, file: string): Promise<SqliteDatabase | undefined> {
   let mod: BunSqliteMod;
   try {
     const specifier = "bun:sqlite";
@@ -417,7 +475,7 @@ async function openCacheDb(dir: string): Promise<SqliteDatabase | undefined> {
   }
   try {
     mkdirSync(dir, { recursive: true });
-    const db = new mod.Database(join(dir, "cache.sqlite"), { create: true });
+    const db = new mod.Database(join(dir, file), { create: true });
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = OFF;
@@ -616,17 +674,24 @@ export async function loadValidatedRepoAsync(
   const streamed = streamChecksWhileLoading(pinData, policy, neededShaIds ? { neededShaIds } : undefined);
   const loaded: (RecordFile<unknown> | undefined)[] = Array.from({ length: items.length });
   report(cacheDir ? `opening validation cache at ${cacheDir}` : "loading records without cache");
-  const db = cacheDir ? await openCacheDb(cacheDir) : undefined;
+  let contextSha: Buffer | undefined;
+  try {
+    if (cacheDir) contextSha = computeContextSha(root, pinItems, pinBuffers);
+  } catch {
+    // Without the digest there is no safe cache file to use: load uncached.
+  }
+  const db = cacheDir && contextSha ? await openCacheDb(cacheDir, cacheFileName(contextSha)) : undefined;
   let cacheStats: { l1Hits: number; l2Hits: number; misses: number } | undefined;
 
-  if (db) {
+  if (db && cacheDir && contextSha) {
     try {
       const worktreeId = realpathSync(root);
-      const contextSha = computeContextSha(root, pinItems, pinBuffers);
       // One clock read for the whole run: L1 `written_ns` and L2 `last_used_s` describe the same instant.
       const nowMs = Date.now();
       const nowNs = BigInt(nowMs) * 1_000_000n;
       const nowS = Math.floor(nowMs / 1000);
+      // Marks this generation as in use; a fully warm run writes nothing else that `pruneCacheGenerations` could see.
+      try { utimesSync(join(cacheDir, cacheFileName(contextSha)), nowMs / 1000, nowMs / 1000); } catch { /* ignore */ }
 
       // Stream the SQLite JOIN cursor directly into `loaded[]`, statting each candidate synchronously on the fly
       // (avoids 35k async stat Promises, a 35k StatInfo array, and 70k BigInt fields on warm runs).
@@ -719,19 +784,14 @@ export async function loadValidatedRepoAsync(
       const putL2 = db.query(
         "INSERT OR REPLACE INTO l2_record (context_sha, rel_path, kind, content_sha, parse_error, issues_json, compact_json, last_used_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       );
-      let wroteAnyL2 = false;
-      const flushCacheWrites = (pruneOld: boolean): void => {
-        if (l1Writes.length === 0 && l2Writes.length === 0 && !(pruneOld && wroteAnyL2)) return;
+      const flushCacheWrites = (): void => {
+        if (l1Writes.length === 0 && l2Writes.length === 0) return;
         const l1Count = l1Writes.length;
         const l2Count = l2Writes.length;
         try {
           db.exec("BEGIN IMMEDIATE");
           for (const w of l1Writes) putL1.run(...w);
           for (const w of l2Writes) putL2.run(...w);
-          if (l2Count > 0) wroteAnyL2 = true;
-          if (pruneOld && wroteAnyL2) {
-            db.query("DELETE FROM l2_record WHERE context_sha != ? AND last_used_s < ?").run(contextSha, nowS - PRUNE_AGE_S);
-          }
           db.exec("COMMIT");
           if (l1Count > 0 || l2Count > 0) onCacheFlush?.({ l1: l1Count, l2: l2Count });
         } catch {
@@ -810,7 +870,7 @@ export async function loadValidatedRepoAsync(
           }
         }
         if (l1Writes.length >= flushThreshold || l2Writes.length >= flushThreshold) {
-          flushCacheWrites(false);
+          flushCacheWrites();
         }
       }
 
@@ -828,7 +888,9 @@ export async function loadValidatedRepoAsync(
       }
 
       report(`read and checked ${items.length} files (${l1Hits} cached, ${l2Hits} content hits, ${misses} new); writing cache`);
-      flushCacheWrites(true);
+      flushCacheWrites();
+      // After the commit, so an interrupted prune can never cost this run its cache writes.
+      pruneCacheGenerations(cacheDir, cacheFileName(contextSha), nowMs);
       cacheStats = { l1Hits, l2Hits, misses };
     } catch (e) {
       // Rethrow strict adapter parse errors; fail open on SQLite errors.
