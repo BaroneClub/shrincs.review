@@ -184,12 +184,22 @@ function emitLogLine(line: string): void {
   logger.info(line);
 }
 
+export const QUESTION_ASSISTANT_TIMEOUT_MS = 25_000;
+
+let cachedBedrock: { region: string; bedrock: BedrockRuntimeClient } | undefined;
 let cachedClients: { region: string; base: string; bedrock: BedrockRuntimeClient; secrets: CachedSecretStore; api: TaskApiClient } | undefined;
+
+function getBedrockClient(region: string): BedrockRuntimeClient {
+  if (!cachedBedrock || cachedBedrock.region !== region) {
+    // One retry layer: the handler retries throttles/503s explicitly with a bounded backoff.
+    cachedBedrock = { region, bedrock: new BedrockRuntimeClient({ region, maxAttempts: 1 }) };
+  }
+  return cachedBedrock.bedrock;
+}
 
 function getClients(region: string, base: string, secretArn: string) {
   if (!cachedClients || cachedClients.region !== region || cachedClients.base !== base) {
-    // One retry layer: the handler retries throttles/503s explicitly with a bounded backoff.
-    const bedrock = new BedrockRuntimeClient({ region, maxAttempts: 1 });
+    const bedrock = getBedrockClient(region);
     const secrets = new CachedSecretStore(new SecretsManagerClient({ region }));
     const api = new TaskApiClient({
       base, secret: () => secrets.getString(secretArn),
@@ -208,13 +218,16 @@ export async function handler(job: AutoReviewJob | QuestionAssistantEvent): Prom
   if (isQuestionAssistantEvent(job)) {
     const region = process.env.AWS_REGION || "us-east-1";
     const models = panelModels(process.env, undefined);
-    const bedrock = new BedrockRuntimeClient({ region, maxAttempts: 1 });
+    const bedrock = getBedrockClient(region);
     const enableExplicitCache = process.env.AUTO_REVIEW_EXPLICIT_CACHE === "true";
     const panel = models.map((model) => ({
       provider: new PromptCachingBedrockProvider(bedrock, model, { enableExplicitCache }),
       price: PRICES[`bedrock:${model}`],
     }));
-    return job.mode === "question-draft" ? runQuestionDraft(job, panel) : runQuestionAudit(job, panel);
+    const signal = AbortSignal.timeout(QUESTION_ASSISTANT_TIMEOUT_MS);
+    return job.mode === "question-draft"
+      ? runQuestionDraft(job, panel, { signal })
+      : runQuestionAudit(job, panel, { signal });
   }
   for (const k of REQUIRED_ENV) if (!process.env[k]) throw new Error(`missing ${k}`);
   const region = process.env.AWS_REGION as string;

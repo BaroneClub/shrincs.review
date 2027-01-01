@@ -6,13 +6,30 @@ use serde_json::{Value, json};
 use shrincs_api::{checker::{loader, policy::Policy}, db::Db, graveyard_mission::enroll_graveyard_mission, tasks::{import_repo, prepare_content_for_import}};
 use std::{path::{Path, PathBuf}, sync::Arc};
 
+fn main_worktree_checkout(co: &Path) -> Option<PathBuf> {
+    let dot_git = std::fs::read_to_string(co.join(".git")).ok()?;
+    let gitdir = dot_git.trim().strip_prefix("gitdir:")?.trim();
+    let p = Path::new(gitdir);
+    let p = if p.is_absolute() { p.to_path_buf() } else { co.join(p) };
+    p.parent()?.parent()?.parent().map(Path::to_path_buf)
+}
+
 /// The fixture with one more task and some graveyard records and concept nodes of this checkout.
 fn content(tmp: &Temp) -> PathBuf {
     let root = tmp.join("content");
     content_tree(&root, Some("TASK-000910"));
+    let fallback_root = std::env::var("SHRINCS_RULES_REPO_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| main_worktree_checkout(checkout()));
     for dir in ["graveyard", "graph/concepts"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
-        let mut files: Vec<_> = std::fs::read_dir(checkout().join(dir)).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+        let src_dir = match checkout().join(dir) {
+            p if p.exists() => p,
+            p => fallback_root.as_ref().map(|r| r.join(dir)).unwrap_or(p),
+        };
+        let mut files: Vec<_> = std::fs::read_dir(src_dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
         files.sort();
         for file in files.iter().take(40) {
             std::fs::copy(file, root.join(dir).join(file.file_name().unwrap())).unwrap();

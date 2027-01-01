@@ -151,7 +151,7 @@ describe("workflow files", () => {
       const p = perms(job.permissions) as Record<string, string>;
       if (p["id-token"] === "write") expect(`${f}#${id}`).toBe("site.yml#site-publish");
     }
-    // issue-hygiene-guard.yml (hourly, sparse checkout) and every ci.yml job run on free ubuntu-24.04 (never vars.CI_PLATFORM_RUNNER).
+    // issue-hygiene-guard.yml runs on free ubuntu-24.04; heavy platform lanes in ci.yml isolate to vars.CI_PLATFORM_RUNNER.
     const guard = parsed.get("issue-hygiene-guard.yml");
     expect(guard?.on).toMatchObject({ schedule: [{ cron: "0 * * * *" }] });
     expect(guard?.jobs?.enforce?.["runs-on"]).toBe("ubuntu-24.04");
@@ -163,11 +163,17 @@ describe("workflow files", () => {
       "sparse-checkout-cone-mode": false,
     });
     const guardSparse = String(guardCheckout?.["sparse-checkout"] ?? "");
-    for (const p of ["/scripts/ops/enforce-issue-hygiene.ts", "/infra/lambdas/hygiene/spam-guard.ts", "/people/", "/package.json", "/bun.lock"]) {
+    for (const p of ["/scripts/ops/enforce-issue-hygiene.ts", "/infra/lambdas/hygiene/spam-guard.ts", "/governance/", "/people/", "/package.json", "/bun.lock"]) {
       expect(guardSparse).toContain(p);
     }
+    const guardRun = String(guard?.jobs?.enforce?.steps?.find((s) => typeof s.run === "string")?.run ?? "");
+    expect(guardRun).toContain("--maintainers-file governance/maintainers.yaml");
+    const PLATFORM_RUNNER_JOBS = new Set(["check-unit", "check-e2e", "queue-build", "queue-test"]);
     for (const [id, job] of Object.entries(parsed.get("ci.yml")!.jobs ?? {})) {
-      expect(job["runs-on"], `ci.yml#${id}`).toBe("ubuntu-24.04");
+      const expectedRunner = PLATFORM_RUNNER_JOBS.has(id)
+        ? "${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}"
+        : "ubuntu-24.04";
+      expect(job["runs-on"], `ci.yml#${id}`).toBe(expectedRunner);
       for (const s of job.steps ?? []) {
         if (s.uses?.startsWith("actions/cache/save@")) {
           expect(String(s.if ?? ""), `ci.yml#${id} cache save`).toContain("github.ref == 'refs/heads/main'");
@@ -802,10 +808,24 @@ describe("ci.yml: record PR routing", () => {
       for (const path of ["site/src/page.ts", "protocol/README.md", "reviews/REV-000003.md\n", "crosstest/harness/run_tvs.py", "proofs/lean/lakefile.toml", "proofs/rocq/makefile"]) {
         expect(classify([graph, path]), path).toBe("");
       }
-      // Task proposals (regular 100644 additions or updates to tasks/TASK-<6+ digits>.md, optionally alongside record additions)
-      // classify as tasks=true (never records=true, keeping ADR 5098 train scope distinct), while executable/short/mixed-code fail.
+      // Task proposals (regular 100644 ADDITIONS ONLY to tasks/TASK-<6+ digits>.md, optionally alongside record additions)
+      // classify as tasks=true (never records=true, keeping ADR 5098 train scope distinct), while modifications (M),
+      // executable/short/mixed-code fail closed to full checks (plat-15).
       expect(classify(["tasks/TASK-038015.md"])).toBe("graph=false\ntasks=true\n");
       expect(classify(["tasks/TASK-038015.md", review, graph])).toBe("graph=true\ntasks=true\n");
+      const baseWithTask = (() => {
+        git("read-tree", base);
+        git("update-index", "--add", "--cacheinfo", `100644,${original},tasks/TASK-038015.md`);
+        return git("commit-tree", git("write-tree"), "-p", base, "-m", "base-with-task");
+      })();
+      git("read-tree", baseWithTask);
+      git("update-index", "--add", "--cacheinfo", `100644,${empty},tasks/TASK-038015.md`);
+      const modifiedTaskTree = git("write-tree");
+      const modifiedTaskHead = git("commit-tree", modifiedTaskTree, "-p", baseWithTask, "-m", "modify-task");
+      git("update-ref", "HEAD", git("commit-tree", modifiedTaskTree, "-p", baseWithTask, "-p", modifiedTaskHead, "-m", "merge-modify-task"));
+      expect(route(), "modified existing task PR runs full checks").toBe("");
+      git("update-ref", "HEAD", modifiedTaskHead);
+      expect(route({ base: baseWithTask, head: modifiedTaskHead }), "modified existing task merge_group runs queue-build/queue-test").toBe("");
       expect(classify(["tasks/TASK-12.md"])).toBe("");
       expect(classify(["tasks/TASK-038015.md"], "100755")).toBe("");
       expect(classify(["tasks/TASK-038015.md", "site/src/page.ts"])).toBe("");

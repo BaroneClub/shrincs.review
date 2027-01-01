@@ -13,7 +13,8 @@ locals {
   fn          = "${var.name_prefix}-mail-forwarder"
   zip         = "${var.lambda_dist_dir}/mail-forwarder.zip"
   # Any rule in the operator's rule set may write (the rule name is not fixed here).
-  ses_rule_arns = "arn:aws:ses:${var.region}:${var.account_id}:receipt-rule-set/${var.receipt_rule_set_name}:receipt-rule/*"
+  receipt_rule_arn = "arn:aws:ses:${var.region}:${var.account_id}:receipt-rule-set/${var.receipt_rule_set_name}:receipt-rule/*"
+  ses_rule_arns    = local.receipt_rule_arn
 }
 
 check "mail_forwarder_zip_present" {
@@ -136,13 +137,33 @@ resource "aws_s3_bucket_policy" "mail" {
   }
 }
 
-# Only the name is declared; its policy and the owner's existing email subscription are left as they are.
+# Only the name is declared here; the topic policy is pinned explicitly below, and the owner's existing email subscription is left as is.
 resource "aws_sns_topic" "inbound" {
   name = var.inbound_topic_name
   lifecycle {
     prevent_destroy = true
-    ignore_changes  = [policy, kms_master_key_id, delivery_policy, display_name]
+    ignore_changes  = [kms_master_key_id, delivery_policy, display_name]
   }
+}
+
+resource "aws_sns_topic_policy" "inbound" {
+  arn = aws_sns_topic.inbound.arn
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AllowSESPublish"
+        Effect    = "Allow"
+        Principal = { Service = "ses.amazonaws.com" }
+        Action    = "sns:Publish"
+        Resource  = aws_sns_topic.inbound.arn
+        Condition = {
+          StringEquals = { "aws:SourceAccount" = var.account_id }
+          ArnLike      = { "aws:SourceArn" = local.receipt_rule_arn }
+        }
+      }
+    ]
+  })
 }
 
 # ---------------------------------------------------------------- mail-forwarder Lambda (ADR 5082)

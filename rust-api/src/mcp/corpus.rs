@@ -729,6 +729,12 @@ fn corpus_in(ctx: &Ctx, have_turn: bool, before: Option<&Before>) -> Res<Arc<Cor
     if let Some(c) = last() {
         return Ok(c);
     }
+    if cache.last.lock().is_none() {
+        crate::atlas_cache::wait_if_building(ctx, repo)?;
+        if let Some(c) = last() {
+            return Ok(c);
+        }
+    }
     let turn = if have_turn { None } else { ctx.app.try_heavy_turn("mcp-corpus") };
     if turn.is_none() && !have_turn {
         // Another heavy job has the turn. The corpus kept serves as it is meanwhile: designations that changed since, or the content an
@@ -900,7 +906,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
         (prev.atlas.clone(), prev.finding_web.clone(), prev.atlas_built_at_ms)
     } else {
         let outcomes_vec: Vec<FindingOutcome> = outcomes.values().cloned().collect();
-        let atlas = crate::atlas_cache::build_atlas(ctx, repo, BuildAtlasOptions {
+        let atlas = crate::atlas_cache::get_or_build_atlas(ctx, repo, BuildAtlasOptions {
             policy: Some(ctx.policy.clone()),
             outcomes: Some(&outcomes_vec),
             node_statuses: Some(&prev.node_statuses),
@@ -1174,7 +1180,7 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
         }
     }
     let (derived, derived_index, derived_lower_index, derived_incoming) = build_derived_entries(&base, &derived_all.graveyard);
-    let atlas = crate::atlas_cache::build_atlas(ctx, repo, BuildAtlasOptions {
+    let atlas = crate::atlas_cache::get_or_build_atlas(ctx, repo, BuildAtlasOptions {
         policy: Some(ctx.policy.clone()), outcomes: Some(&derived_all.findings), node_statuses: Some(&derived_all.nodes), follow_ups: base.follow_ups.as_ref().map(|f| f.0.as_slice()), dctx: Some(&assessment),
         assessments: Some(&derived_all.assessments), live_task_states: Some(&live_task_states), ..Default::default()
     })?;

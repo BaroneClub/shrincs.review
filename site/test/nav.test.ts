@@ -36,6 +36,19 @@ describe("profile routes", () => {
     ]);
     expect([...keys.values()]).toEqual(["example", "u2", "u3", "u4", "u5"]);
   });
+
+  it("prevents an unverified lower numeric ID from hijacking a maintainer or badge-holder profile slug (plat-07)", () => {
+    const keys = profileKeys([
+      { id: 100, login: "Rob1Ham", maintainer: false, badge: false },
+      { id: 200, login: "badged-dev", maintainer: false, badge: false },
+      { id: 5000, login: "badged-dev", maintainer: false, badge: true },
+      { id: 6456095, login: "Rob1Ham", maintainer: true, badge: false },
+    ]);
+    expect(keys.get(100)).toBe("u100");
+    expect(keys.get(6456095)).toBe("Rob1Ham");
+    expect(keys.get(200)).toBe("u200");
+    expect(keys.get(5000)).toBe("badged-dev");
+  });
 });
 
 describe("navigation table", () => {

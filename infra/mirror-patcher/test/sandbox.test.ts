@@ -123,6 +123,17 @@ describe("mirror-patcher sandbox containment", () => {
       expect(spec.args).toContain("--unshare-pid");
       expect(spec.args).toContain("--die-with-parent");
       expect(spec.args).toContain("--clearenv");
+      // /etc is mounted as an isolated tmpfs with minimal linker/TLS binds only (never --ro-bind /etc /etc; plat-17).
+      const etcTmpfsIdx = spec.args.findIndex((a, i) => a === "--tmpfs" && spec.args[i + 1] === "/etc");
+      expect(etcTmpfsIdx).toBeGreaterThan(-1);
+      const roPairs: Array<[string, string]> = [];
+      for (let i = 0; i < spec.args.length; i++) {
+        if (spec.args[i] === "--ro-bind") roPairs.push([spec.args[i + 1]!, spec.args[i + 2]!]);
+      }
+      expect(roPairs).not.toContainEqual(["/etc", "/etc"]);
+      for (const [, dst] of roPairs.filter(([, d]) => d.startsWith("/etc/"))) {
+        expect(["/etc/ld.so.cache", "/etc/alternatives", "/etc/ssl", "/etc/ca-certificates"]).toContain(dst);
+      }
       // Host HOME is not mounted at all; cargo/bin is ro-bound without exposing credentials.toml.
       const mountPoints = spec.args.flatMap((a, i) => (a === "--bind" || a === "--ro-bind" ? [spec.args[i + 2]!] : []));
       expect(mountPoints.filter((m) => m === "/" || resolve(fakeHostHome).startsWith(m))).toEqual([]);
@@ -237,6 +248,7 @@ describe("mirror-patcher sandbox containment", () => {
             'test "$HOME" != "' + (process.env.HOME ?? "") + '"',
             'python3 -c "import socket; s=socket.socket(); s.settimeout(1); s.connect((\'1.1.1.1\', 80))" 2>/dev/null && exit 99 || true',
             'touch /var/tmp/shrincs-ro-check 2>/dev/null && exit 98 || true',
+            'test ! -e /etc/passwd',
             'echo "ISOLATED_OK"',
           ].join(" && "),
           15_000,
@@ -350,7 +362,7 @@ describe("mirror-patcher sandbox containment", () => {
             pinnedPaths: [{ path: "app.py" }],
           },
         ],
-        testCommand: "rm -rf .git && true",
+        testCommand: 'mkdir -p "$CCACHE_DIR" && echo leftover > "$CCACHE_DIR/object.o" && rm -rf .git && true',
         limits: { maxFiles: 4, maxChangedLines: 20 },
         renderPrBody: () => "Clean update referencing https://github.com/shrincsnet/review-shrincs-bip/blob/main/app.py.",
         llmComplete: async () =>
@@ -363,6 +375,8 @@ describe("mirror-patcher sandbox containment", () => {
         maxAttempts: 1,
       });
       expect(res.ok).toBe(true);
+      // Even after an accepted candidate, non-reflink shared CCACHE_DIR is wiped so object cache poison cannot cross proposals (plat-17).
+      expect(existsSync(join(cacheDir, "ccache", "object.o"))).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

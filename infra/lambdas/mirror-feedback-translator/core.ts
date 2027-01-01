@@ -152,6 +152,7 @@ export async function translateMirrorFeedback(
       method: "POST",
       headers: { "Content-Type": "application/json", ...signedHeaders },
       body: bodyStr,
+      signal: AbortSignal.timeout(15_000),
     });
     if (res.status === 409) {
       // Idempotent duplicate delivery on partial SQS retry: skip without blocking remaining findings.

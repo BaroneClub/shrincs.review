@@ -234,7 +234,18 @@ fn needs_session(route: &Route) -> bool {
     matches!(route.kind, Kind::Mutation(..))
         || (route.method == "DELETE" && matches!(route.path, "/api/v1/auth/sessions/:id" | "/auth/sessions/:id"))
         || route.path.starts_with(GRAVEYARD)
-        || route.path == "/api/v1/admin/controls"
+        || route.path == "/api/v1/me"
+        || route.path.starts_with("/api/v1/me/")
+        || matches!(
+            route.path,
+            "/api/v1/admin/controls"
+                | "/api/v1/admin/questions/intake"
+                | "/api/v1/questions/precheck"
+                | "/api/v1/questions/draft"
+                | "/api/v1/questions/standing"
+                | "/api/v1/auth/sessions"
+                | "/auth/sessions"
+        )
 }
 fn is_mcp(route: &Route) -> bool {
     route.path == MCP_PATH && route.method == "POST"
@@ -285,6 +296,7 @@ pub fn front(ctx: &Ctx, call: &mut Call) -> Res {
     let authorization = c.header("authorization");
     if needs_session(call.route) {
         let a = http::attempt(auth::authenticate(ctx, authorization.as_deref(), c.header("cookie").as_deref()))?.ok_or(ApiError::bare(Category::Unauthenticated))?;
+        http::attempt(auth::check_channel_scope(&a, &c.raw.method, &c.path))?;
         if call.route.path.starts_with(GRAVEYARD) {
             if a.via_cookie && c.raw.method == "POST" {
                 http::attempt(auth::check_origin_and_csrf(ctx, &a, c.header("origin").as_deref(), c.header("x-csrf-token").as_deref()))?;
@@ -439,14 +451,24 @@ pub fn require_auth(ctx: &Ctx, c: &TaskRequest) -> Res<Auth> {
     Ok(a)
 }
 
-/// The person behind a session that may be absent (`optionalPerson`).
-pub fn optional_person(ctx: &Ctx, c: &TaskRequest) -> Res<Option<i64>> {
+/// The person behind a session that may be absent (`optionalPerson`), plus whether the session channel is `patron-bot`.
+/// `ask-only` sessions are treated as anonymous viewers on public `Lane::Caller` task-browse routes so signing into `/ask/`
+/// never breaks public task browsing in the same browser.
+pub fn optional_person_and_patron_bot(ctx: &Ctx, c: &TaskRequest) -> Res<(Option<i64>, bool)> {
     let a = auth::authenticate(ctx, c.header("authorization").as_deref(), c.header("cookie").as_deref())?;
-    let Some(a) = a.filter(|a| a.session.role != "orchestrator") else { return Ok(None) };
+    let Some(a) = a.filter(|a| a.session.role != "orchestrator" && a.session.channel != auth::ASK_ONLY_CHANNEL) else {
+        return Ok((None, false));
+    };
+    let patron_bot = a.session.channel == auth::PATRON_BOT_CHANNEL;
     if let Some(p) = person_row(ctx, a.person)? {
         sync_exception(ctx, p, "auth-sync")?;
     }
-    Ok(Some(a.person))
+    Ok((Some(a.person), patron_bot))
+}
+
+/// The person behind a session that may be absent (`optionalPerson`).
+pub fn optional_person(ctx: &Ctx, c: &TaskRequest) -> Res<Option<i64>> {
+    optional_person_and_patron_bot(ctx, c).map(|(p, _)| p)
 }
 
 // ---- limits --------------------------------------------------------------------------------------------------------

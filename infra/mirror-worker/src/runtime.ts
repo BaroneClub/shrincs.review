@@ -338,6 +338,7 @@ export function createGitHubMirrorAdapter(opts: GitHubRestAdapterOptions): Mirro
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => "");

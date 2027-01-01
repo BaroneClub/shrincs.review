@@ -23,7 +23,24 @@ const HARNESS_V: &str = "test/spec/harness.v";
 const HARNESS_V_BLOB: &str = "cecb8a1560aa7d9c049ecdffed23111f1971d756";
 
 fn repo_file(relative: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(relative);
+    let co = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let local = co.join(relative);
+    let path = if local.exists() {
+        local
+    } else if let Ok(alt) = std::env::var("SHRINCS_RULES_REPO_ROOT") && !alt.trim().is_empty() {
+        Path::new(alt.trim()).join(relative)
+    } else if let Ok(dot_git) = fs::read_to_string(co.join(".git"))
+        && let Some(gitdir) = dot_git.trim().strip_prefix("gitdir:").map(str::trim)
+        && let Some(main_co) = {
+            let p = Path::new(gitdir);
+            let p = if p.is_absolute() { p.to_path_buf() } else { co.join(p) };
+            p.parent().and_then(Path::parent).and_then(Path::parent).map(Path::to_path_buf)
+        }
+    {
+        main_co.join(relative)
+    } else {
+        local
+    };
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 

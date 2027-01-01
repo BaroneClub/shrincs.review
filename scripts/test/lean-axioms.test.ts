@@ -78,12 +78,14 @@ describe("check-lean-axioms.py", () => {
     ]);
   });
 
-  it("flags implemented_by and extern in both attribute forms", () => {
+  it("flags implemented_by, extern and csimp in both attribute forms", () => {
     const result = runCheck([
       "attribute [implemented_by f] g",
       'attribute [local extern "x"] h',
       "local attribute [scoped implemented_by k] m",
       '@[extern "symbol"] def n := 0',
+      "@[csimp] theorem eq_impl : f = g := rfl",
+      "attribute [csimp] eq_impl",
       "attribute [local instance] n",
     ].join("\n"));
     expect(result.status).toBe(1);
@@ -92,6 +94,8 @@ describe("check-lean-axioms.py", () => {
       ["extern", 2],
       ["implemented_by", 3],
       ["extern", 4],
+      ["csimp", 5],
+      ["csimp", 6],
     ]);
   });
 

@@ -15,7 +15,7 @@ Environment=CONTENT_ROOT=/opt/shrincs/current/content
 Environment=DB_PATH=/var/lib/shrincs/api.sqlite
 Environment=EXPORT_DIR=/var/lib/shrincs/export
 EnvironmentFile=/etc/shrincs/api.env
-ExecStart=/opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js export
+ExecStart=/usr/bin/flock /var/lib/shrincs/.maint.lock /opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js export
 TimeoutStartSec=600
 MemoryMax=8G
 TasksMax=256

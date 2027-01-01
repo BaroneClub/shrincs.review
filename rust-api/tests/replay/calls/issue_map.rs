@@ -12,6 +12,7 @@ fn caller(o: &Value) -> CallerFilterInput {
     let list = |k: &str| shrincs_api::util::string_array(o.get(k));
     CallerFilterInput {
         person: o.get("personId").and_then(Value::as_i64), profile: o.get("profile").cloned(), model: text(o, "model"), tools: list("tools"), tracks: list("tracks"), viewer_seed: text(o, "viewerSeed"),
+        patron_bot: false,
     }
 }
 

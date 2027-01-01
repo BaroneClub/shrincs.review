@@ -1,6 +1,6 @@
 // DynamoDB adapter for Table. Structured conditions (ports.ts `Condition`) are compiled to expressions with
 // placeholder names/values only, so attribute names never need escaping by callers.
-import { DynamoDBClient, GetItemCommand, PutItemCommand, QueryCommand, type QueryCommandOutput, ScanCommand, type ScanCommandOutput, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import { DeleteItemCommand, DynamoDBClient, GetItemCommand, PutItemCommand, QueryCommand, type QueryCommandOutput, ScanCommand, type ScanCommandOutput, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { Condition, Item, ScannableTable } from "../ports.ts";
@@ -185,6 +185,7 @@ export interface DynamoScanResult {
 export interface DynamoTableEffect {
   getEffect(table: string, key: Item): Effect.Effect<Item | undefined, DynamoDbOperationError>;
   putEffect(table: string, item: Item, cond?: Condition): Effect.Effect<boolean, DynamoDbOperationError>;
+  deleteEffect(table: string, key: Item): Effect.Effect<void, DynamoDbOperationError>;
   updateEffect(
     table: string,
     key: Item,
@@ -369,9 +370,22 @@ export function makeDynamoTableEffect(client: SdkClient = new DynamoDBClient({})
     return out;
   });
 
+  const deleteEffect = Effect.fn("DynamoTable.delete")(function* (table: string, key: Item) {
+    const Key = yield* Effect.try({
+      try: () => marshalItem(key),
+      catch: (cause) => toDynamoDbOperationError("DynamoTable.delete", table, cause, "marshal_failed"),
+    });
+    yield* sendDynamoDbCommand(
+      "DynamoTable.delete",
+      table,
+      () => client.send(new DeleteItemCommand({ TableName: table, Key })),
+    );
+  });
+
   return {
     getEffect,
     putEffect,
+    deleteEffect,
     updateEffect,
     scanEffect,
     queryEffect,
@@ -385,6 +399,7 @@ export class DynamoTable implements QueryableTable, DynamoTableEffect {
 
   readonly getEffect: DynamoTableEffect["getEffect"];
   readonly putEffect: DynamoTableEffect["putEffect"];
+  readonly deleteEffect: DynamoTableEffect["deleteEffect"];
   readonly updateEffect: DynamoTableEffect["updateEffect"];
   readonly scanEffect: DynamoTableEffect["scanEffect"];
   readonly queryEffect: DynamoTableEffect["queryEffect"];
@@ -394,6 +409,7 @@ export class DynamoTable implements QueryableTable, DynamoTableEffect {
     this.ops = makeDynamoTableEffect(client);
     this.getEffect = this.ops.getEffect;
     this.putEffect = this.ops.putEffect;
+    this.deleteEffect = this.ops.deleteEffect;
     this.updateEffect = this.ops.updateEffect;
     this.scanEffect = this.ops.scanEffect;
     this.queryEffect = this.ops.queryEffect;
@@ -406,6 +422,10 @@ export class DynamoTable implements QueryableTable, DynamoTableEffect {
 
   put(table: string, item: Item, cond?: Condition): Promise<boolean> {
     return runDynamoDbPromise(this.putEffect(table, item, cond));
+  }
+
+  delete(table: string, key: Item): Promise<void> {
+    return runDynamoDbPromise(this.deleteEffect(table, key));
   }
 
   update(table: string, key: Item, change: { set?: Item; add?: Record<string, number>; remove?: string[] }, cond?: Condition): Promise<Item | undefined> {

@@ -51,7 +51,11 @@ describe("systemd units", () => {
     for (const [k, v] of Object.entries(HARDENING)) expect(s[k], `${name} ${k}`).toEqual([v]);
     expect(s.MemoryMax?.[0]).toMatch(/^\d+[MG]$/);
     expect(s.EnvironmentFile).toContain("/etc/shrincs/api.env");
-    for (const e of s.ExecStart ?? []) expect(e).toMatch(/^(\/usr\/bin\/env LAMBDA_BASE=https:\/\/lambda\.\$\{AWS_REGION\}\.amazonaws\.com )?\/opt\/shrincs\/current\/bin\/(bun \/opt\/shrincs\/current\/app\/hostctl\.js|shrincs-api$|litestream-writer replicate )/);
+    for (const e of s.ExecStart ?? []) {
+      expect(e).toMatch(
+        /^(\/usr\/bin\/env LAMBDA_BASE=https:\/\/lambda\.\$\{AWS_REGION\}\.amazonaws\.com |\/usr\/bin\/flock \/var\/lib\/shrincs\/\.maint\.lock )?\/opt\/shrincs\/current\/bin\/(bun \/opt\/shrincs\/current\/app\/hostctl\.js|shrincs-api$|litestream-writer replicate )/,
+      );
+    }
   });
 
   it("long-running services restart; the API fetches secrets into tmpfs before start", () => {
@@ -126,9 +130,12 @@ describe("systemd units", () => {
     ]);
   });
 
-  it("snapshot and export services yield CPU and disk I/O to the API and Litestream", () => {
+  it("snapshot and export services serialize via /var/lib/shrincs/.maint.lock and yield CPU and disk I/O to the API and Litestream", () => {
     for (const n of ["shrincs-snapshot.service", "shrincs-export.service"]) {
       const s = units[n]!.unit.Service!;
+      expect(s.ExecStart?.[0], `${n} flock`).toMatch(
+        /^\/usr\/bin\/flock \/var\/lib\/shrincs\/\.maint\.lock \/opt\/shrincs\/current\/bin\/bun \/opt\/shrincs\/current\/app\/hostctl\.js (snapshot|export)$/,
+      );
       expect(s.Nice, n).toEqual(["19"]);
       expect(s.IOSchedulingClass, n).toEqual(["idle"]);
       expect(s.IOSchedulingPriority, n).toEqual(["7"]);

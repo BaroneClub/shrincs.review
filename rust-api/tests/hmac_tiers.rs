@@ -224,6 +224,7 @@ fn llm_key_strict_allowlist_and_forbid_others() {
         r#"{"type":"pr.opened","pr":10,"author":1}"#,
         r#"{"type":"runner.attestation","job_id":"j1"}"#,
         r#"{"type":"mirror.feedback","mirror":"libshrincs"}"#,
+        r#"{"type":"mirror.published","finding_id":"FND-000001"}"#,
         r#"{"type":"push","ref":"refs/heads/main"}"#,
         r#"{"type":"ledger.post","person":1,"centipoints":100}"#,
         r#"{"no_type":true}"#,
@@ -255,15 +256,22 @@ fn mirror_key_strict_allowlist_and_forbid_others() {
     assert_eq!(env.signed_call(MIRROR_KEY, "GET", "/internal/people", "m-1", "").status, 200);
     assert_eq!(env.signed_call(MIRROR_KEY, "GET", "/api/v1/leases?include_grace=1", "m-2", "").status, 200);
 
-    // Allowed POST /internal/events type: mirror.feedback.
+    // Allowed POST /internal/events types: mirror.published and mirror.feedback.
+    let pub_body = r#"{"type":"mirror.published","finding_id":"FND-000001","mirror_key":"libshrincs","mirror_repo":"shrincsnet/libshrincs","kind":"issue","github_number":7,"github_url":"https://github.com/shrincsnet/libshrincs/issues/7","pinned_commit":"1111111111111111111111111111111111111111","state":"open"}"#;
+    let pub_ev = env.signed_call(MIRROR_KEY, "POST", "/internal/events", "m-pub-1", pub_body);
+    assert_eq!(pub_ev.status, 200, "mirror.published failed: {}", String::from_utf8_lossy(&pub_ev.body));
+    assert_eq!(json_body(&pub_ev)["result"]["recorded"], true);
+    assert!(env.delivery_exists("m-pub-1"));
+
     let fb = env.signed_call(MIRROR_KEY, "POST", "/internal/events", "m-3", r#"{"type":"mirror.feedback","mirror":"libshrincs"}"#);
     assert_ne!(fb.status, 401);
     assert_ne!(fb.status, 403);
 
-    // Forbidden POST /internal/events types.
+    // Forbidden POST /internal/events types (Core & Llm events must still 403).
     for (i, ev_body) in [
         r#"{"type":"pr.merged","pr":10,"author":1}"#,
         r#"{"type":"pr.opened","pr":10,"author":1}"#,
+        r#"{"type":"push","ref":"refs/heads/main"}"#,
         r#"{"type":"auto-review.result","finding":"FND-0001"}"#,
         r#"{"type":"orchestrator.run","run":{"id":"r1"}}"#,
         r#"{"type":"runner.attestation","job_id":"j1"}"#,

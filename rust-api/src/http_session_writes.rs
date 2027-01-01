@@ -207,7 +207,7 @@ fn callback(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     let Some(token) = github::exchange_web_code(ctx, c.query("code").unwrap_or(""))? else { return fail(Category::Unauthenticated, "oauth-code-invalid") };
     let ask_intent = intent.as_deref() == Some("ask");
     let r = if ask_intent {
-        auth::sign_in_minimal(ctx, &token, "browser", &c.request_id)?
+        auth::sign_in_minimal(ctx, &token, auth::ASK_ONLY_CHANNEL, &c.request_id)?
     } else {
         let out = auth::sign_in(ctx, &token, "browser", &c.request_id, None)?;
         let person = out["person"]["id"].as_i64();
@@ -219,9 +219,12 @@ fn callback(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
         reply.append("set-cookie", format!("__Host-shrincs_session={}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=86400", text("access_token")))
             .append("set-cookie", "__Host-shrincs_oauth=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
     };
+    let with_csrf = |reply: Reply| {
+        cookies(reply).append("set-cookie", format!("__Host-shrincs_csrf={}; Path=/; Secure; SameSite=Lax; Max-Age=86400", text("csrf_token")))
+    };
     if let Some(to) = return_to {
-        return Ok(cookies(Reply::new(302, "", ""))
-            .append("set-cookie", format!("__Host-shrincs_csrf={}; Path=/; Secure; SameSite=Lax; Max-Age=86400", text("csrf_token"))).header("location", to));
+        return Ok(with_csrf(Reply::new(302, "", "")).header("location", to));
     }
-    Ok(cookies(Reply::json_reply(&json!({ "session_id": r["session_id"], "role": r["role"], "csrf_token": r["csrf_token"], "person": r["person"] }))))
+    let reply = Reply::json_reply(&json!({ "session_id": r["session_id"], "role": r["role"], "csrf_token": r["csrf_token"], "person": r["person"] }));
+    Ok(if ask_intent { with_csrf(reply) } else { cookies(reply) })
 }

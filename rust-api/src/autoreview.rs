@@ -2048,6 +2048,7 @@ const RESETTLE_PLANS: usize = 3;
 pub fn resettle_with_reader(ctx: &Ctx, request_id: &str, reader: Option<&dyn Fn() -> crate::db::Db>) -> Res<i64> {
     let Some(make_reader) = reader.filter(|_| !ctx.db.in_transaction() && !ctx.db.is_reader()) else { return resettle(ctx, request_id) };
     let mut posted = 0;
+    let mut had_error = false;
     for _ in 0..RESETTLE_PLANS {
         let plan = ctx.db.released(|| {
             let on_reader = ctx.app.ctx(make_reader());
@@ -2057,7 +2058,10 @@ pub fn resettle_with_reader(ctx: &Ctx, request_id: &str, reader: Option<&dyn Fn(
             Ok(Some((repo, plan?)))
         });
         // An error shows again, and is reported, where the writer settles.
-        let Ok(plan) = plan else { break };
+        let Ok(plan) = plan else {
+            had_error = true;
+            break;
+        };
         let Some((repo, mut plan)) = plan else { return Ok(0) };
         let done = loop {
             // An import may have replaced the content meanwhile: then the plan is not posted.
@@ -2075,6 +2079,9 @@ pub fn resettle_with_reader(ctx: &Ctx, request_id: &str, reader: Option<&dyn Fn(
             ctx.db.tx(|| refresh_all_tiers(ctx, request_id))?;
             return Ok(posted);
         }
+    }
+    if !had_error && hook(&ctx.current(), "scheduleResettle", &[request_id.into()]) {
+        return Ok(posted);
     }
     Ok(posted + resettle(&ctx.current(), request_id)?)
 }

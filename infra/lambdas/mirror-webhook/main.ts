@@ -19,12 +19,15 @@ export const OPTIONAL_ENV = ["BOT_LOGINS", "DEDUP_TABLE_NAME"] as const;
 export type MirrorWebhookEnv = Record<(typeof REQUIRED_ENV)[number], string> &
   Partial<Record<(typeof OPTIONAL_ENV)[number], string>>;
 
-const DEDUP_TTL_SECONDS = 7 * 24 * 60 * 60;
+export const DEDUP_TTL_SECONDS = 365 * 24 * 60 * 60;
 
 export interface MirrorWebhookPorts {
   secrets: SecretStore;
   queue: Queue;
-  table?: { put(table: string, item: Item, cond?: Condition): Promise<boolean> };
+  table?: {
+    put(table: string, item: Item, cond?: Condition): Promise<boolean>;
+    delete?(table: string, key: Item): Promise<void>;
+  };
   now?: () => Date;
   logger?: Logger;
 }
@@ -75,6 +78,13 @@ export function makeMirrorWebhookHandler(cfg: MirrorWebhookEnv, ports: MirrorWeb
                 );
                 return !inserted;
               },
+              ...(ports.table.delete
+                ? {
+                    unseeDelivery: async (hash: string) => {
+                      await ports.table!.delete!(dedupTable, { pk: `dedup#${hash}`, sk: "v1" });
+                    },
+                  }
+                : {}),
             }
           : {}),
         now,

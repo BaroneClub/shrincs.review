@@ -52,7 +52,7 @@ pub fn tier_allows_event(tier: InternalTier, event_type: Option<&str>) -> bool {
     match tier {
         InternalTier::Core => true,
         InternalTier::Llm => matches!(event_type, Some("auto-review.result" | "orchestrator.run")),
-        InternalTier::Mirror => matches!(event_type, Some("mirror.feedback")),
+        InternalTier::Mirror => matches!(event_type, Some("mirror.feedback" | "mirror.published")),
     }
 }
 

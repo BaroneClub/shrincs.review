@@ -2,7 +2,7 @@
 //! TypeScript SDK (1.32.2): the JSON response mode of `WebStandardStreamableHTTPServerTransport`, the request handlers of
 //! `Protocol` and `Server`, and the zod schemas of the requests with their error texts.
 //! Two tools write, both only with a bearer token: report_bug and ask_question (ADR 0041).
-use super::{corpus::corpus, tools::{LISTING, MAX_RESULT_BYTES, ToolCaller, ToolError, ToolResult, call_tool, context_pack, to_text, validate_args}};
+use super::{corpus::corpus, tools::{LISTING, MAX_RESULT_BYTES, ToolCaller, ToolError, ToolResult, call_tool, call_tool_for_channel, context_pack, to_text, validate_args}};
 use crate::checker::loader::read_content;
 use crate::{
     app::contributor_mutation, bugreport::{file_bug, preview_bug},
@@ -373,9 +373,11 @@ fn draft_question(ctx: &Ctx, args: Option<&Value>) -> ToolResult<Value> {
 }
 
 /// Who calls. Only `person` may write.
+#[derive(Default)]
 pub struct McpAuth {
     pub person: Option<i64>,
     pub ask_only: bool,
+    pub patron_bot: bool,
     pub request_id: String,
 }
 
@@ -450,6 +452,9 @@ fn call_server_tool(ctx: &Ctx, name: &str, args: Option<&Value>, auth: &McpAuth)
         if auth.ask_only {
             return Err(api_error(crate::util::ApiError::new(crate::util::Category::NotEligible, "ask-only-token-scope")).into());
         }
+        if auth.patron_bot {
+            return Err(api_error(crate::util::ApiError::new(crate::util::Category::NotEligible, "patron-bot-token-scope")).into());
+        }
         let empty = Object::new();
         let a = args.and_then(Value::as_object).unwrap_or(&empty);
         let report = match auth.person {
@@ -461,6 +466,9 @@ fn call_server_tool(ctx: &Ctx, name: &str, args: Option<&Value>, auth: &McpAuth)
             Err(Error::Api(e)) => Err(api_error(*e).into()),
             Err(e) => Err(e.into()),
         };
+    }
+    if name == "ask_question" && auth.patron_bot {
+        return Err(api_error(crate::util::ApiError::new(crate::util::Category::NotEligible, "patron-bot-token-scope")).into());
     }
     let out = match name {
         "draft_question" => draft_question(ctx, args)?,
@@ -653,7 +661,7 @@ fn handle_request(ctx: &Ctx, method: &str, params: Option<&Value>, auth: &McpAut
         _ => {
             let (name, args) = (field("name"), params.and_then(|p| p.get("arguments")));
             let caller = ToolCaller { person: auth.person, request_id: Some(auth.request_id.clone()) };
-            let text = if is_server_tool(name) { call_server_tool(ctx, name, args, auth)? } else { call_tool(ctx, name, args, &caller)? };
+            let text = if is_server_tool(name) { call_server_tool(ctx, name, args, auth)? } else { call_tool_for_channel(ctx, name, args, &caller, auth.patron_bot)? };
             json!({ "content": [{ "type": "text", "text": text }] })
         }
     })

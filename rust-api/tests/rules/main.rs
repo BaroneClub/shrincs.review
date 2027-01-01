@@ -109,10 +109,25 @@ fn copy_tree(src: &Path, dst: &Path) {
 
 /// Some hundred records of every kind out of the content, so that rules parity stays O(1) with respect to live record count.
 /// The first ones: they stay the same when records are added, so a merge of records does not change the random input.
+fn main_worktree_checkout(co: &Path) -> Option<PathBuf> {
+    let dot_git = std::fs::read_to_string(co.join(".git")).ok()?;
+    let gitdir = dot_git.trim().strip_prefix("gitdir:")?.trim();
+    let p = Path::new(gitdir);
+    let p = if p.is_absolute() { p.to_path_buf() } else { co.join(p) };
+    p.parent()?.parent()?.parent().map(Path::to_path_buf)
+}
+
 fn sample(to: &Path) {
     const EACH: usize = 200;
+    let corpus_root = std::env::var("SHRINCS_RULES_REPO_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| main_worktree_checkout(checkout()));
+    let root = corpus_root.as_deref().unwrap_or_else(|| checkout());
     for dir in ["baseline", "governance", "policy", "config"] {
         let src = checkout().join(dir);
+        let src = if src.exists() { src } else { root.join(dir) };
         if src.exists() {
             copy_tree(&src, &to.join(dir));
         }
@@ -121,7 +136,8 @@ fn sample(to: &Path) {
         "findings", "findings/coverage", "graveyard", "tasks", "leads", "reviews", "decisions", "people", "web", "graph/concepts", "graph/spec", "graph/code", "graph/implementations", "graph/questions", "explainer", "proofs",
         "crosstest/adapters", "crosstest/vectors", "campaigns",
     ] {
-        let source = checkout().join(dir);
+        let local = checkout().join(dir);
+        let source = if local.exists() { local } else { root.join(dir) };
         let Ok(entries) = std::fs::read_dir(&source) else { continue };
         let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().into_string().unwrap()).filter(|n| dir != "findings" || n.starts_with("FND-")).collect();
         names.sort();

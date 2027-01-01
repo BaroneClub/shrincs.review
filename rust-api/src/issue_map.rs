@@ -815,6 +815,7 @@ pub struct CallerFilterInput {
     pub tools: Option<Vec<String>>,
     pub tracks: Option<Vec<String>>,
     pub viewer_seed: Option<String>,
+    pub patron_bot: bool,
 }
 
 /// What the map knows of a signed-in caller.
@@ -840,6 +841,7 @@ struct CallerOverlay {
     have_tool_keys: HashSet<String>,
     has_explicit_capability: bool,
     guardrail_held: Option<IndexSet<String>>,
+    patron_bot: bool,
 }
 
 impl CallerOverlay {
@@ -866,7 +868,15 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
         let cap = has_explicit_capability.then(|| Capability {
             tools: input.tools.clone().or_else(|| sent("tools")).unwrap_or_default(), tracks: input.tracks.clone().or_else(|| sent("tracks")).unwrap_or_else(|| vec!["general".into()]),
         });
-        return Ok(CallerOverlay { known: None, model: model.map(str::to_owned), have_tool_keys: cap.as_ref().map(keys).unwrap_or_default(), cap, has_explicit_capability, guardrail_held });
+        return Ok(CallerOverlay {
+            known: None,
+            model: model.map(str::to_owned),
+            have_tool_keys: cap.as_ref().map(keys).unwrap_or_default(),
+            cap,
+            has_explicit_capability,
+            guardrail_held,
+            patron_bot: input.patron_bot,
+        });
     };
 
     let base = capability_of(&p, profile);
@@ -928,6 +938,7 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
     crate::leases::attach_prize_claim_notice(ctx, p.id, &mut standing);
     Ok(CallerOverlay {
         have_tool_keys: keys(&cap), cap: Some(cap), model: model.map(str::to_owned), has_explicit_capability, guardrail_held,
+        patron_bot: input.patron_bot,
         known: Some(KnownCaller {
             standing, pick_blocked_reason: blocked, tier_rank: tier_rank(tier), clusters: preload.clusters_of(p.id), on_probation, conflicted, preload, declined, cooldown_tasks,
             review_debt_blocks_findings, person: p,
@@ -1085,6 +1096,9 @@ fn note_capability_gap(reasons: &mut Vec<String>, override_reasons: &mut Vec<Str
 fn caller_verdict(ctx: &Ctx, item: &IndexedOpenTask, live: &LiveOverlay, caller: &CallerOverlay) -> Res<(Option<String>, bool)> {
     let id = item.row.id.as_str();
     let because = |why: &str| Ok((Some(why.to_owned()), false));
+    if caller.patron_bot && !crate::leases::is_eligible_patron_task(&item.row) {
+        return because(crate::leases::PATRON_BOT_TASK_KIND_FORBIDDEN);
+    }
     if caller.guardrail_held.as_ref().is_some_and(|h| h.contains(id)) {
         return because("guardrail-held");
     }
@@ -1113,7 +1127,7 @@ fn caller_verdict(ctx: &Ctx, item: &IndexedOpenTask, live: &LiveOverlay, caller:
     if k.cooldown_tasks.contains(id) {
         return because("same-task-pick-cooldown");
     }
-    if k.review_debt_blocks_findings && listed(ctx, "finding_producing_kinds", &item.row.kind) && !is_directed(ctx, Some(id), &item.row.kind, item.row.priority)? {
+    if !caller.patron_bot && k.review_debt_blocks_findings && listed(ctx, "finding_producing_kinds", &item.row.kind) && !is_directed(ctx, Some(id), &item.row.kind, item.row.priority)? {
         return because("review-debt");
     }
     match fast_ineligible(ctx, item, k, caller, cap)? {
@@ -1362,6 +1376,9 @@ struct Bucket<'a> {
 /// allowed by the account/cooldown/capability/independence checks of next-task (`ineligible_with_agent`). Returns None
 /// only when the answer depends on the caller's declared model and the request supplied none. Exposes no task details.
 fn has_eligible_review_for_map(ctx: &Ctx, live: &LiveOverlay, caller: &CallerOverlay) -> Res<Option<bool>> {
+    if caller.patron_bot {
+        return Ok(Some(false));
+    }
     let Some(k) = &caller.known else { return Ok(None) };
     let Some(cap) = &caller.cap else { return Ok(None) };
     if live.global_paused {
@@ -1900,6 +1917,9 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     let embargo = question_pick_embargo(ctx, &row, live.now)?;
     let state = live_state(ctx, &row.id, &row.base_state, row.slots, Some(SlotCounts { active: holders.len() as i64, fulfilled }), None)?;
     let is_review_kind = listed(ctx, "review_kinds", &row.kind);
+    if caller.patron_bot && !crate::leases::is_eligible_patron_task(&row) {
+        reasons.push(crate::leases::PATRON_BOT_TASK_KIND_FORBIDDEN.into());
+    }
     if is_review_kind {
         reasons.push("review-tasks-are-assigned-only".into());
     }
@@ -1971,7 +1991,7 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
         if counted && k.cooldown_tasks.contains(&row.id) {
             reasons.push("same-task-pick-cooldown".into());
         }
-        if is_finding_kind(ctx, &row.kind)? && !is_directed(ctx, Some(&row.id), &row.kind, row.priority)? && k.review_debt_blocks_findings {
+        if !caller.patron_bot && is_finding_kind(ctx, &row.kind)? && !is_directed(ctx, Some(&row.id), &row.kind, row.priority)? && k.review_debt_blocks_findings {
             reasons.push("review-debt".into());
         }
         if let Some(why) = ineligible(ctx, &k.person, &row, cap, k.on_probation, k.conflicted, &k.preload)? {

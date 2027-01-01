@@ -88,13 +88,14 @@ pub struct SessionOptions {
 pub fn create_session(ctx: &Ctx, person: i64, role: &str, channel: &str, opts: SessionOptions) -> Res<IssuedTokens> {
     let now = ctx.now();
     let access_token = format!("shr_at_{}", ctx.random_token(32));
-    // Device and patron-bot sessions mint/store a rotatable refresh token. Browser sessions discard the unused draw slot
+    // Device and patron-bot sessions mint/store a rotatable refresh token. Browser and ask-only cookie sessions discard the unused draw slot
     // so replay traces keep their recorded csrf_token/session_id headers intact without ever constructing or persisting a refresh token.
     let has_refresh = matches!(channel, "device" | PATRON_BOT_CHANNEL);
+    let has_csrf = matches!(channel, "browser" | ASK_ONLY_CHANNEL);
     let refresh_token = if has_refresh {
         Some(format!("shr_rt_{}", ctx.random_token(32)))
     } else {
-        if channel == "browser" {
+        if has_csrf {
             let _ = ctx.random_token(32);
         }
         None
@@ -102,7 +103,7 @@ pub fn create_session(ctx: &Ctx, person: i64, role: &str, channel: &str, opts: S
     let t = IssuedTokens {
         access_token,
         refresh_token,
-        csrf_token: (channel == "browser").then(|| ctx.random_token(24)),
+        csrf_token: has_csrf.then(|| ctx.random_token(24)),
         session_id: format!("ses_{}", ctx.random_token(12)),
         access_expires_at: iso(now + opts.ttl.unwrap_or(ACCESS_TTL)),
         refresh_expires_at: has_refresh.then(|| iso(now + REFRESH_TTL)),
@@ -170,38 +171,116 @@ pub fn check_origin_and_csrf(ctx: &Ctx, a: &Auth, origin: Option<&str>, csrf_tok
     }
 }
 
-/// Enforce least-privilege endpoint scope on `channel = "ask-only"` (`shr_ask_...`) tokens.
-/// Ask-only tokens may read self/standing/session info, draft or submit questions (HTTP or MCP), and revoke sessions,
-/// and are refused on all worker lease, submission, profile, bug-report, and admin endpoints.
+fn is_session_revoke_path(path: &str) -> bool {
+    path.strip_prefix("/api/v1/auth/sessions/")
+        .or_else(|| path.strip_prefix("/auth/sessions/"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn is_patron_lease_action_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/leases/") else { return false };
+    let Some((id, action)) = rest.split_once('/') else { return false };
+    !id.is_empty() && !id.contains('/') && matches!(action, "heartbeat" | "extend" | "notes" | "release" | "submissions")
+}
+
+fn is_patron_reservation_cancel_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/leases/reservations/") else { return false };
+    let Some((id, action)) = rest.split_once('/') else { return false };
+    !id.is_empty() && action == "cancel"
+}
+
+/// Enforce least-privilege endpoint scope on `channel = "ask-only"` (`shr_ask_...` and `?intent=ask` cookies)
+/// and `channel = "patron-bot"` (ADR 5101 constructive-only bot sessions).
 pub fn check_channel_scope(a: &Auth, method: &str, path: &str) -> Res {
-    if a.session.channel != ASK_ONLY_CHANNEL {
-        return Ok(());
-    }
-    let allowed = match method {
-        "GET" | "HEAD" => matches!(
-            path,
-            "/api/v1/me"
-                | "/api/v1/me/questions"
-                | "/api/v1/me/stored-data"
-                | "/api/v1/questions/standing"
-                | "/api/v1/auth/sessions"
-                | "/auth/sessions"
-        ),
-        "POST" => matches!(
-            path,
-            "/api/v1/questions"
-                | "/api/v1/questions/batch"
-                | "/api/v1/questions/draft"
-                | "/api/v1/questions/precheck"
-                | "/api/v1/mcp"
-        ),
-        "DELETE" => path.starts_with("/api/v1/auth/sessions/") || path.starts_with("/auth/sessions/"),
-        _ => false,
-    };
-    if allowed {
-        Ok(())
-    } else {
-        fail(Category::NotEligible, "ask-only-token-scope")
+    match a.session.channel.as_str() {
+        ASK_ONLY_CHANNEL => {
+            let allowed = match method {
+                "GET" | "HEAD" => matches!(
+                    path,
+                    "/api/v1/me"
+                        | "/api/v1/me/questions"
+                        | "/api/v1/me/stored-data"
+                        | "/api/v1/questions/standing"
+                        | "/api/v1/auth/sessions"
+                        | "/auth/sessions"
+                ),
+                "POST" => matches!(
+                    path,
+                    "/api/v1/questions"
+                        | "/api/v1/questions/batch"
+                        | "/api/v1/questions/draft"
+                        | "/api/v1/questions/precheck"
+                        | "/api/v1/questions/verify-contributor"
+                        | "/api/v1/questions/redeem-invite"
+                        | "/api/v1/auth/ask-tokens"
+                        | "/api/v1/me/ask-tokens"
+                        | "/api/v1/mcp"
+                ),
+                "DELETE" => is_session_revoke_path(path),
+                _ => false,
+            };
+            if allowed {
+                Ok(())
+            } else {
+                fail(Category::NotEligible, "ask-only-token-scope")
+            }
+        }
+        PATRON_BOT_CHANNEL => {
+            let allowed = match method {
+                "GET" | "HEAD" => {
+                    matches!(
+                        path,
+                        "/api/v1/me"
+                            | "/api/v1/me/attention"
+                            | "/api/v1/me/ledger"
+                            | "/api/v1/me/stored-data"
+                            | "/api/v1/leases"
+                            | "/api/v1/tasks"
+                            | "/api/v1/auth/sessions"
+                            | "/auth/sessions"
+                            | "/api/v1/status"
+                            | "/api/v1/status/live"
+                            | "/api/v1/queue"
+                            | "/api/v1/designations"
+                            | "/api/v1/guardrails"
+                            | "/api/v1/board"
+                            | "/api/v1/leaderboards"
+                            | "/api/v1/snapshot"
+                            | "/api/v1/snapshot/site"
+                            | "/api/v1/audit"
+                            | "/api/v1/audit/verify"
+                            | "/api/v1/patrons"
+                    ) || path.starts_with("/api/v1/leases/")
+                        || path.starts_with("/api/v1/tasks/")
+                        || path.starts_with("/api/v1/protocol/")
+                        || path.starts_with("/api/v1/designations/")
+                        || path.starts_with("/api/v1/leaderboards/")
+                        || path.starts_with("/api/v1/patrons/")
+                }
+                "POST" => {
+                    matches!(
+                        path,
+                        "/api/v1/leases/next"
+                            | "/api/v1/leases/claim"
+                            | "/api/v1/leases/reserve"
+                            | "/api/v1/leases/confirm"
+                            | "/api/v1/ids/reserve"
+                            | "/api/v1/mcp"
+                            | "/api/v1/auth/refresh"
+                            | "/auth/refresh"
+                    ) || is_patron_lease_action_path(path)
+                        || is_patron_reservation_cancel_path(path)
+                }
+                "DELETE" => is_session_revoke_path(path),
+                _ => false,
+            };
+            if allowed {
+                Ok(())
+            } else {
+                fail(Category::NotEligible, "patron-bot-token-scope")
+            }
+        }
+        _ => Ok(()),
     }
 }
 

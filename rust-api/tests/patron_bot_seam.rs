@@ -553,3 +553,225 @@ fn patron_bot_id_reservation_blocks_rev_and_dec_and_allows_fnd_and_grv() {
         assert!(body["ids"][0].as_str().unwrap().starts_with(&format!("{prefix}-")), "{prefix}: {body}");
     }
 }
+
+#[test]
+fn patron_bot_excludes_reproduce_statement_check_misalignment_sourcing_and_synthesis_and_enforces_route_and_mcp_scope() {
+    let exceptions = r#"exceptions:
+  - id: 290510501
+    login: "shrincs-patron-bot[bot]"
+    tier: T3
+    reason: "ADR 5101 patron swarm bot capacity"
+    issue: 102482
+    granted_by: "Rob1Ham"
+    granted_at: "2026-12-01"
+    expires: "2027-12-01"
+"#;
+    let h = Harness::with_exceptions(exceptions);
+    let minted = h
+        .ctl(&[
+            "patron-bot",
+            "mint-session",
+            "--id",
+            "290510501",
+            "--login",
+            "shrincs-patron-bot[bot]",
+            "--reason",
+            "Test 5 full anti-quorum and route scope seam",
+        ])
+        .unwrap();
+    let tok = minted["access_token"].as_str().unwrap().to_owned();
+    let patron = Who::Token(tok.clone());
+
+    // Retire pre-seeded open fixture tasks so we control the exact candidate pool for `/leases/next` and `/leases/claim`.
+    Db::hold(&h.db).run("UPDATE tasks SET base_state = 'done'", []).unwrap();
+
+    // Seed review-producing kinds (`reproduce`, `statement-check`) AND `lead-research` synthetic quorum/sourcing/synthesis tasks.
+    h.insert_open_task("TASK-950001", "reproduce", "general", 90, 0, None, None);
+    h.insert_open_task("TASK-950002", "statement-check", "general", 90, 0, None, None);
+    h.insert_open_task("TASK-950003", "lead-research", "general", 99, 1, Some("MIS-000777#misalignment"), None);
+    h.insert_open_task("TASK-950004", "lead-research", "general", 98, 1, Some("SPC-state#sourcing"), None);
+    h.insert_open_task("TASK-950005", "lead-research", "general", 97, 1, Some("IMN-000001#focus-synthesis"), None);
+
+    // 1. Every one of these 5 tasks must be refused on `/leases/claim` and `/leases/reserve` with `patron-bot-task-kind-forbidden`,
+    //    and marked unclaimable in `GET /api/v1/tasks/:id/claimability`.
+    for tid in ["TASK-950001", "TASK-950002", "TASK-950003", "TASK-950004", "TASK-950005"] {
+        let (c_st, c_body) = h.ask(
+            &patron,
+            "POST",
+            "/api/v1/leases/claim",
+            json!({ "task": tid, "agent": agent(), "profile": full_profile() }),
+        );
+        assert_eq!(c_st, 403, "claim {tid}: {c_body}");
+        assert_eq!(c_body["reason"], PATRON_BOT_TASK_KIND_FORBIDDEN, "claim {tid}: {c_body}");
+
+        let (r_st, r_body) = h.ask(
+            &patron,
+            "POST",
+            "/api/v1/leases/reserve",
+            json!({ "task": tid, "agent": agent(), "profile": full_profile() }),
+        );
+        assert_eq!(r_st, 403, "reserve {tid}: {r_body}");
+        assert_eq!(r_body["reason"], PATRON_BOT_TASK_KIND_FORBIDDEN, "reserve {tid}: {r_body}");
+
+        let (p_st, p_body) = h.ask(&patron, "GET", &format!("/api/v1/tasks/{tid}/claimability"), Value::Null);
+        assert_eq!(p_st, 200, "claimability {tid}: {p_body}");
+        assert_eq!(p_body["claimable"], false, "claimability {tid}: {p_body}");
+        assert!(
+            p_body["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == PATRON_BOT_TASK_KIND_FORBIDDEN),
+            "claimability {tid} missing forbidden reason: {p_body}"
+        );
+    }
+
+    // 2. With only `reproduce`, `statement-check`, `#misalignment`, `#sourcing`, and `#focus-synthesis` open,
+    //    `/leases/next` MUST refuse with 404 `no-work` (`patron-bot-task-kind-forbidden`), NEVER assigning any of them!
+    let (next_st, next_body) = h.ask(
+        &patron,
+        "POST",
+        "/api/v1/leases/next",
+        json!({ "agent": agent(), "profile": full_profile() }),
+    );
+    assert_eq!(next_st, 404, "{next_body}");
+    assert_eq!(next_body["error"], "no-work", "{next_body}");
+    assert!(
+        next_body["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains(PATRON_BOT_TASK_KIND_FORBIDDEN),
+        "{next_body}"
+    );
+
+    // 3. Seed all 6 constructive task kinds and verify `patron-bot` can claim a constructive `proof-new` task,
+    //    heartbeat/notes/release it, list `/me` and `/auth/sessions`, and refresh via `/api/v1/auth/refresh`.
+    h.insert_open_task("TASK-950010", "proof-new", "formal-methods", 50, 0, None, None);
+    let (ok_st, ok_pkt) = h.ask(
+        &patron,
+        "POST",
+        "/api/v1/leases/claim",
+        json!({ "task": "TASK-950010", "agent": agent(), "profile": full_profile() }),
+    );
+    assert_eq!(ok_st, 200, "{ok_pkt}");
+    let lease_id = ok_pkt["lease"]["id"].as_str().unwrap().to_owned();
+
+    assert_eq!(h.ask(&patron, "GET", "/api/v1/me", Value::Null).0, 200);
+    assert_eq!(h.ask(&patron, "GET", "/api/v1/leases?mine=1", Value::Null).0, 200);
+    assert_eq!(h.ask(&patron, "GET", &format!("/api/v1/leases/{lease_id}"), Value::Null).0, 200);
+    assert_eq!(h.ask(&patron, "GET", "/api/v1/tasks?limit=5", Value::Null).0, 200);
+    assert_eq!(h.ask(&patron, "GET", "/api/v1/auth/sessions", Value::Null).0, 200);
+    assert_eq!(h.ask(&patron, "GET", "/auth/sessions", Value::Null).0, 200);
+    assert_eq!(h.ask(&patron, "POST", &format!("/api/v1/leases/{lease_id}/heartbeat"), json!({})).0, 200);
+    assert_eq!(
+        h.ask(
+            &patron,
+            "POST",
+            &format!("/api/v1/leases/{lease_id}/notes"),
+            json!({ "type": "progress", "text": "Constructive proof progress note" }),
+        )
+        .0,
+        200
+    );
+
+    // 4. Least-privilege route allowlist refusals (`403 not-eligible: patron-bot-token-scope`).
+    for (method, path, payload) in [
+        ("POST", format!("/api/v1/leases/{lease_id}/sourcing-done"), json!({})),
+        ("POST", "/api/v1/misalignments/MIS-000777/verify".to_owned(), json!({ "verdict": "confirmed" })),
+        ("POST", "/api/v1/questions".to_owned(), json!({ "title": "t", "question": "q?" })),
+        ("POST", "/api/v1/questions/batch".to_owned(), json!({ "questions": [] })),
+        ("POST", "/api/v1/questions/draft".to_owned(), json!({ "text": "q?" })),
+        ("POST", "/api/v1/questions/precheck".to_owned(), json!({ "text": "q?" })),
+        ("GET", "/api/v1/questions/standing".to_owned(), Value::Null),
+        ("GET", "/api/v1/me/questions".to_owned(), Value::Null),
+        ("POST", "/api/v1/auth/ask-tokens".to_owned(), json!({})),
+        ("POST", "/api/v1/auth/recheck-tier".to_owned(), json!({})),
+        ("POST", "/api/v1/reports/bug".to_owned(), json!({})),
+        ("POST", "/api/v1/reports/prior-work".to_owned(), json!({})),
+        ("POST", "/api/v1/reports/content-concern".to_owned(), json!({})),
+        ("GET", "/api/v1/missions/graveyard/status".to_owned(), Value::Null),
+        ("POST", "/api/v1/missions/graveyard/claim".to_owned(), json!({})),
+        ("GET", "/api/v1/admin/controls".to_owned(), Value::Null),
+        ("GET", "/api/v1/admin/questions/intake".to_owned(), Value::Null),
+        ("POST", "/api/v1/admin/control".to_owned(), json!({ "action": "pause", "target": "global", "reason": "no" })),
+    ] {
+        let (st, body) = h.ask(&patron, method, &path, payload);
+        assert_eq!(st, 403, "{method} {path} expected 403, got {st}: {body}");
+        assert_eq!(body["error"], "not-eligible", "{method} {path}: {body}");
+        assert_eq!(body["reason"], "patron-bot-token-scope", "{method} {path}: {body}");
+    }
+
+    // Release the constructive lease cleanly.
+    assert_eq!(
+        h.ask(
+            &patron,
+            "POST",
+            &format!("/api/v1/leases/{lease_id}/release"),
+            json!({ "reason": "other" }),
+        )
+        .0,
+        200
+    );
+
+    // 5. MCP allowlist: corpus read & `validate_draft` and `check_task_claim` work, while `ask_question` & `report_bug` are refused.
+    let mcp_call = |tool: &str, arguments: Value| -> Value {
+        let raw = RawRequest {
+            method: "POST".into(),
+            path: "/api/v1/mcp".into(),
+            query: String::new(),
+            headers: vec![
+                ("x-forwarded-for".into(), "10.9.99.1".into()),
+                ("content-type".into(), "application/json".into()),
+                ("accept".into(), "application/json, text/event-stream".into()),
+                ("authorization".into(), format!("Bearer {tok}")),
+            ],
+            body: json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            })
+            .to_string()
+            .into_bytes(),
+        };
+        let (_, v) = answer(&h.app.run(h.app.route("POST", "/api/v1/mcp"), raw, Db::hold(&h.db)));
+        v
+    };
+
+    let st_mcp = mcp_call("status", json!({}));
+    assert!(st_mcp["result"]["content"][0]["text"].is_string(), "{st_mcp}");
+
+    let vd_mcp = mcp_call("validate_draft", json!({ "path": "leads/LEAD-000999.md", "content": "---\nid: LEAD-000999\n---\n" }));
+    assert!(vd_mcp["result"]["content"][0]["text"].is_string(), "{vd_mcp}");
+
+    let claim_mis_mcp = mcp_call("check_task_claim", json!({ "task_id": "TASK-950003" }));
+    let claim_mis_json: Value = serde_json::from_str(claim_mis_mcp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(claim_mis_json["claimable"], false, "{claim_mis_json}");
+    assert!(
+        claim_mis_json["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == PATRON_BOT_TASK_KIND_FORBIDDEN),
+        "{claim_mis_json}"
+    );
+
+    let ask_mcp = mcp_call("ask_question", json!({ "title": "Valid title here", "question": "Does counter check hold?" }));
+    assert_eq!(ask_mcp["error"]["code"], -32000, "{ask_mcp}");
+    assert!(ask_mcp["error"]["message"].as_str().unwrap_or("").contains("patron-bot-token-scope"), "{ask_mcp}");
+
+    let bug_mcp = mcp_call("report_bug", json!({ "title": "Bug", "summary": "Test" }));
+    assert_eq!(bug_mcp["error"]["code"], -32000, "{bug_mcp}");
+    assert!(bug_mcp["error"]["message"].as_str().unwrap_or("").contains("patron-bot-token-scope"), "{bug_mcp}");
+
+    // 6. Refresh works (even when Authorization bearer is also sent) and revoking session via DELETE /auth/sessions/:id works.
+    let (ref_st, ref_body) = h.ask(
+        &patron,
+        "POST",
+        "/api/v1/auth/refresh",
+        json!({ "refresh_token": minted["refresh_token"] }),
+    );
+    assert_eq!(ref_st, 200, "{ref_body}");
+    let rotated = Who::Token(ref_body["access_token"].as_str().unwrap().to_owned());
+    assert_eq!(h.ask(&rotated, "DELETE", "/auth/sessions/current", json!({})).0, 200);
+}

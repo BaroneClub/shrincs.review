@@ -64,7 +64,7 @@ ATTR_CMD_START_RE = re.compile(
     re.MULTILINE,
 )
 UNSAFE_ATTR_TOKEN_RE = re.compile(
-    r"(?<![\w'])(implemented_by|extern)(?![\w'])"
+    r"(?<![\w'])(implemented_by|extern|csimp)(?![\w'])"
 )
 VALID_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*$")
 VIOLATION_LINE_RE = re.compile(r"^SHRINCS_VIOLATION\s+([A-Za-z0-9_-]+)\s+(.*)$", re.MULTILINE)
@@ -330,53 +330,111 @@ def scan_file(path: Path) -> list[dict]:
     return violations
 
 
-def _walk_lean_targets(targets: list[str]) -> tuple[list[Path], list[dict]]:
-    """Collect `.lean` files via explicit `os.walk(..., followlinks=False)` and fail closed on any symlink."""
-    files: list[Path] = []
-    symlink_violations: list[dict] = []
-    seen_symlinks: set[str] = set()
+def check_lakefiles(lean_dir: Path) -> list[dict]:
+    """Allow declarative `lakefile.toml` only; reject `lakefile.lean` so `lake` never executes arbitrary Lean IO code."""
+    violations: list[dict] = []
+    seen: set[tuple[str, str]] = set()
 
-    def record_symlink(p: Path, detail: str) -> None:
-        key = str(p)
-        if key not in seen_symlinks:
-            seen_symlinks.add(key)
-            symlink_violations.append({
-                "file": key,
+    def add(path: Path, kind: str, detail: str) -> None:
+        key = (str(path), kind)
+        if key not in seen:
+            seen.add(key)
+            violations.append({"file": str(path), "line": 0, "kind": kind, "detail": detail})
+
+    if lean_dir.is_symlink():
+        add(lean_dir, "symlink-rejected", "lean-dir must not be a symlink")
+        return violations
+    if not lean_dir.is_dir():
+        return violations
+
+    for dirpath, dirnames, filenames in os.walk(lean_dir, topdown=True, followlinks=False):
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if dname == ".lake":
+                continue
+            dp = Path(dirpath) / dname
+            if dp.is_symlink():
+                add(dp, "symlink-rejected", "directory symlink inside Lean tree")
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            fp = Path(dirpath) / fname
+            if fname == "lakefile.lean":
+                if fp.is_symlink():
+                    add(fp, "symlink-rejected", "file symlink inside Lean tree")
+                add(fp, "unsafe-lakefile-lean", "lakefile.lean is forbidden; use declarative lakefile.toml only")
+            elif fname.startswith("lakefile") and fp.is_symlink():
+                add(fp, "symlink-rejected", "lakefile must not be a symlink")
+    return violations
+
+
+def _walk_lean_targets(targets: list[str]) -> tuple[list[Path], list[dict]]:
+    """Collect `.lean` files via explicit `os.walk(..., followlinks=False)` and fail closed on any symlink or `lakefile.lean`."""
+    files: list[Path] = []
+    walk_violations: list[dict] = []
+    seen_violations: set[tuple[str, str]] = set()
+
+    def record_violation(p: Path, kind: str, detail: str) -> None:
+        key = (str(p), kind)
+        if key not in seen_violations:
+            seen_violations.add(key)
+            walk_violations.append({
+                "file": str(p),
                 "line": 0,
-                "kind": "symlink-rejected",
+                "kind": kind,
                 "detail": detail,
             })
 
     for t in targets:
         p = Path(t)
         if p.is_symlink():
-            record_symlink(p, "target path is a symlink")
+            record_violation(p, "symlink-rejected", "target path is a symlink")
+            if p.name == "lakefile.lean":
+                record_violation(p, "unsafe-lakefile-lean", "lakefile.lean is forbidden; use declarative lakefile.toml only")
             continue
         if p.is_file():
-            if p.suffix == ".lean":
+            if p.name == "lakefile.lean":
+                record_violation(p, "unsafe-lakefile-lean", "lakefile.lean is forbidden; use declarative lakefile.toml only")
+            elif p.suffix == ".lean":
                 files.append(p)
             continue
         if p.is_dir():
             for dirpath, dirnames, filenames in os.walk(p, topdown=True, followlinks=False):
                 kept_dirs: list[str] = []
                 for dname in sorted(dirnames):
+                    if dname == ".lake":
+                        continue
                     dp = Path(dirpath) / dname
                     if dp.is_symlink():
-                        record_symlink(dp, "directory symlink inside Lean tree")
+                        record_violation(dp, "symlink-rejected", "directory symlink inside Lean tree")
                     else:
                         kept_dirs.append(dname)
                 dirnames[:] = kept_dirs
                 for fname in sorted(filenames):
                     fp = Path(dirpath) / fname
                     if fp.is_symlink():
-                        record_symlink(fp, "file symlink inside Lean tree")
+                        record_violation(fp, "symlink-rejected", "file symlink inside Lean tree")
+                        if fname == "lakefile.lean":
+                            record_violation(
+                                fp,
+                                "unsafe-lakefile-lean",
+                                "lakefile.lean is forbidden; use declarative lakefile.toml only",
+                            )
+                    elif fname == "lakefile.lean":
+                        record_violation(
+                            fp,
+                            "unsafe-lakefile-lean",
+                            "lakefile.lean is forbidden; use declarative lakefile.toml only",
+                        )
                     elif fp.suffix == ".lean":
                         files.append(fp)
-    return sorted(set(files)), symlink_violations
+    return sorted(set(files)), walk_violations
 
 
 def collect_lean_files(targets: list[str]) -> list[Path]:
-    files, symlink_violations = _walk_lean_targets(targets)
+    files, walk_violations = _walk_lean_targets(targets)
+    symlink_violations = [v for v in walk_violations if v["kind"] == "symlink-rejected"]
     if symlink_violations:
         raise SymlinkError(symlink_violations)
     return files
@@ -440,6 +498,9 @@ def build_lean_audit_snippet(mod: str, project_modules: list[str] | None = None)
         "          if Lean.isExtern env name then",
         '            IO.println s!"SHRINCS_VIOLATION extern-decl {name}"',
         "            failed := true",
+        "          if Lean.Compiler.hasCSimpAttribute env name || (Lean.Compiler.CSimp.ext.getState env).map.contains name then",
+        '            IO.println s!"SHRINCS_VIOLATION csimp-attr {name}"',
+        "            failed := true",
         "          let axioms ← Lean.collectAxioms name",
         "          let bad := axioms.filter fun a => !allowed.contains a",
         "          if !bad.isEmpty then",
@@ -462,6 +523,16 @@ def run_lean_axiom_print(lean_dir: Path, files: list[Path]) -> list[dict]:
             "line": 0,
             "kind": "symlink-rejected",
             "detail": "lean-dir must not be a symlink",
+        }]
+    lakefile_violations = check_lakefiles(lean_dir)
+    if lakefile_violations:
+        return lakefile_violations
+    if not files:
+        return [{
+            "file": str(lean_dir),
+            "line": 0,
+            "kind": "empty-proof-tree",
+            "detail": "no .lean files found to audit",
         }]
     if not shutil.which("lake"):
         return [{"file": str(lean_dir), "line": 0, "kind": "toolchain-missing", "detail": "`lake` not found on PATH"}]
@@ -528,12 +599,21 @@ def run_lean_axiom_print(lean_dir: Path, files: list[Path]) -> list[dict]:
                 "detail": f"lake env lean exited {proc.returncode}: {output.strip()[:200]}",
             })
             continue
-        if not AUDIT_OK_RE.search(output):
+        ok_match = AUDIT_OK_RE.search(output)
+        if not ok_match:
             violations.append({
                 "file": str(f),
                 "line": 0,
                 "kind": "lean-check-failed",
                 "detail": f"lake env lean did not emit SHRINCS_AUDIT_OK sentinel: {output.strip()[:200]}",
+            })
+            continue
+        if int(ok_match.group(1)) == 0:
+            violations.append({
+                "file": str(f),
+                "line": 0,
+                "kind": "no-constants-checked",
+                "detail": "lake env lean reported checked=0 constants",
             })
             continue
     return violations
@@ -546,11 +626,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-lean", action="store_true", help="Also run offline `lake env lean` full module axiom audit")
     args = ap.parse_args(argv)
 
+    lean_dir = Path(args.lean_dir)
     files, violations = _walk_lean_targets(args.targets)
+    existing_keys = {(v["file"], v["kind"]) for v in violations}
+    for lv in check_lakefiles(lean_dir):
+        if (lv["file"], lv["kind"]) not in existing_keys:
+            existing_keys.add((lv["file"], lv["kind"]))
+            violations.append(lv)
     for f in files:
         violations.extend(scan_file(f))
-    if args.run_lean and files:
-        violations.extend(run_lean_axiom_print(Path(args.lean_dir), files))
+    if args.run_lean:
+        has_lakefile_block = any(v["kind"] in ("unsafe-lakefile-lean", "symlink-rejected") for v in violations)
+        if not has_lakefile_block:
+            for dv in run_lean_axiom_print(lean_dir, files):
+                if (dv["file"], dv["kind"]) not in existing_keys:
+                    existing_keys.add((dv["file"], dv["kind"]))
+                    violations.append(dv)
+        elif not files:
+            violations.append({
+                "file": str(lean_dir),
+                "line": 0,
+                "kind": "empty-proof-tree",
+                "detail": "no .lean files found to audit",
+            })
 
     summary = {
         "schema": "shrincs-lean-axioms/1",

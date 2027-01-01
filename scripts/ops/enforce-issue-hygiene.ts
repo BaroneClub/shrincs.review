@@ -34,6 +34,7 @@ export interface EnforceArgs {
   blockOrg: boolean;
   knownContributors?: string;
   peopleDir: string;
+  maintainersFile?: string;
   maxWrites: number;
   guidanceReplies: boolean;
   skipPrComments: boolean;
@@ -149,6 +150,9 @@ export function parseArgs(argv: readonly string[], env: Record<string, string | 
       case "--people-dir":
         out.peopleDir = val();
         break;
+      case "--maintainers-file":
+        out.maintainersFile = val();
+        break;
       case "--max-writes":
         out.maxWrites = posInt("--max-writes");
         break;
@@ -169,36 +173,63 @@ export function parseArgs(argv: readonly string[], env: Record<string, string | 
   return out;
 }
 
+/** Extract strictly the YAML front-matter block (`---` at byte 0 through closing `---`), never the Markdown body. */
+function extractYamlFrontMatterBlock(text: string): string | null {
+  const clean = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const open = /^---[ \t]*\r?\n/.exec(clean);
+  if (!open) return null;
+  const rest = clean.slice(open[0].length);
+  const close = /^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/m.exec(rest);
+  if (!close) return null;
+  return rest.slice(0, close.index);
+}
+
+/** Extract a top-level `login:` value from a YAML block without trusting nested or Markdown body lines. */
+function extractYamlTopLevelLogin(yamlBlock: string): string | null {
+  for (const rawLine of yamlBlock.split(/\r?\n/)) {
+    const m = /^login[ \t]*:[ \t]*(?:"([A-Za-z0-9-]+)"|'([A-Za-z0-9-]+)'|([A-Za-z0-9-]+))[ \t]*(?:#.*)?$/.exec(rawLine);
+    if (m) return m[1] ?? m[2] ?? m[3] ?? null;
+  }
+  return null;
+}
+
+/** Parse `login` entries under the top-level `maintainers:` sequence in `governance/maintainers.yaml` (zero npm deps). */
+function parseMaintainersYamlLogins(text: string): string[] {
+  const logins: string[] = [];
+  let inMaintainers = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (/^[A-Za-z0-9_-]+[ \t]*:/.test(rawLine)) {
+      inMaintainers = /^maintainers[ \t]*:[ \t]*(?:#.*)?$/.test(rawLine);
+      continue;
+    }
+    if (!inMaintainers) continue;
+    const m = /^[ \t]+(?:-[ \t]+)?login[ \t]*:[ \t]*(?:"([A-Za-z0-9-]+)"|'([A-Za-z0-9-]+)'|([A-Za-z0-9-]+))[ \t]*(?:#.*)?$/.exec(
+      rawLine,
+    );
+    const login = m?.[1] ?? m?.[2] ?? m?.[3];
+    if (login) logins.push(login);
+  }
+  return logins;
+}
+
 /**
- * Loads earned-trust contributor logins from `people/` (if populated with contributor records) and/or
- * `--known-contributors` (a file path or comma-separated list of logins).
+ * Loads known contributor logins from `people/` (login presence only — NEVER trusting self-authored `people/*` files
+ * for `maintainer`, `tier`, or `mergedCount`), `--known-contributors`, and CODEOWNERS-protected `maintainersFile`
+ * (`governance/maintainers.yaml`).
  */
 export function loadKnownContributors(opts: {
   peopleDir?: string;
   knownContributors?: string;
+  maintainersFile?: string;
 }): Map<string, SpamGuardPerson> {
   const out = new Map<string, SpamGuardPerson>();
 
-  const addLogin = (login: string, person: SpamGuardPerson) => {
+  const normalizeKey = (login: string): string | null => {
     const k = login.trim().toLowerCase();
-    if (/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(k)) {
-      out.set(k, person);
-    }
+    return /^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(k) ? k : null;
   };
-
-  if (opts.knownContributors) {
-    const spec = opts.knownContributors.trim();
-    if (spec && existsSync(spec) && statSync(spec).isFile()) {
-      for (const line of readFileSync(spec, "utf8").split(/\r?\n/)) {
-        const clean = line.replace(/#.*$/, "").trim();
-        if (clean) addLogin(clean, { mergedCount: 1 });
-      }
-    } else if (spec) {
-      for (const part of spec.split(/[\s,]+/)) {
-        if (part.trim()) addLogin(part, { mergedCount: 1 });
-      }
-    }
-  }
 
   if (opts.peopleDir && existsSync(opts.peopleDir) && statSync(opts.peopleDir).isDirectory()) {
     for (const entry of readdirSync(opts.peopleDir)) {
@@ -209,30 +240,56 @@ export function loadKnownContributors(opts: {
       if (![".md", ".yaml", ".yml", ".json"].includes(ext)) continue;
       try {
         const text = readFileSync(full, "utf8");
+        let login: string | null = null;
         if (ext === ".json") {
           const parsed = JSON.parse(text) as Record<string, unknown>;
-          const login = typeof parsed.login === "string" ? parsed.login : typeof parsed.github === "string" ? parsed.github : "";
-          if (login) {
-            addLogin(login, {
-              tier: typeof parsed.tier === "string" ? parsed.tier : undefined,
-              maintainer: parsed.maintainer === true,
-              mergedCount: typeof parsed.mergedCount === "number" ? parsed.mergedCount : typeof parsed.merged_count === "number" ? parsed.merged_count : undefined,
-            });
-          }
+          if (typeof parsed.login === "string") login = parsed.login;
+        } else if (ext === ".md") {
+          const fm = extractYamlFrontMatterBlock(text);
+          if (fm !== null) login = extractYamlTopLevelLogin(fm);
         } else {
-          const loginMatch = /^(?:login|github|handle)\s*:\s*["']?([A-Za-z0-9-]+)["']?/im.exec(text);
-          if (!loginMatch) continue;
-          const tierMatch = /^tier\s*:\s*["']?(T[0-5])["']?/im.exec(text);
-          const mergedMatch = /^(?:merged_count|mergedCount|accepted_outputs)\s*:\s*(\d+)/im.exec(text);
-          const maintainerMatch = /^maintainer\s*:\s*true\b/im.exec(text);
-          addLogin(loginMatch[1]!, {
-            tier: tierMatch?.[1],
-            maintainer: Boolean(maintainerMatch),
-            mergedCount: mergedMatch ? Number(mergedMatch[1]) : undefined,
-          });
+          const block = text.startsWith("---") ? (extractYamlFrontMatterBlock(text) ?? "") : text;
+          login = extractYamlTopLevelLogin(block);
+        }
+        const key = login ? normalizeKey(login) : null;
+        if (key && !out.has(key)) {
+          // Never trust `people/*` for `maintainer`, `tier`, or `mergedCount`.
+          out.set(key, {});
         }
       } catch {
         // Ignore malformed optional people files; fail closed to untrusted.
+      }
+    }
+  }
+
+  if (opts.knownContributors) {
+    const addEarned = (login: string) => {
+      const key = normalizeKey(login);
+      if (!key) return;
+      const prev = out.get(key) ?? {};
+      out.set(key, { ...prev, mergedCount: Math.max(1, prev.mergedCount ?? 0) });
+    };
+    const spec = opts.knownContributors.trim();
+    if (spec && existsSync(spec) && statSync(spec).isFile()) {
+      for (const line of readFileSync(spec, "utf8").split(/\r?\n/)) {
+        const clean = line.replace(/#.*$/, "").trim();
+        if (clean) addEarned(clean);
+      }
+    } else if (spec) {
+      for (const part of spec.split(/[\s,]+/)) {
+        if (part.trim()) addEarned(part);
+      }
+    }
+  }
+
+  if (opts.maintainersFile) {
+    const mf = opts.maintainersFile.trim();
+    if (mf && existsSync(mf) && statSync(mf).isFile()) {
+      for (const login of parseMaintainersYamlLogins(readFileSync(mf, "utf8"))) {
+        const key = normalizeKey(login);
+        if (!key) continue;
+        const prev = out.get(key) ?? {};
+        out.set(key, { ...prev, maintainer: true });
       }
     }
   }
@@ -271,7 +328,18 @@ export async function runEnforceIssueHygiene(args: EnforceArgs, deps: EnforceDep
   const nowMs = deps.now ?? Date.now;
   const sinceIso = new Date(nowMs() - args.sinceMinutes * 60_000).toISOString();
   const extraBlockedDomains = deps.extraBlockedDomains ?? parseExtraBlockedDomains(process.env.SPAM_GUARD_EXTRA_DOMAINS);
-  const knownPeople = loadKnownContributors({ peopleDir: args.peopleDir, knownContributors: args.knownContributors });
+  const contributorRoster = loadKnownContributors({
+    peopleDir: args.peopleDir,
+    knownContributors: args.knownContributors,
+  });
+  const hasContributorRoster = contributorRoster.size > 0;
+  const knownPeople = args.maintainersFile
+    ? loadKnownContributors({
+        peopleDir: args.peopleDir,
+        knownContributors: args.knownContributors,
+        maintainersFile: args.maintainersFile,
+      })
+    : contributorRoster;
 
   const headers = (): Record<string, string> => ({
     accept: "application/vnd.github+json",
@@ -410,7 +478,7 @@ export async function runEnforceIssueHygiene(args: EnforceArgs, deps: EnforceDep
         }
       }
     } else if (args.apply && verdict.action === "scrub-close-untrusted-markup") {
-      if (knownPeople.size === 0 && !args.enforceNonTextWithoutRoster) {
+      if (!hasContributorRoster && !args.enforceNonTextWithoutRoster) {
         record.skippedReason = "no-contributor-roster";
       } else if (claimWrite()) {
         const st = await ghWrite("PATCH", `${repoPath}/issues/${issue.number}`, {
@@ -507,7 +575,7 @@ export async function runEnforceIssueHygiene(args: EnforceArgs, deps: EnforceDep
         }
       }
     } else if (args.apply && verdict.action === "delete-untrusted-non-text") {
-      if (knownPeople.size === 0 && !args.enforceNonTextWithoutRoster) {
+      if (!hasContributorRoster && !args.enforceNonTextWithoutRoster) {
         record.skippedReason = "no-contributor-roster";
       } else if (claimWrite()) {
         const st = await ghWrite("DELETE", `${repoPath}/issues/comments/${comment.id}`, undefined, [403, 404, 422]);
@@ -548,6 +616,7 @@ function usage(): string {
     "  --block-org                  Also attempt org-block on untrusted malware accounts (requires --apply)",
     "  --known-contributors <spec>  File path or comma-separated logins with earned contributor trust",
     "  --people-dir <dir>           Directory of contributor profiles (default: people)",
+    "  --maintainers-file <path>    CODEOWNERS-protected maintainers roster (default: governance/maintainers.yaml)",
     "  --max-writes <N>             Safety cap on GitHub writes per run (default: 50)",
     "  --no-guidance                Suppress polite guidance comments on untrusted-non-text deletions",
     "  -h, --help                   Show this help",

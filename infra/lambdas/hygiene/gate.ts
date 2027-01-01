@@ -368,16 +368,42 @@ function checkRecordOwnershipAndImmutability(
   const out: Issue[] = [];
   const authorId = input.pr.author_id;
 
-  // 1. Contributor profile files `people/u<id>.md` may only be created or edited by user `<id>`.
+  // 1. Contributor profile files `people/u<id>.md` may only be created or edited by user `<id>`,
+  //    and their YAML front-matter `login` must match `input.pr.author_login` case-insensitively.
   for (const f of input.files) {
     const m = /^people\/u(\d+)\.md$/.exec(f.path);
-    if (m && Number(m[1]) !== authorId) {
+    if (!m) continue;
+    if (Number(m[1]) !== authorId) {
       out.push({
         path: f.path,
         rule: "paths.foreign-profile",
         message: `contributors may only touch their own people/u${authorId}.md file`,
         level: "error",
       });
+      continue;
+    }
+    if (f.status !== "removed") {
+      const text = input.contents[f.path];
+      let data: Record<string, unknown> | undefined;
+      if (typeof text === "string") {
+        try {
+          data = parseFrontMatter(text, f.path).data;
+        } catch {
+          data = undefined;
+        }
+      }
+      if (
+        typeof data?.login !== "string" ||
+        !input.pr.author_login ||
+        data.login.toLowerCase() !== input.pr.author_login.toLowerCase()
+      ) {
+        out.push({
+          path: f.path,
+          rule: "paths.foreign-profile",
+          message: "profile front-matter login must match the pull request author login",
+          level: "error",
+        });
+      }
     }
   }
 

@@ -239,7 +239,14 @@
   if (selectCleanBtn) {
     selectCleanBtn.addEventListener("click", () => {
       for (const item of items) {
-        if (item.state === "pending" && item.lane === "trusted" && item.audit_state === "clean") {
+        const engine = String(item.audit?.engine || "");
+        if (
+          item.state === "pending" &&
+          item.lane === "trusted" &&
+          item.audit_state === "clean" &&
+          engine.startsWith("bedrock") &&
+          engine !== "bedrock-panel-fallback"
+        ) {
           selectedIds.add(item.id);
         }
       }

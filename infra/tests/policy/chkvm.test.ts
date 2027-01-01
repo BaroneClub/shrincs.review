@@ -40,13 +40,17 @@ describe("Two-VM BuildVM -> ChkVM proof verification policy (T-12, T-18)", () =>
     expect(p).not.toMatch(/sqs:|ec2:|lambda:|dynamodb:|secretsmanager:/i);
   });
 
-  it("run-harness.sh enforces ChkVM isolation: lean-check avoids lake build, and rocq-check rejects PR-supplied .vo binaries before compiling fresh", () => {
+  it("run-harness.sh enforces ChkVM isolation: lean-check and rocq-check reject PR-supplied compiled binaries and lakefile.lean before compiling fresh", () => {
     const harness = read(join(INFRA, "images/runner/agent/run-harness.sh"));
     const stripShellComments = (s: string) => s.replace(/^\s*#.*$/gm, "");
+    expect(harness).toContain("unsafe-lakefile-lean");
     const leanCheck = stripShellComments(/^\s*lean-check\)([\s\S]*?);;\n/m.exec(harness)?.[1] ?? "");
+    expect(leanCheck).toContain("check_lakefiles");
+    expect(leanCheck).toContain("$LEAN_DIR/.lake");
+    expect(leanCheck).toContain("*.olean");
+    expect(leanCheck).toContain("LAKE_NO_FETCH=1 lake build");
     expect(leanCheck).toContain("check-lean-axioms.py");
     expect(leanCheck).toContain("--run-lean");
-    expect(leanCheck).not.toMatch(/\blake\s+build\b/);
 
     const rocqCheck = stripShellComments(/^\s*rocq-check\)([\s\S]*?);;\n/m.exec(harness)?.[1] ?? "");
     expect(rocqCheck).toContain("check-rocq-axioms.py");

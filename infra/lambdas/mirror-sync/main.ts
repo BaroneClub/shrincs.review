@@ -196,7 +196,7 @@ export async function fetchMirrorRepoSlice(
   const headers: Record<string, string> = { "User-Agent": "shrincs-mirror-sync" };
   if (cached) headers["If-None-Match"] = cached.etag;
   log.info("fetching content tarball", { runId, tarUrl, conditional: Boolean(cached) });
-  let tarRes = await fetchFn(tarUrl, { headers });
+  let tarRes = await fetchFn(tarUrl, { headers, signal: AbortSignal.timeout(60_000) });
   if (tarRes.status === 304) {
     if (isValidCachedSlice(cached, tarUrl)) {
       log.info("reused content slice", { runId, etag: cached.etag });
@@ -204,7 +204,7 @@ export async function fetchMirrorRepoSlice(
     }
     // Cached dir vanished/corrupted mid-request or server sent unexpected 304: refetch unconditionally.
     cachedRepoSlice = undefined;
-    tarRes = await fetchFn(tarUrl, { headers: { "User-Agent": "shrincs-mirror-sync" } });
+    tarRes = await fetchFn(tarUrl, { headers: { "User-Agent": "shrincs-mirror-sync" }, signal: AbortSignal.timeout(60_000) });
   }
   if (!tarRes.ok || !tarRes.body) {
     throw new Error(`mirror-sync: tarball fetch ${tarUrl} failed (${tarRes.status})`);

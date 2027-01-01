@@ -83,14 +83,36 @@ if ! getent passwd "$CHECK_USER" >/dev/null; then
 fi
 id -nG "$CHECK_USER" | tr ' ' '\n' | grep -qx "$TRAIN_USER" && die "$CHECK_USER must not be in group $TRAIN_USER"
 
-# 0751: the checker may traverse to work/, context/, and deps/, but cannot list the data dir or read mirror/staging.
-install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0751 "$DATA_DIR"
+# Stop running train/checker units before touching $DATA_DIR subdirectories so an active unprivileged process cannot
+# race directory checks or plant symlinks during upgrade.
+if [ "${SHRINCS_SKIP_SYSTEMCTL:-0}" != 1 ] && [ "$START" = 1 ]; then
+  for svc in shrincs-merge-train.service shrincs-train-checker.service; do
+    if [ -f "$UNIT_DIR/$svc" ] || systemctl list-unit-files "$svc" >/dev/null 2>&1; then
+      systemctl stop "$svc" 2>/dev/null || true
+    fi
+  done
+fi
+
+# Keep $DATA_DIR owned by root:root 0751 so $TRAIN_USER cannot unlink or replace top-level subdirectories with symlinks;
+# the checker may traverse to work/, context/, and deps/, but cannot list the data dir or read mirror/staging.
+[ ! -L "$DATA_DIR" ] || die "refusing symlink $DATA_DIR"
+if [ -e "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ]; then die "$DATA_DIR must be a directory"; fi
+install -d -o root -g root -m 0751 "$DATA_DIR"
+chown root:root "$DATA_DIR"
+chmod 0751 "$DATA_DIR"
+
+for sub in mirror.git staging work context deps; do
+  [ ! -L "$DATA_DIR/$sub" ] || die "refusing symlink $DATA_DIR/$sub"
+  if [ -e "$DATA_DIR/$sub" ] && [ ! -d "$DATA_DIR/$sub" ]; then die "$DATA_DIR/$sub must be a directory"; fi
+done
 install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0700 "$DATA_DIR/mirror.git"
 install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0700 "$DATA_DIR/staging"
 install -d -o "$TRAIN_USER" -g "$WORK_GROUP" -m 0750 "$DATA_DIR/work"
 chmod g-s "$DATA_DIR/work" # releases before the staging directory made it 2770, and install -m keeps a setgid bit
 install -d -o "$TRAIN_USER" -g "$WORK_GROUP" -m 0750 "$DATA_DIR/context"
 install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0755 "$DATA_DIR/deps"
+[ ! -L "$CHECK_HOME" ] || die "refusing symlink $CHECK_HOME"
+if [ -e "$CHECK_HOME" ] && [ ! -d "$CHECK_HOME" ]; then die "$CHECK_HOME must be a directory"; fi
 install -d -o "$CHECK_USER" -g "$CHECK_USER" -m 0700 "$CHECK_HOME"
 install -d -o root -g "$TRAIN_USER" -m 0750 "$(dirname "$ENV_FILE")"
 chown root:"$TRAIN_USER" "$ENV_FILE"
@@ -153,15 +175,15 @@ fi
 # Old batch-* worktrees from prior releases/OOM kills and staging temp trees. Called after the daemon is stopped and
 # the checker restarted idle; keeps batch-current and the persistent staging base/.
 prune_stale_worktrees() {
-  if [ -d "$DATA_DIR/work" ]; then
+  if [ ! -L "$DATA_DIR/work" ] && [ -d "$DATA_DIR/work" ]; then
     while IFS= read -r -d '' p; do
       log "removing stale batch tree $(basename "$p")"
       rm -rf -- "$p" || true
-    done < <(find "$DATA_DIR/work" -mindepth 1 -maxdepth 1 -name 'batch-*' \
+    done < <(find -P "$DATA_DIR/work" -mindepth 1 -maxdepth 1 -name 'batch-*' \
       ! -name 'batch-current' ! -name 'batch-current.state.json' -print0 2>/dev/null || true)
   fi
-  if [ -d "$DATA_DIR/staging" ]; then
-    find "$DATA_DIR/staging" -mindepth 1 -maxdepth 1 \
+  if [ ! -L "$DATA_DIR/staging" ] && [ -d "$DATA_DIR/staging" ]; then
+    find -P "$DATA_DIR/staging" -mindepth 1 -maxdepth 1 \
       \( -name '.stage-*' -o -name '.old-*' -o -name 'implementer-context.*' -o -name 'base.state.json.tmp-*' \) \
       -exec rm -rf -- {} + 2>/dev/null || true
   fi

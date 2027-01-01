@@ -114,30 +114,81 @@ fn mcp(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     if parsed.is_array() {
         return Ok(rpc_error(400, -32600, "invalid request: JSON-RPC batch arrays are not supported", None));
     }
-    // Calls without a session each have their own allowance of working time, keyed by caller address, so one anonymous
-    // caller cannot exhaust the allowance for everyone else. It counts real time, not the clock of `ctx`.
+    // Anonymous callers have a per-address work allowance; authenticated non-Schnitzel callers have a per-person
+    // concurrency & CPU-time allowance (`4` concurrent / `30_000 ms` per 60s for `T1+`, `2` concurrent / `15_000 ms` per 60s
+    // for `T0` and `ask-only`) so bearer tokens cannot amplify unbounded parallel corpus/atlas scans.
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     let now: fn() -> f64 = || START.elapsed().as_secs_f64() * 1000.0;
-    let (burst, share) = (ctx.policy.rate("mcp_anonymous_work_burst_ms", 10_000.0), ctx.policy.rate("mcp_anonymous_work_share", 0.5));
-    let reserve_ms = ctx.policy.rate("mcp_anonymous_work_reserve_ms", 50.0).max(0.0);
-    let max_in_flight = ctx.policy.rate("mcp_anonymous_work_max_concurrent", 2.0).max(1.0).min(f64::from(u16::MAX)) as u16;
-    let max_entries = ctx.policy.rate("mcp_anonymous_work_max_addresses", 4_096.0).max(1.0) as usize;
-    let idle_ms = ctx.policy.rate("mcp_anonymous_work_idle_seconds", 300.0).max(0.0) * 1000.0;
     let started = now();
-    let key = auth.is_none().then(|| addr_key(ctx, c));
 
-    let _work_guard = if let Some(key) = key {
-        let wait = ctx.app.mcp_work.lock().try_acquire(&key, burst, share, started, reserve_ms, max_in_flight, max_entries, idle_ms);
-        if let Err(wait) = wait {
-            return Ok(rpc_error(429, -32000, "rate-limited: mcp-anonymous-work (sign in for your own allowance; bearer tokens on read calls bypass the anonymous budget)", Some(wait)));
+    let _work_guard = match auth.as_ref() {
+        None => {
+            let (burst, share) = (ctx.policy.rate("mcp_anonymous_work_burst_ms", 10_000.0), ctx.policy.rate("mcp_anonymous_work_share", 0.5));
+            let reserve_ms = ctx.policy.rate("mcp_anonymous_work_reserve_ms", 50.0).max(0.0);
+            let max_in_flight = ctx.policy.rate("mcp_anonymous_work_max_concurrent", 2.0).max(1.0).min(f64::from(u16::MAX)) as u16;
+            let max_entries = ctx.policy.rate("mcp_anonymous_work_max_addresses", 4_096.0).max(1.0) as usize;
+            let idle_ms = ctx.policy.rate("mcp_anonymous_work_idle_seconds", 300.0).max(0.0) * 1000.0;
+            let key = addr_key(ctx, c);
+            let wait = ctx.app.mcp_work.lock().try_acquire(&key, burst, share, started, reserve_ms, max_in_flight, max_entries, idle_ms);
+            if let Err(wait) = wait {
+                return Ok(rpc_error(429, -32000, "rate-limited: mcp-anonymous-work (sign in for your own allowance; bearer tokens on read calls bypass the anonymous budget)", Some(wait)));
+            }
+            Some(McpWorkGuard { budgets: &ctx.app.mcp_work, key, started, reserve_ms, burst, share, max_entries, idle_ms, now })
         }
-        Some(McpWorkGuard { budgets: &ctx.app.mcp_work, key, started, reserve_ms, burst, share, max_entries, idle_ms, now })
-    } else {
-        None
+        Some(a) => {
+            let schnitzel = if a.session.role != "orchestrator" {
+                match attempt(is_schnitzel(ctx, a.person)) {
+                    Ok(v) => v,
+                    Err(Error::Api(e)) => return Ok(rpc_error(e.status, -32000, &e.message(), e.retry_after)),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                false
+            };
+            if schnitzel {
+                None
+            } else {
+                let is_t1_full = a.session.channel != crate::auth::ASK_ONLY_CHANNEL
+                    && (a.session.role == "orchestrator"
+                        || is_maintainer(ctx, a.person)
+                        || match attempt(person_row(ctx, a.person)) {
+                            Ok(p) => p.is_some_and(|p| p.tier != "T0" && !p.tier.is_empty()),
+                            Err(Error::Api(e)) => return Ok(rpc_error(e.status, -32000, &e.message(), e.retry_after)),
+                            Err(e) => return Err(e),
+                        });
+                let (burst, share, max_in_flight) = if is_t1_full {
+                    (
+                        ctx.policy.rate("mcp_auth_work_burst_ms", 30_000.0),
+                        ctx.policy.rate("mcp_auth_work_share", 0.5),
+                        ctx.policy.rate("mcp_auth_work_max_concurrent", 4.0).max(1.0).min(f64::from(u16::MAX)) as u16,
+                    )
+                } else {
+                    (
+                        ctx.policy.rate("mcp_t0_work_burst_ms", 15_000.0),
+                        ctx.policy.rate("mcp_t0_work_share", 0.25),
+                        ctx.policy.rate("mcp_t0_work_max_concurrent", 2.0).max(1.0).min(f64::from(u16::MAX)) as u16,
+                    )
+                };
+                let reserve_ms = ctx.policy.rate("mcp_auth_work_reserve_ms", 50.0).max(0.0);
+                let max_entries = ctx.policy.rate("mcp_auth_work_max_people", 8_192.0).max(1.0) as usize;
+                let idle_ms = ctx.policy.rate("mcp_auth_work_idle_seconds", 300.0).max(0.0) * 1000.0;
+                let key = if a.session.role == "orchestrator" {
+                    format!("orch:{}", a.session.id)
+                } else {
+                    format!("person:{}", a.person)
+                };
+                let wait = ctx.app.mcp_auth_work.lock().try_acquire(&key, burst, share, started, reserve_ms, max_in_flight, max_entries, idle_ms);
+                if let Err(wait) = wait {
+                    return Ok(rpc_error(429, -32000, "rate-limited: mcp-authenticated-work", Some(wait)));
+                }
+                Some(McpWorkGuard { budgets: &ctx.app.mcp_auth_work, key, started, reserve_ms, burst, share, max_entries, idle_ms, now })
+            }
+        }
     };
     let caller = McpAuth {
         person: auth.as_ref().filter(|a| a.session.role != "orchestrator").map(|a| a.person),
         ask_only: auth.as_ref().is_some_and(|a| a.session.channel == crate::auth::ASK_ONLY_CHANNEL),
+        patron_bot: auth.as_ref().is_some_and(|a| a.session.channel == crate::auth::PATRON_BOT_CHANNEL),
         request_id: c.request_id.clone(),
     };
     let reply = handle_mcp(ctx, c, &parsed, &caller);

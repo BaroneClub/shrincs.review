@@ -3859,4 +3859,157 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(confirmQuery).toBeDefined();
     expect(confirmQuery).not.toContain("checkSuites");
   });
+
+  it("plat-14: prevents 2-PR symmetrical collision livelock when every named PR passes alone by keeping the oldest named PR", async () => {
+    setup([1, 2]);
+    const checked: number[][] = [];
+    const checkLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.sync(() => {
+            const prs = batch.entries.map((e) => e.number);
+            checked.push(prs);
+            // Symmetrical collision: [1, 2] fails naming BOTH PR 1 and PR 2, while [1] alone and [2] alone both pass.
+            if (prs.includes(1) && prs.includes(2)) {
+              return {
+                ok: false,
+                steps: [{
+                  name: "validate",
+                  ok: false,
+                  code: 1,
+                  ms: 1,
+                  tail: [
+                    "error reviews/REV-000001.md: [cross.clash] collides with REV-000002",
+                    "error reviews/REV-000002.md: [cross.clash] collides with REV-000001",
+                  ].join("\n"),
+                }],
+              };
+            }
+            return passOutcome;
+          }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), fakeGitHubLayer(() => [pull(1), pull(2)]), {
+      checks: checkLayer,
+    });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    // [1, 2] failed -> solo probes [1] and [2] both passed -> oldest [1] kept and merged instead of emptying pool!
+    expect(checked).toEqual([[1, 2], [1], [2], [1]]);
+    expect(r.pushed?.prs).toEqual([1]);
+    expect(r.batch?.dropped).toEqual([]);
+  });
+
+  it("plat-14: caps sequential passesAlone solo probes per round at MAX_SOLO_PROBES and falls back to halving", async () => {
+    const nums = [1, 2, 3, 4, 5, 6];
+    setup(nums);
+    const checked: number[][] = [];
+    const checkLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.sync(() => {
+            const prs = batch.entries.map((e) => e.number);
+            checked.push(prs);
+            // Suppose PR 6 breaks everything and produces errors naming all PRs whenever PR 6 is in the batch,
+            // AND when > 4 PRs are in the batch; first half [1, 2, 3] passes cleanly.
+            if (prs.length > 4) {
+              return {
+                ok: false,
+                steps: [{
+                  name: "validate",
+                  ok: false,
+                  code: 1,
+                  ms: 1,
+                  tail: prs.map((k) => `error reviews/REV-00000${k}.md: [mass.clash] error`).join("\n"),
+                }],
+              };
+            }
+            return passOutcome;
+          }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => nums.map((n) => pull(n))), { checks: checkLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    // 6 named PRs (> MAX_SOLO_PROBES=4) checked base=[] once and halved directly to [1, 2, 3] without 6 solo probes!
+    expect(checked).toEqual([[1, 2, 3, 4, 5, 6], [], [1, 2, 3]]);
+    expect(r.pushed?.prs).toEqual([1, 2, 3]);
+  });
+
+  it("plat-14: closes PRs dropped during the post-verdict vRound rebuild via processDrops", async () => {
+    setup([1, 2, 3]);
+    const closedPrs: number[] = [];
+    const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2), pull(3)], {
+      rest: (path, restOpts) => {
+        const m = /^\/repos\/o\/r\/pulls\/(\d+)$/.exec(path);
+        if (m && restOpts?.method === "PATCH") closedPrs.push(Number(m[1]));
+        return {};
+      },
+    });
+    const checkLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.sync(() => {
+            const prs = batch.entries.map((e) => e.number);
+            // Initial batch [1, 2, 3] passes (suppose PR 3 temporarily satisfied a target PR 2 needed);
+            // once PR 3 is removed by post-build verdict, rebuilding [1, 2] exposes PR 2 failing on its own!
+            if (!prs.includes(3) && prs.includes(2)) {
+              return {
+                ok: false,
+                steps: [{
+                  name: "validate",
+                  ok: false,
+                  code: 1,
+                  ms: 1,
+                  tail: "error reviews/REV-000002.md: [link.dangling] missing target from PR 3",
+                }],
+              };
+            }
+            return passOutcome;
+          }),
+      }),
+    );
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) =>
+          Effect.succeed(
+            new Map(
+              prs.map((p): [number, { conclusion: "success" | "failure" | "unavailable"; reasons: string[] }] =>
+                p.number === 3
+                  ? [p.number, { conclusion: "unavailable", reasons: ["lease-unverified"] }]
+                  : [p.number, { conclusion: "success", reasons: ["ok"] }],
+              ),
+            ),
+          ),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true, verdictPrefetch: false }), ghLayer, {
+      checks: checkLayer,
+      verdict: verdictLayer,
+    });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.pushed?.prs).toEqual([1]);
+    expect(r.batch?.dropped).toContainEqual(expect.objectContaining({ number: 2, reason: "checks-failed" }));
+    expect(closedPrs).toContain(2);
+  });
 });

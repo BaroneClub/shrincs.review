@@ -22,7 +22,7 @@ import {
   MAX_MIRROR_WEBHOOK_BYTES,
   type MirrorFeedbackQueueMessage,
 } from "../mirror-webhook/core.ts";
-import { makeMirrorWebhookHandler } from "../mirror-webhook/main.ts";
+import { DEDUP_TTL_SECONDS, makeMirrorWebhookHandler } from "../mirror-webhook/main.ts";
 import { MemoryQueue, StaticSecrets } from "../lib/fakes.ts";
 
 describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback translator", () => {
@@ -532,7 +532,17 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
     const queue = new MemoryQueue();
     const seen = new Set<string>();
     const putCalls: Array<{ table: string; pk: string; sk: string; expires_at: number; notExists?: string[] }> = [];
+    const deleteCalls: Array<{ table: string; pk: string; sk: string }> = [];
     const logs: Array<{ msg: string; fields?: Record<string, unknown> }> = [];
+    let failNextQueueSend = false;
+    const origSend = queue.send.bind(queue);
+    queue.send = async (url: string, body: string) => {
+      if (failNextQueueSend) {
+        failNextQueueSend = false;
+        throw new Error("SQS transient failure");
+      }
+      return origSend(url, body);
+    };
     const handler = makeMirrorWebhookHandler(
       {
         WEBHOOK_SECRET_ARN: "arn:mirror-secret",
@@ -557,6 +567,11 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
             if (seen.has(pk)) return false;
             seen.add(pk);
             return true;
+          },
+          delete: async (tableName, key) => {
+            const pk = String(key.pk);
+            deleteCalls.push({ table: tableName, pk, sk: String(key.sk) });
+            seen.delete(pk);
           },
         },
         now: () => new Date("2026-12-19T00:00:00Z"),
@@ -605,7 +620,21 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
     expect(badSig.statusCode).toBe(401);
     expect(logs.at(-1)).toEqual({ msg: "mirror-webhook.handled", fields: { statusCode: 401, outcome: "bad-signature" } });
 
-    // 4. First valid delivery inserts dedup#<sha256> with attribute_not_exists(pk) and TTL; replay with forged X-GitHub-Delivery is deduplicated!
+    // 4. Transient SQS send failure rolls back dedup#<sha256> so GitHub's retry is NOT permanently dropped (plat-17)!
+    expect(DEDUP_TTL_SECONDS).toBe(365 * 24 * 60 * 60);
+    failNextQueueSend = true;
+    await expect(
+      handler({
+        headers: { "x-hub-signature-256": sign(payload), "x-github-event": "issues", "x-github-delivery": "guid-0" },
+        body: payload,
+        isBase64Encoded: false,
+      }),
+    ).rejects.toThrow("SQS transient failure");
+    const expectedHash = createHash("sha256").update(payload, "utf8").digest("hex");
+    expect(deleteCalls).toEqual([{ table: "shrincs-review-mirror-state", pk: `dedup#${expectedHash}`, sk: "v1" }]);
+    expect(queue.json("https://sqs.us-east-1.amazonaws.com/123/feedback")).toHaveLength(0);
+
+    // 5. Subsequent retry succeeds and inserts dedup#<sha256> with 365-day TTL; replay with forged X-GitHub-Delivery is deduplicated!
     const first = await handler({
       headers: { "x-hub-signature-256": sign(payload), "x-github-event": "issues", "x-github-delivery": "guid-1" },
       body: payload,
@@ -614,12 +643,11 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
     expect(first.statusCode).toBe(200);
     expect(JSON.parse(first.body).duplicate).toBeUndefined();
     expect(queue.json("https://sqs.us-east-1.amazonaws.com/123/feedback")).toHaveLength(1);
-    const expectedHash = createHash("sha256").update(payload, "utf8").digest("hex");
     expect(putCalls[0]).toEqual({
       table: "shrincs-review-mirror-state",
       pk: `dedup#${expectedHash}`,
       sk: "v1",
-      expires_at: Math.floor(Date.parse("2026-12-19T00:00:00Z") / 1000) + 7 * 24 * 60 * 60,
+      expires_at: Math.floor(Date.parse("2026-12-19T00:00:00Z") / 1000) + 365 * 24 * 60 * 60,
       notExists: ["pk"],
     });
 

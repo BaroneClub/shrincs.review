@@ -102,7 +102,7 @@ jobs:
           while IFS= read -r -d '' change; do
             IFS= read -r -d '' path || exit 0
             if [[ $path =~ ^tasks/TASK-[0-9]{6,}\.md$ ]]; then
-              [[ $change =~ ^:(000000|100644)\ 100644\ [0-9a-f]+\ [0-9a-f]+\ [AM]$ ]] || exit 0
+              [[ $change =~ ^:000000\ 100644\ [0-9a-f]+\ [0-9a-f]+\ A$ ]] || exit 0
               has_task=true
               continue
             fi
@@ -226,7 +226,7 @@ jobs:
         suite: [meta, tests]
     needs: [record-pr, push-scope]
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' && needs.record-pr.outputs.tasks != 'true' && needs.push-scope.outputs.records != 'true' && needs.push-scope.outputs.tasks != 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -335,7 +335,7 @@ jobs:
         shard: [1, 2, 3, 4]
     needs: [record-pr, push-scope]
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' && needs.record-pr.outputs.tasks != 'true' && needs.push-scope.outputs.records != 'true' && needs.push-scope.outputs.tasks != 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -552,7 +552,7 @@ jobs:
   # Independent runners keep Vitest off the site build's critical path.
   queue-build:
     if: github.event_name == 'merge_group'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -615,7 +615,7 @@ jobs:
 
   queue-test:
     if: github.event_name == 'merge_group'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read

@@ -2413,23 +2413,31 @@ fn lineage_tree_tool(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value>
 
 // ---------------------------------------------------------------- running one
 
-fn caller_filter(a: &Object, caller: &ToolCaller) -> CallerFilterInput {
-    CallerFilterInput { person: caller.person, profile: None, model: owned(a, "model"), tools: list(a, "tools"), tracks: list(a, "tracks"), viewer_seed: caller.viewer_seed() }
+fn caller_filter(a: &Object, caller: &ToolCaller, patron_bot: bool) -> CallerFilterInput {
+    CallerFilterInput {
+        person: caller.person,
+        profile: None,
+        model: owned(a, "model"),
+        tools: list(a, "tools"),
+        tracks: list(a, "tracks"),
+        viewer_seed: caller.viewer_seed(),
+        patron_bot,
+    }
 }
 
-fn search_open_issues(ctx: &Ctx, a: &Object, boundary: &str, caller: &ToolCaller) -> Res<Value> {
+fn search_open_issues(ctx: &Ctx, a: &Object, boundary: &str, caller: &ToolCaller, patron_bot: bool) -> Res<Value> {
     let s = |k: &str| owned(a, k);
     search_open_tasks(ctx, &SearchOpenTasksOptions {
-        caller: caller_filter(a, caller), q: s("query"), area: s("area"), stratum: None, sublayer: s("sublayer"), topic: s("topic"), target: s("target"), pin: s("pin"), kind: s("kind"),
+        caller: caller_filter(a, caller, patron_bot), q: s("query"), area: s("area"), stratum: None, sublayer: s("sublayer"), topic: s("topic"), target: s("target"), pin: s("pin"), kind: s("kind"),
         track: s("track"), tool: s("tool"), status: s("status"), available_only: None, eligible_only: a.get("eligible_only").and_then(Value::as_bool),
         current_profile_only: a.get("current_profile_only").and_then(Value::as_bool), limit: a.get("limit").and_then(Value::as_f64),
         cursor: s("cursor"), boundary: Some(boundary.to_owned()),
     })
 }
 
-fn check_task_claim(ctx: &Ctx, a: &Object, boundary: &str, caller: &ToolCaller) -> ToolResult<Value> {
+fn check_task_claim(ctx: &Ctx, a: &Object, boundary: &str, caller: &ToolCaller, patron_bot: bool) -> ToolResult<Value> {
     let id = a["task_id"].as_str().unwrap_or("");
-    check_task_claimability(ctx, id, &caller_filter(a, caller), Some(boundary))?.map_or_else(|| refuse(format!("task_id: no task {id}")), Ok)
+    check_task_claimability(ctx, id, &caller_filter(a, caller, patron_bot), Some(boundary))?.map_or_else(|| refuse(format!("task_id: no task {id}")), Ok)
 }
 
 /// Whether a call may write: `ask_question` and `report_bug` (server.rs).
@@ -2472,6 +2480,11 @@ fn narrow_hint(schema: &Value) -> String {
 
 /// Run a tool: validate input, run with one envelope boundary, serialise, cap.
 pub fn call_tool(ctx: &Ctx, name: &str, args: Option<&Value>, caller: &ToolCaller) -> ToolResult<String> {
+    call_tool_for_channel(ctx, name, args, caller, false)
+}
+
+/// Run a tool with explicit `patron_bot` channel context for claimability/map tools.
+pub fn call_tool_for_channel(ctx: &Ctx, name: &str, args: Option<&Value>, caller: &ToolCaller, patron_bot: bool) -> ToolResult<String> {
     // The last four tools of the list are not among these: server.rs answers them.
     let tool = LISTING["tools"].as_array().unwrap().iter().find(|t| t["name"] == name && !super::server::is_server_tool(name));
     let Some(tool) = tool else { return refuse(format!("unknown tool {name}")) };
@@ -2489,9 +2502,9 @@ pub fn call_tool(ctx: &Ctx, name: &str, args: Option<&Value>, caller: &ToolCalle
         "list_leads" => list_of(ctx, "lead", a, b, |_| true)?,
         "list_follow_ups" => list_of(ctx, "follow-up", a, b, |e| text(a, "source").is_none_or(|s| e.links_to(s)))?,
         "list_tasks" => list_tasks(ctx, a, b)?,
-        "open_issues_map" => build_open_tasks_map(ctx, &caller_filter(a, caller), Some(b))?,
-        "search_open_issues" => search_open_issues(ctx, a, b, caller)?,
-        "check_task_claim" => check_task_claim(ctx, a, b, caller)?,
+        "open_issues_map" => build_open_tasks_map(ctx, &caller_filter(a, caller, patron_bot), Some(b))?,
+        "search_open_issues" => search_open_issues(ctx, a, b, caller, patron_bot)?,
+        "check_task_claim" => check_task_claim(ctx, a, b, caller, patron_bot)?,
         "coverage" => coverage_for(ctx, a["target"].as_str().unwrap_or(""), b)?,
         "baseline" => baseline_tool(ctx, a)?,
         "context_pack" => context_pack(ctx, a, b)?,

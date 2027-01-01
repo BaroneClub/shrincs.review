@@ -42,6 +42,7 @@ export interface MirrorWebhookConfig {
 export interface MirrorWebhookDeps {
   enqueue: (msg: MirrorFeedbackQueueMessage) => Promise<void>;
   seenDelivery?: (hash: string) => Promise<boolean>;
+  unseeDelivery?: (hash: string) => Promise<void>;
   now?: () => Date;
 }
 
@@ -158,10 +159,6 @@ export async function handleMirrorWebhook(
     return { statusCode: 202, body: JSON.stringify({ ignored: "unsupported-event" }) };
   }
 
-  if (deps.seenDelivery && (await deps.seenDelivery(bodyHash))) {
-    return { statusCode: 200, body: JSON.stringify({ ok: true, duplicate: true }) };
-  }
-
   const issueOrPr = (payload.issue ?? payload.pull_request) as
     | {
         number?: unknown;
@@ -175,6 +172,14 @@ export async function handleMirrorWebhook(
   const githubNumber = typeof issueOrPr?.number === "number" ? issueOrPr.number : 0;
   if (!githubNumber) {
     return { statusCode: 202, body: JSON.stringify({ ignored: "missing-number" }) };
+  }
+
+  let markedSeen = false;
+  if (deps.seenDelivery) {
+    if (await deps.seenDelivery(bodyHash)) {
+      return { statusCode: 200, body: JSON.stringify({ ok: true, duplicate: true }) };
+    }
+    markedSeen = true;
   }
 
   const labels = Array.isArray(issueOrPr?.labels)
@@ -219,6 +224,17 @@ export async function handleMirrorWebhook(
     received_at: (deps.now ?? (() => new Date()))().toISOString(),
   };
 
-  await deps.enqueue(msg);
+  try {
+    await deps.enqueue(msg);
+  } catch (err) {
+    if (markedSeen && deps.unseeDelivery) {
+      try {
+        await deps.unseeDelivery(bodyHash);
+      } catch {
+        // best-effort dedup rollback; preserve the original SQS enqueue error so GitHub retries
+      }
+    }
+    throw err;
+  }
   return { statusCode: 200, body: JSON.stringify({ ok: true, queued: deliveryId, finding_ids: findingIds }) };
 }

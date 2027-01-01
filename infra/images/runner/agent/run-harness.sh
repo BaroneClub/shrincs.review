@@ -9,7 +9,7 @@
 #   - harness-untrusted: executes declarative `witness.json` (shrincs-witness/1) or falls back to `sh run.sh`
 #   - crosstest:         runs read-only `/harness/run_tvs.py` offline against mounted pins (never from PR checkout)
 #   - lean-build:        runs read-only `/harness/check-lean-axioms.py` (full tree static + `--run-lean`) + offline `lake build`
-#   - lean-check:        runs read-only `/harness/check-lean-axioms.py` (static + `--run-lean` without `lake build`)
+#   - lean-check:        runs read-only `/harness/check-lean-axioms.py` (rejects `.lake`/`.olean` & `lakefile.lean`, offline `lake build` + `--run-lean`)
 #   - rocq-build:        runs read-only `/harness/check-rocq-axioms.py` (static + `--run-rocq`) + offline `rocq compile`/`coqc`
 #   - rocq-check:        runs read-only `/harness/check-rocq-axioms.py` (static + `--run-rocq` without compiling)
 #
@@ -142,15 +142,25 @@ check_tvs_vector_files() {
 
 check_lakefiles() {
   local lean_dir="$1"
+  local bad_lean
+  bad_lean=$(find "$lean_dir" -name 'lakefile.lean' -print -quit 2>/dev/null || true)
+  if [ -n "$bad_lean" ] || [ -e "$lean_dir/lakefile.lean" ] || [ -L "$lean_dir/lakefile.lean" ]; then
+    echo "shrincs-harness: refused (unsafe-lakefile-lean: lakefile.lean is forbidden; use lakefile.toml only)"
+    return 1
+  fi
   local lf
-  for lf in "$lean_dir/lakefile.lean" "$lean_dir/lakefile.toml"; do
-    if [ -e "$lf" ] || [ -L "$lf" ]; then
-      if ! resolve_under_src "$lf" >/dev/null; then
-        echo "shrincs-harness: refused ($(basename "$lf") is a symlink or escapes the source tree)"
-        return 1
-      fi
+  while IFS= read -r -d '' lf; do
+    if ! resolve_under_src "$lf" >/dev/null; then
+      echo "shrincs-harness: refused ($(basename "$lf") is a symlink or escapes the source tree)"
+      return 1
     fi
-  done
+  done < <(find "$lean_dir" -name 'lakefile*' -print0 2>/dev/null)
+  if [ -e "$lean_dir/lakefile.toml" ] || [ -L "$lean_dir/lakefile.toml" ]; then
+    if ! resolve_under_src "$lean_dir/lakefile.toml" >/dev/null; then
+      echo "shrincs-harness: refused (lakefile.toml is a symlink or escapes the source tree)"
+      return 1
+    fi
+  fi
   return 0
 }
 
@@ -493,9 +503,14 @@ case "$JOB_TYPE" in
       echo "shrincs-harness: refused (untrusted PR must not contain pre-populated proofs/lean/.lake)"
       exit 1
     fi
+    PREBUILT_OLEAN=$(find "$LEAN_DIR" -name '*.olean' -print -quit)
+    if [ -n "$PREBUILT_OLEAN" ]; then
+      echo "shrincs-harness: refused (pre-existing compiled Lean artifact found in PR input: $PREBUILT_OLEAN)"
+      exit 1
+    fi
     FAILED=0
     # Static scan over the FULL `$LEAN_DIR` tree before `lake build` so helper `.lean` files or symlinks
-    # outside `review/` cannot smuggle axioms, `@[implemented_by]`, or `@[extern]`.
+    # outside `review/` cannot smuggle axioms, `@[implemented_by]`, `@[extern]`, or `@[csimp]`.
     python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" "$LEAN_DIR" 2>&1 || FAILED=1
     if command -v lake >/dev/null 2>&1; then
       (cd -- "$LEAN_DIR" && LAKE_NO_FETCH=1 lake build) </dev/null 2>&1 || FAILED=1
@@ -503,17 +518,15 @@ case "$JOB_TYPE" in
       echo "shrincs-harness: lake toolchain not installed in container"
       FAILED=1
     fi
-    # Dynamic `.olean` environment audit via `Lean.importModules` (`--run-lean`).
-    LEAN_AUDIT_TARGET="$LEAN_DIR"
-    if [ -d "$LEAN_DIR/review" ] && [ ! -L "$LEAN_DIR/review" ]; then
-      LEAN_AUDIT_TARGET="$LEAN_DIR/review"
-    fi
-    python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" --run-lean "$LEAN_AUDIT_TARGET" 2>&1 || FAILED=1
+    # Dynamic `.olean` environment audit via `Lean.importModules` (`--run-lean`) over the full `$LEAN_DIR` tree
+    # so an empty `proofs/lean/review/` directory cannot skip `.lean` files elsewhere or pass unchecked.
+    python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" --run-lean "$LEAN_DIR" 2>&1 || FAILED=1
     exit "$FAILED"
     ;;
 
   lean-check)
-    # Isolated ChkVM verification: static scan + dynamic `--run-lean` without running `lake build`.
+    # Isolated ChkVM verification (T-18): reject PR-supplied `.lake` / `.olean` binaries and `lakefile.lean`,
+    # statically audit the full `$LEAN_DIR` tree, compile fresh `.olean` artifacts via `lake build`, then run `--run-lean`.
     AXIOM_CHECK="$HARNESS_DIR/check-lean-axioms.py"
     [ -f "$AXIOM_CHECK" ] || { echo "shrincs-harness: missing read-only harness script $AXIOM_CHECK"; exit 3; }
     if [ ! -e "$SRC/proofs/lean" ] && [ ! -L "$SRC/proofs/lean" ]; then
@@ -526,20 +539,24 @@ case "$JOB_TYPE" in
     }
     [ -d "$LEAN_DIR" ] || { echo "shrincs-harness: refused (proofs/lean is not a directory)"; exit 1; }
     check_lakefiles "$LEAN_DIR" || exit 1
+    if [ -e "$LEAN_DIR/.lake" ] || [ -L "$LEAN_DIR/.lake" ]; then
+      echo "shrincs-harness: refused (untrusted PR must not contain pre-populated proofs/lean/.lake)"
+      exit 1
+    fi
+    PREBUILT_OLEAN=$(find "$LEAN_DIR" -name '*.olean' -print -quit)
+    if [ -n "$PREBUILT_OLEAN" ]; then
+      echo "shrincs-harness: refused (pre-existing compiled Lean artifact found in PR input: $PREBUILT_OLEAN)"
+      exit 1
+    fi
     FAILED=0
-    # Scan all non-.lake entries under `$LEAN_DIR` statically (including dotfiles; rejecting any symlinks).
-    STATIC_TARGETS=()
-    while IFS= read -r -d '' entry; do
-      STATIC_TARGETS+=("$entry")
-    done < <(find "$LEAN_DIR" -mindepth 1 -maxdepth 1 ! -name '.lake' -print0 | sort -z)
-    if [ "${#STATIC_TARGETS[@]}" -gt 0 ]; then
-      python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" "${STATIC_TARGETS[@]}" 2>&1 || FAILED=1
+    python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" "$LEAN_DIR" 2>&1 || FAILED=1
+    if command -v lake >/dev/null 2>&1; then
+      (cd -- "$LEAN_DIR" && LAKE_NO_FETCH=1 lake build) </dev/null 2>&1 || FAILED=1
+    else
+      echo "shrincs-harness: lake toolchain not installed in container"
+      FAILED=1
     fi
-    LEAN_AUDIT_TARGET="$LEAN_DIR"
-    if [ -d "$LEAN_DIR/review" ] && [ ! -L "$LEAN_DIR/review" ]; then
-      LEAN_AUDIT_TARGET="$LEAN_DIR/review"
-    fi
-    python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" --run-lean "$LEAN_AUDIT_TARGET" 2>&1 || FAILED=1
+    python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" --run-lean "$LEAN_DIR" 2>&1 || FAILED=1
     exit "$FAILED"
     ;;
 

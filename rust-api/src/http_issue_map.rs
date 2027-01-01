@@ -1,6 +1,6 @@
 //! The task map, task search and guardrails.
 use crate::{
-    app::{Lane, Route, addr_key, cached, optional_person, plain, public_read}, context::Ctx, guardrail::guardrail_stats, http_boundary::{Reply, TaskRequest},
+    app::{Lane, Route, addr_key, cached, optional_person_and_patron_bot, plain, public_read}, context::Ctx, guardrail::guardrail_stats, http_boundary::{Reply, TaskRequest},
     issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks}, js, util::{Object, Res, invalid, not_found},
 };
 use serde_json::Value;
@@ -35,10 +35,10 @@ fn text(c: &TaskRequest, name: &str) -> Option<String> {
 /// Who asks: the person when signed in, and the seed that keeps one viewer's order.
 fn viewer(ctx: &Ctx, c: &TaskRequest) -> Res<CallerFilterInput> {
     public_read(ctx, c)?;
-    let person = optional_person(ctx, c)?;
+    let (person, patron_bot) = optional_person_and_patron_bot(ctx, c)?;
     Ok(CallerFilterInput {
         person, model: text(c, "model"), tools: list_param(c, "tools"), tracks: list_param(c, "tracks"),
-        viewer_seed: Some(person.map_or_else(|| addr_key(ctx, c), |p| format!("u{p}"))), ..Default::default()
+        viewer_seed: Some(person.map_or_else(|| addr_key(ctx, c), |p| format!("u{p}"))), patron_bot, ..Default::default()
     })
 }
 

@@ -369,6 +369,8 @@ pub struct App {
     pub ip_limiter: Mutex<RateLimiter>,
     /// Anonymous MCP working-time allowances, bounded and keyed by caller address.
     pub mcp_work: Mutex<WorkBudgets>,
+    /// Signed-in MCP working-time & concurrency allowances, bounded and keyed by person ID.
+    pub mcp_auth_work: Mutex<WorkBudgets>,
     pub cache: Mutex<SnapshotCache>,
     write_overload: Mutex<WriteOverloadState>,
     write_errors: Mutex<WriteErrorState>,
@@ -757,7 +759,7 @@ impl App {
     pub fn new(host: Box<dyn Host>, outbound: Box<dyn Outbound>, loader: Box<dyn Loader>, config: ApiConfig, secrets: ApiSecrets, flags: Flags, content: Content) -> App {
         App {
             host, outbound, loader, config: RwLock::new(config.into()), secrets: RwLock::new(secrets.into()), flags: RwLock::new(flags.into()), content: RwLock::new(content), publication: Mutex::default(),
-            limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
+            limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), mcp_auth_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
             write_overload: Mutex::default(), write_errors: Mutex::default(), mcp_health: Arc::new(Mutex::default()), turns: OnceLock::new(), writer_holds: Mutex::default(), memory_watch: OnceLock::new(),
             heavy: Arc::new(tokio::sync::Semaphore::new(1)),
         }

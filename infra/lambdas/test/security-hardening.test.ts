@@ -107,6 +107,52 @@ describe("security hardening (infra, lambdas & train)", () => {
     );
     expect(foreignProfile.conclusion).toBe("failure");
     expect(foreignProfile.issues).toContainEqual({ path: "people/u100.md", rule: "paths.foreign-profile" });
+
+    // Contributor touching their own people/u999.md with spoofed or missing front-matter `login` -> rejected (plat-07)!
+    for (const badContent of [
+      "---\nid: u999\nlogin: Rob1Ham\n---\nbio\n",
+      "---\nid: u999\n---\nbio\n",
+    ]) {
+      const spoofedOwnProfile = evaluateGate(
+        mkInput({
+          pr: {
+            ...mkInput({}).pr,
+            author_id: 999,
+            author_login: "alice-dev",
+            branch: "t/TASK-000001/7",
+            title: "TASK-000001 graph-curation: edit profile",
+          },
+          commits: [{ sha: "c".repeat(40), message: gcMsg }],
+          files: [{ path: "people/u999.md", status: "added", bytes: 100 }],
+          contents: { "people/u999.md": badContent },
+          baseContents: {},
+          lease: { status: "active", lease: "LSE-000007", task_kind: "graph-curation" },
+        }),
+        policy,
+      );
+      expect(spoofedOwnProfile.conclusion).toBe("failure");
+      expect(spoofedOwnProfile.issues).toContainEqual({ path: "people/u999.md", rule: "paths.foreign-profile" });
+    }
+
+    // Contributor touching their own people/u999.md with matching case-insensitive `login` -> no foreign-profile error.
+    const honestOwnProfile = evaluateGate(
+      mkInput({
+        pr: {
+          ...mkInput({}).pr,
+          author_id: 999,
+          author_login: "alice-dev",
+          branch: "t/TASK-000001/7",
+          title: "TASK-000001 graph-curation: edit profile",
+        },
+        commits: [{ sha: "c".repeat(40), message: gcMsg }],
+        files: [{ path: "people/u999.md", status: "added", bytes: 100 }],
+        contents: { "people/u999.md": "---\nid: u999\nlogin: Alice-Dev\n---\nbio\n" },
+        baseContents: {},
+        lease: { status: "active", lease: "LSE-000007", task_kind: "graph-curation" },
+      }),
+      policy,
+    );
+    expect(honestOwnProfile.issues).not.toContainEqual({ path: "people/u999.md", rule: "paths.foreign-profile" });
   });
 
   it("SEC-INF-H01: queuedHead detects post-enqueue modified, removed, and renamed files absent from the merge group", async () => {

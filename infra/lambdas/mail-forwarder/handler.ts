@@ -88,6 +88,12 @@ export function locate(n: SesNotification, cfg: Pick<ForwarderConfig, "bucket" |
 }
 
 const lower = (s: string) => s.trim().toLowerCase();
+const SHRINCS_RECIPIENT_RE = /^[^@\s]+@(?:[a-z0-9-]+\.)*shrincs\.review$/i;
+
+function isShrincsRecipient(raw: string): boolean {
+  const addr = lower(firstAddress(raw) ?? raw);
+  return SHRINCS_RECIPIENT_RE.test(addr);
+}
 
 export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
   const self = lower(cfg.forwardFrom);
@@ -155,7 +161,10 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
     }
     // Loops: bounces and replies to the forwarder itself, and anything that claims to come from it.
     const recipients = (n.receipt?.recipients ?? n.mail?.destination ?? []).map(lower);
-    if (recipients.length > 0 && recipients.every((r) => r === self)) return "skipped-loop";
+    if (!recipients.some(isShrincsRecipient)) {
+      return yield* Effect.fail(new Error("mail-forwarder: refusing notification without an @shrincs.review recipient"));
+    }
+    if (recipients.length > 0 && recipients.every((r) => (firstAddress(r) ?? r) === self)) return "skipped-loop";
     const fromAddrs = (n.mail?.commonHeaders?.from ?? []).map((f) => lower(firstAddress(f) ?? ""));
     if (fromAddrs.includes(self) || lower(n.mail?.source ?? "") === self) return "skipped-loop";
 
@@ -168,12 +177,14 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
     const dmarcStatus = n.receipt?.dmarcVerdict?.status;
     if (dmarcStatus === "FAIL" && lower(n.receipt?.dmarcPolicy ?? "") === "reject") return "dropped-dmarc";
 
-    if (n.receipt?.virusVerdict?.status === "FAIL" || n.receipt?.virusVerdict?.status === "PROCESSING_FAILED") {
-      const reason = n.receipt.virusVerdict.status === "FAIL" ? "virus scan failed" : "virus scan processing failed";
-      return yield* notice(n, loc, reason, "notice-virus");
-    }
+    // Verify SES actually stored the object in S3 before emitting any virus/size/rejection notice or reading body bytes.
     const head = yield* Effect.tryPromise({ try: () => ports.store.head(loc.bucket, loc.key), catch: (error) => error });
     if (!head) return yield* Effect.fail(new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} not found`));
+
+    if (n.receipt?.virusVerdict?.status === "FAIL" || n.receipt?.virusVerdict?.status === "PROCESSING_FAILED") {
+      const reason = n.receipt.virusVerdict.status === "FAIL" ? "virus scan failed" : "virus scan processing failed";
+      return yield* notice(n, loc, reason, "notice-virus", head.size);
+    }
     // The rewrite changes the header size by well under 4 KiB; skip the download when it cannot fit anyway.
     if (head.size > cfg.maxRawBytes + 4096) {
       return yield* notice(n, loc, "too large for SES", "notice-too-large", head.size);

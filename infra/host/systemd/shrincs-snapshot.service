@@ -14,7 +14,7 @@ WorkingDirectory=/var/lib/shrincs
 Environment=CONTENT_ROOT=/opt/shrincs/current/content
 Environment=DB_PATH=/var/lib/shrincs/api.sqlite
 EnvironmentFile=/etc/shrincs/api.env
-ExecStart=/opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js snapshot
+ExecStart=/usr/bin/flock /var/lib/shrincs/.maint.lock /opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js snapshot
 ExecStopPost=-/usr/bin/find /var/lib/shrincs/tmp -maxdepth 1 -type f -name "snapshot-*.sqlite*" -delete
 # 900 s killed most runs on 2026-12-24 (38 of 96 uploaded, none for 110 min on 12-25): an 820 MB zstd snapshot at idle
 # priority on the loaded host took 13.9 min. A run past 15 min skips the next timer tick instead of overlapping, since systemd

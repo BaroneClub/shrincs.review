@@ -81,8 +81,11 @@ fn draft_questions(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
 fn precheck_question(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     let a = attempt(app::require_auth(ctx, c))?;
     attempt(auth::check_origin_and_csrf(ctx, &a, c.header("origin").as_deref(), c.header("x-csrf-token").as_deref()))?;
+    if !c.charged && !attempt(crate::throughput::is_schnitzel(ctx, a.person))? {
+        attempt(app::contributor_mutation(ctx, a.person))?;
+    }
     let body = attempt(parse_json_object(&read_body(c, PUBLIC_BODY_LIMIT)?))?;
-    Ok(Reply::json_reply(&attempt(question_intake::precheck_question(ctx, &body))?))
+    Ok(Reply::json_reply(&attempt(question_intake::precheck_question_for(ctx, a.person, &body))?))
 }
 fn accept_answer(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
     let n = c.param("n");

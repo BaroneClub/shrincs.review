@@ -118,6 +118,9 @@ export class TrainCheckError extends Schema.TaggedError<TrainCheckError>()(
   },
 ) {}
 
+/** Cap on sequential `passesAlone` solo test probes in a single batch check round before falling back to halving. */
+export const MAX_SOLO_PROBES = 4;
+
 export class TrainStateError extends Schema.TaggedError<TrainStateError>()(
   "Train.StateError",
   {
@@ -1566,7 +1569,7 @@ export const layer = Layer.effect(
           for (const [p, why] of failingRecordPaths(x, added.keys())) if (!named.has(added.get(p)!)) named.set(added.get(p)!, why);
         }
         const entries = batch.entries.map((e) => e.number);
-        if (named.size > 0) {
+        if (named.size > 0 && (entries.length === 1 || named.size <= MAX_SOLO_PROBES)) {
           // Index record IDs added by each PR in this batch so cross-record rules (`[follow-up.duplicate]` and
           // `[prior-work.citation-required]`) can be classified directly without running a full solo `checks.run` per PR:
           // - if a cited/duplicate record is already on `main` (not added by another PR in this batch), the PR is
@@ -1578,6 +1581,8 @@ export const layer = Layer.effect(
             const m = /(?:^|\/)((?:GRV|FND|LEAD|REV|COV)-\d+)(?:\/|\.md$)/.exec(p);
             if (m && !addedRecordOwner.has(m[1]!)) addedRecordOwner.set(m[1]!, ownerPr);
           }
+          const dropsBeforeNamed = report.dropped.length;
+          const survivedAlone = new Set<number>();
           // A rule that compares records (a duplicate follow-up, a reused ID) names the later record, whichever PR
           // caused the clash. Any other named failure in a multi-PR batch is checked again alone: only one that fails
           // on its own is dropped as `checks-failed`, which closes it. One that passes alone waits for the next cycle.
@@ -1586,7 +1591,10 @@ export const layer = Layer.effect(
               const dupMatch = /\[follow-up\.duplicate\].*\bduplicates\s+(?:LEAD-auto-)?((?:GRV|FND|LEAD|REV|COV)-\d+)/.exec(why);
               if (dupMatch) {
                 const dupOwner = addedRecordOwner.get(dupMatch[1]!);
-                if (dupOwner !== undefined && dupOwner !== n) continue;
+                if (dupOwner !== undefined && dupOwner !== n) {
+                  survivedAlone.add(n);
+                  continue;
+                }
                 report.dropped.push({ number: n, reason: "checks-failed", detail: why });
                 continue;
               }
@@ -1601,7 +1609,10 @@ export const layer = Layer.effect(
                     report.dropped.push({ number: n, reason: "checks-failed", detail: why });
                     continue;
                   }
-                  if (citedIds.every((id) => addedRecordOwner.get(id) !== n)) continue;
+                  if (citedIds.every((id) => addedRecordOwner.get(id) !== n)) {
+                    survivedAlone.add(n);
+                    continue;
+                  }
                 }
               }
             }
@@ -1613,7 +1624,10 @@ export const layer = Layer.effect(
               );
               const aloneResult = alone.entries.length === 1 ? yield* checks.run(alone) : undefined;
               ms.checks += (yield* Clock.currentTimeMillis) - t;
-              if (aloneResult?.ok === true) continue;
+              if (aloneResult?.ok === true) {
+                survivedAlone.add(n);
+                continue;
+              }
               // Timing out alone proves nothing either: keep the PR and end the cycle.
               const aloneTimedOut = aloneResult === undefined ? undefined : timedOutStep(aloneResult.steps);
               if (aloneTimedOut !== undefined) {
@@ -1623,7 +1637,13 @@ export const layer = Layer.effect(
             }
             report.dropped.push({ number: n, reason: "checks-failed", detail: why });
           }
-          pool = pool.filter((c) => entries.includes(c.number) && !named.has(c.number));
+          // When >1 PRs were named and EVERY named PR passed alone (zero PRs dropped), keep the oldest named PR in
+          // `pool` and defer only the other named PRs so a 2-PR symmetrical collision never empties `pool` and livelocks.
+          const keepOldest =
+            named.size > 1 && report.dropped.length === dropsBeforeNamed && survivedAlone.size === named.size
+              ? pool.find((c) => entries.includes(c.number) && survivedAlone.has(c.number))?.number
+              : undefined;
+          pool = pool.filter((c) => entries.includes(c.number) && (!named.has(c.number) || c.number === keepOldest));
         } else {
           // Verify bare `base` once before blaming or bisecting unattributed failures so an environmental or base-tree
           // crash (e.g. Vitest EACCES, #108047) aborts cleanly instead of bisecting and auto-closing innocent PRs.
@@ -2130,13 +2150,9 @@ export const layer = Layer.effect(
             .filter((e) => !out.has(e.number))
             .map((e) => ({ number: e.number, headOid: e.headOid, title: st.eligible.get(e.number)?.title ?? "" }));
           if (vRound >= 3 || keep.length === 0 || keep.some((c) => !c.title)) return yield* finish();
+          const dropsBeforeVerdictRebuild = b.dropped.length;
           const rebuiltOpt = yield* buildChecked(base, keep, when, b, ms);
-          for (const d of b.dropped) {
-            if (!st.parked.has(d.number)) {
-              yield* park(d.number, d.reason, d.reason === "head-missing" || d.reason === "head-moved");
-              yield* stateSink.prState(d.number, "dropped", { reason: d.reason, ...(d.detail ? { detail: d.detail } : {}) });
-            }
-          }
+          yield* processDrops(b.dropped.slice(dropsBeforeVerdictRebuild));
           if (Option.isNone(rebuiltOpt)) return yield* finish();
           batch = rebuiltOpt.value;
           b.tip = batch.tip;

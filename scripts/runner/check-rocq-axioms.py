@@ -34,15 +34,20 @@ VALID_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_
 
 ADMITTED_RE = re.compile(r"\bAdmitted\b")
 ADMIT_TACTIC_RE = re.compile(r"\b(admit|give_up)\b")
+_MODIFIER_PREFIX = (
+    r"(?:(?:Local|Global|Export|export|local|global|Program|Polymorphic|Monomorphic"
+    r"|Time|Timeout\s+\d+|Cumulative|NonCumulative|Private|Canonical|Coercion|Opaque|Transparent)\s+)*"
+)
+
 AXIOM_CMD_RE = re.compile(
-    r"(?:\A|(?<=[\s.;]))(?:(?:Local|Global)\s+)?(Axioms?|Parameters?|Conjectures?)\b"
+    r"(?:\A|(?<=[\s.;]))" + _MODIFIER_PREFIX + r"(Axioms?|Parameters?|Conjectures?)\b"
 )
 DECLARE_ML_RE = re.compile(r"\bDeclare\s+ML\s+Module\b")
 VERNAC_IO_RE = re.compile(
-    r"(?:\A|(?<=\.))\s*(?:(?:Local|Global)\s+)?(Load|Redirect)\b"
+    r"(?:\A|(?<=\.))\s*" + _MODIFIER_PREFIX + r"(Load|Redirect)\b"
 )
 EXTRACT_RE = re.compile(
-    r"(?:\A|(?<=\.))\s*(?:(?:Recursive|Separate)\s+)?(Extract(?:ion)?)\b"
+    r"(?:\A|(?<=\.))\s*(?:(?:Recursive|Separate)\s+)?" + _MODIFIER_PREFIX + r"(Extract(?:ion)?)\b"
 )
 UNSAFE_RE = re.compile(
     r"\b(Unsafe|bypass_check)\b|\bUnset\s+(?:Guard|Positivity|Universe)\s+Checking\b"
@@ -53,15 +58,18 @@ UNSAFE_FLAG_RE = re.compile(
 )
 
 SECTION_OR_VAR_RE = re.compile(
-    r"(?:\A|(?<=\.))\s*(?:(?:Local|Global)\s+)?(Section|End|Variables?|Hypothes(?:is|es))\s+([A-Za-z_][A-Za-z0-9_']*)"
+    r"(?:\A|(?<=\.))\s*(" + _MODIFIER_PREFIX + r")(Section|End|Variables?|Hypothes(?:is|es)|Context)\b"
+    r"(?:\s+([A-Za-z_][A-Za-z0-9_']*))?"
 )
 DECL_RE = re.compile(
-    r"(?:\A|(?<=\.))\s*(?:(?:Local|Global|Program|Polymorphic|Monomorphic)\s+)*"
-    r"(?:Theorem|Lemma|Proposition|Corollary|Fact|Remark|Example|Definition|Fixpoint|CoFixpoint|Instance|Let|Equations)\s+"
-    r"([A-Za-z_][A-Za-z0-9_']*)"
+    r"(?:\A|(?<=\.))\s*" + _MODIFIER_PREFIX
+    + r"(?:Theorem|Lemma|Proposition|Corollary|Fact|Remark|Example|Definition|SubClass|Fixpoint|CoFixpoint"
+    + r"|Instance|Structure|Canonical|Coercion(?![^.]*>->)|Let|Equations|Function|Derive)\s+"
+    + r"([A-Za-z_][A-Za-z0-9_']*)"
 )
-ANONYMOUS_GOAL_RE = re.compile(r"(?:\A|(?<=\.))\s*Goal\b")
+ANONYMOUS_GOAL_RE = re.compile(r"(?:\A|(?<=\.))\s*" + _MODIFIER_PREFIX + r"Goal\b")
 PROOF_BODY_RE = re.compile(r"(?:\A|(?<=\.))\s*(?:Proof|Qed|Defined)\b")
+PROOF_END_RE = re.compile(r"(?:\A|(?<=\.))\s*(?:Qed|Defined)\b")
 PREBUILT_ROCQ_SUFFIXES = {".vo", ".vos", ".vok", ".vio", ".glob"}
 PROJECT_FILE_NAMES = {"_CoqProject", "_RocqProject"}
 
@@ -147,6 +155,48 @@ def mask_rocq_strings(src: str) -> str:
     return "".join(out)
 
 
+def strip_rocq_attributes(src: str) -> tuple[str, list[tuple[int, str]]]:
+    """Blank balanced Rocq `#[...]` attribute blocks while preserving offsets and newlines.
+
+    Also returns `(end_offset, inner_text)` for each stripped attribute block so callers can inspect
+    locality attributes (`global`, `export`) preceding a command.
+    """
+    out = list(src)
+    attrs: list[tuple[int, str]] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        if src[i] == "#" and i + 1 < n and src[i + 1] == "[":
+            depth = 0
+            j = i + 1
+            while j < n:
+                if src[j] == "[":
+                    depth += 1
+                elif src[j] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+                j += 1
+            inner = src[i + 2 : max(i + 2, j - 1)]
+            attrs.append((j, inner))
+            for k in range(i, j):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = j
+            continue
+        i += 1
+    return "".join(out), attrs
+
+
+def _has_global_or_export_attr(attrs: list[tuple[int, str]], src: str, cmd_pos: int) -> bool:
+    for end_pos, inner in attrs:
+        if end_pos <= cmd_pos and src[end_pos:cmd_pos].strip() == "":
+            if re.search(r"\b(?:global|export)\b", inner, re.IGNORECASE):
+                return True
+    return False
+
+
 def _line_of(src: str, pos: int) -> int:
     return src.count("\n", 0, pos) + 1
 
@@ -184,6 +234,7 @@ def scan_file(path: Path) -> list[dict]:
     text = path.read_text(encoding="utf-8", errors="replace")
     cleaned = strip_rocq_comments(text)
     code_view = mask_rocq_strings(cleaned)
+    attr_stripped, attr_blocks = strip_rocq_attributes(code_view)
     violations: list[dict] = []
 
     for m in ADMITTED_RE.finditer(code_view):
@@ -200,39 +251,45 @@ def scan_file(path: Path) -> list[dict]:
             "kind": "admit",
             "detail": f"forbidden `{m.group(1)}`",
         })
-    for m in AXIOM_CMD_RE.finditer(code_view):
+    for m in AXIOM_CMD_RE.finditer(attr_stripped):
         kw = m.group(1)
         low = kw.lower()
         kind = "custom-axiom" if low.startswith("axiom") else "parameter" if low.startswith("parameter") else "conjecture"
         violations.append({
             "file": str(path),
-            "line": _line_of(code_view, m.start(1)),
+            "line": _line_of(attr_stripped, m.start(1)),
             "kind": kind,
             "detail": f"forbidden `{kw}` declaration",
         })
 
-    # Track Section ... End nesting so global Variable/Hypothesis forms are rejected while
-    # properly closed Section-local variables remain valid.
+    # Track Section ... End nesting so global Variable/Hypothesis/Context forms (and Global/#[global]/#[export]
+    # overrides or unclosed Sections) are rejected while properly closed Section-local assumptions remain valid.
     section_stack: list[tuple[str, list[tuple[int, str]]]] = []
-    for m in SECTION_OR_VAR_RE.finditer(code_view):
-        kw = m.group(1)
-        ident = m.group(2)
-        line_no = _line_of(code_view, m.start(1))
+    for m in SECTION_OR_VAR_RE.finditer(attr_stripped):
+        mods = m.group(1) or ""
+        kw = m.group(2)
+        ident = m.group(3) or ""
+        line_no = _line_of(attr_stripped, m.start(2))
         if kw == "Section":
-            section_stack.append((ident, []))
+            if ident:
+                section_stack.append((ident, []))
         elif kw == "End":
-            if section_stack and section_stack[-1][0] == ident:
+            if ident and section_stack and section_stack[-1][0] == ident:
                 section_stack.pop()
         else:
-            if not section_stack:
+            desc = f"{kw} {ident}".strip()
+            forced_global = bool(re.search(r"\b(?:Global|Export|global|export)\b", mods)) or _has_global_or_export_attr(
+                attr_blocks, attr_stripped, m.start(2)
+            )
+            if not section_stack or forced_global:
                 violations.append({
                     "file": str(path),
                     "line": line_no,
                     "kind": "global-variable",
-                    "detail": f"global `{kw} {ident}` acts as an axiom outside a Section",
+                    "detail": f"global `{desc}` acts as an axiom outside a Section",
                 })
             else:
-                section_stack[-1][1].append((line_no, f"{kw} {ident}"))
+                section_stack[-1][1].append((line_no, desc))
     for sec_name, pending_vars in section_stack:
         for line_no, desc in pending_vars:
             violations.append({
@@ -249,18 +306,18 @@ def scan_file(path: Path) -> list[dict]:
             "kind": "declare-ml-module",
             "detail": "forbidden `Declare ML Module`",
         })
-    for m in VERNAC_IO_RE.finditer(code_view):
+    for m in VERNAC_IO_RE.finditer(attr_stripped):
         kw = m.group(1)
         violations.append({
             "file": str(path),
-            "line": _line_of(code_view, m.start(1)),
+            "line": _line_of(attr_stripped, m.start(1)),
             "kind": kw.lower(),
             "detail": f"forbidden `{kw}` command",
         })
-    for m in EXTRACT_RE.finditer(code_view):
+    for m in EXTRACT_RE.finditer(attr_stripped):
         violations.append({
             "file": str(path),
-            "line": _line_of(code_view, m.start(1)),
+            "line": _line_of(attr_stripped, m.start(1)),
             "kind": "extract",
             "detail": f"forbidden `{m.group(1)}` command",
         })
@@ -348,7 +405,44 @@ def collect_rocq_files(targets: list[str]) -> list[Path]:
 def extract_declarations(path: Path) -> list[str]:
     text = path.read_text(encoding="utf-8", errors="replace")
     code_view = mask_rocq_strings(strip_rocq_comments(text))
-    return list(dict.fromkeys(m.group(1) for m in DECL_RE.finditer(code_view)))
+    attr_stripped, _ = strip_rocq_attributes(code_view)
+    return list(dict.fromkeys(m.group(1) for m in DECL_RE.finditer(attr_stripped)))
+
+
+def parse_rocqchk_axioms(chk_out: str) -> list[str]:
+    """Extract global axioms reported under `* Axioms:` in `rocqchk -o` / `coqchk -o` output.
+
+    Returns an empty list iff no `* Axioms:` section is present or it explicitly states `<none>`.
+    """
+    lines = chk_out.splitlines()
+    axioms: list[str] = []
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        m = re.match(r"^\*\s*Axioms\s*:\s*(.*)$", stripped)
+        if not m:
+            i += 1
+            continue
+        inline = m.group(1).strip()
+        if inline == "<none>":
+            i += 1
+            continue
+        if inline:
+            axioms.append(inline)
+        i += 1
+        found_section_item = bool(inline)
+        while i < len(lines):
+            sub = lines[i].strip()
+            if sub.startswith("*") or sub.startswith("==="):
+                break
+            if sub:
+                if sub != "<none>":
+                    axioms.append(sub)
+                found_section_item = True
+            i += 1
+        if not found_section_item:
+            axioms.append("<unparsed-axioms-block>")
+    return axioms
 
 
 def run_rocq_kernel_check(rocq_dir: Path, files: list[Path]) -> list[dict]:
@@ -414,9 +508,9 @@ def run_rocq_kernel_check(rocq_dir: Path, files: list[Path]) -> list[dict]:
             })
             continue
 
-        # 1. Independent kernel check (`rocqchk` / `coqchk`).
+        # 1. Independent kernel check (`rocqchk -o` / `coqchk -o`), rejecting any global `* Axioms:` other than `<none>`.
         chk_proc = subprocess.run(
-            [checker, "-Q", str(resolved_root), "", mod],
+            [checker, "-o", "-Q", str(resolved_root), "", mod],
             cwd=str(resolved_root),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -431,11 +525,21 @@ def run_rocq_kernel_check(rocq_dir: Path, files: list[Path]) -> list[dict]:
                 "detail": f"{Path(checker).name} exited {chk_proc.returncode}: {chk_out.strip()[:200]}",
             })
             continue
+        chk_axioms = parse_rocqchk_axioms(chk_out)
+        if chk_axioms:
+            violations.append({
+                "file": str(f),
+                "line": 0,
+                "kind": "kernel-axioms-detected",
+                "detail": f"{Path(checker).name} -o reported global axioms: {', '.join(chk_axioms)[:200]}",
+            })
+            continue
 
         # 2. `Print Assumptions` check across all declared theorems/lemmas/definitions/instances.
         raw_text = f.read_text(encoding="utf-8", errors="replace")
         code_view = mask_rocq_strings(strip_rocq_comments(raw_text))
-        if ANONYMOUS_GOAL_RE.search(code_view):
+        attr_stripped, _ = strip_rocq_attributes(code_view)
+        if ANONYMOUS_GOAL_RE.search(attr_stripped):
             violations.append({
                 "file": str(f),
                 "line": 0,
@@ -444,14 +548,19 @@ def run_rocq_kernel_check(rocq_dir: Path, files: list[Path]) -> list[dict]:
             })
             continue
         decls = extract_declarations(f)
+        proof_end_count = len(PROOF_END_RE.findall(attr_stripped))
+        if len(decls) < proof_end_count or (not decls and PROOF_BODY_RE.search(attr_stripped)):
+            violations.append({
+                "file": str(f),
+                "line": 0,
+                "kind": "unaudited-proof-declarations",
+                "detail": (
+                    f"extracted {len(decls)} named declaration(s) but found {proof_end_count} "
+                    "Qed/Defined proof block(s) for `Print Assumptions`"
+                ),
+            })
+            continue
         if not decls:
-            if PROOF_BODY_RE.search(code_view):
-                violations.append({
-                    "file": str(f),
-                    "line": 0,
-                    "kind": "unaudited-proof-declarations",
-                    "detail": "file contains Proof/Qed/Defined but no named declarations were extracted for `Print Assumptions`",
-                })
             continue
         if not compiler_cmd:
             violations.append({

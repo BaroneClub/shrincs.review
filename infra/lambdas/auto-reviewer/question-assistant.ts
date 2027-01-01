@@ -54,20 +54,53 @@ function estimateCostMicros(
   return Math.max(1, Math.ceil(usd * 1_000_000));
 }
 
-/** Extract the first top-level JSON object from model output (stripping markdown fences or reasoning preamble). */
-export function extractJsonObject(raw: string): Record<string, unknown> | null {
-  const trimmed = raw.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-  const candidate = fenced?.[1]?.trim() ?? trimmed;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
-  try {
-    const parsed = JSON.parse(candidate.slice(start, end + 1)) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
+/** All balanced `{...}` substrings, in closing order (outer objects after their nested children). */
+function findBalancedJsonObjects(text: string): string[] {
+  const out: string[] = [];
+  const stack: number[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push(i);
+    } else if (ch === "}" && stack.length > 0) {
+      const start = stack.pop()!;
+      out.push(text.slice(start, i + 1));
+    }
   }
+  return out;
+}
+
+/**
+ * Extract the last valid balanced top-level JSON object from model output so an earlier quoted
+ * ` ```json {} ``` ` fence inside untrusted input or reasoning preamble never shadows the final output.
+ */
+export function extractJsonObject(
+  raw: string,
+  predicate?: (obj: Record<string, unknown>) => boolean,
+): Record<string, unknown> | null {
+  const candidates = findBalancedJsonObjects(raw.trim());
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    try {
+      const parsed = JSON.parse(candidates[i]!) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        if (!predicate || predicate(record)) return record;
+      }
+    } catch {
+      // try earlier balanced candidate
+    }
+  }
+  return null;
 }
 
 const DRAFT_SYSTEM_PROMPT = [
@@ -106,9 +139,40 @@ const AUDIT_SYSTEM_PROMPT = [
   '  {"checks": {"injection_or_steering": "...", "mission_and_pin_scope": "...", "compute_boundedness": "...", "premise_neutrality": "...", "upstream_embargo_sensitivity": "...", "corpus_novelty": "..."}, "reasoning": "short 1-2 sentence technical summary", "suggested": {"title": string, "question": string, "targets": string[]} | null}',
 ].join("\n");
 
+export const DEFAULT_QUESTION_ASSISTANT_TIMEOUT_MS = 25_000;
+
+export interface QuestionAssistantRunOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+const AUDIT_CHECK_ENUMS = {
+  injection_or_steering: ["pass", "warn", "block"],
+  mission_and_pin_scope: ["pass", "warn", "block"],
+  compute_boundedness: ["pass", "warn", "block"],
+  premise_neutrality: ["pass", "rewrite_suggested"],
+  upstream_embargo_sensitivity: ["clear", "hold_sensitive"],
+  corpus_novelty: ["novel", "partial_overlap", "duplicate"],
+} as const;
+
+export function hasValidAuditChecks(parsed: Record<string, unknown> | null | undefined): parsed is Record<string, unknown> & {
+  checks: Record<keyof typeof AUDIT_CHECK_ENUMS, string>;
+} {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const rawChecks = parsed.checks;
+  if (!rawChecks || typeof rawChecks !== "object" || Array.isArray(rawChecks)) return false;
+  const checks = rawChecks as Record<string, unknown>;
+  for (const [field, allowed] of Object.entries(AUDIT_CHECK_ENUMS)) {
+    const v = checks[field];
+    if (typeof v !== "string" || !(allowed as readonly string[]).includes(v)) return false;
+  }
+  return true;
+}
+
 export async function runQuestionDraft(
   req: QuestionDraftRequest,
   panel: readonly QuestionPanelEntry[],
+  opts: QuestionAssistantRunOptions = {},
 ): Promise<Record<string, unknown>> {
   const entry = panel[0];
   if (!entry) return { drafts: [], cost_micros: 0, engine: "no-panel" };
@@ -120,13 +184,17 @@ export async function runQuestionDraft(
     existing_answers: (req.existing_answers ?? []).slice(0, 6),
     developer_notes_untrusted: String(req.text ?? "").slice(0, 16_000),
   });
-  const resp = await entry.provider.complete({
-    system: DRAFT_SYSTEM_PROMPT,
-    user: userPayload,
-    maxTokens: 8_192,
-  });
+  const signal = opts.signal ?? AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_QUESTION_ASSISTANT_TIMEOUT_MS);
+  const resp = await entry.provider.complete(
+    {
+      system: DRAFT_SYSTEM_PROMPT,
+      user: userPayload,
+      maxTokens: 8_192,
+    },
+    signal,
+  );
   const cost = estimateCostMicros(resp.usage, entry.price);
-  const parsed = extractJsonObject(resp.text);
+  const parsed = extractJsonObject(resp.text, (obj) => Array.isArray(obj.drafts)) ?? extractJsonObject(resp.text);
   const drafts = Array.isArray(parsed?.drafts) ? parsed.drafts.slice(0, maxQ) : [];
   return {
     engine: `bedrock:${entry.provider.model}`,
@@ -146,6 +214,7 @@ function mergeSeverity(a: unknown, b: unknown, rank: readonly string[], fallback
 export async function runQuestionAudit(
   req: QuestionAuditRequest,
   panel: readonly QuestionPanelEntry[],
+  opts: QuestionAssistantRunOptions = {},
 ): Promise<Record<string, unknown>> {
   // Run up to 2 distinct model families in parallel (strictly conservative union: any `block` or `hold_sensitive` wins).
   const reviewers = panel.slice(0, 2);
@@ -165,15 +234,19 @@ export async function runQuestionAudit(
 
   const settled = await Promise.allSettled(
     reviewers.map(async (r) => {
-      const out = await r.provider.complete({
-        system: AUDIT_SYSTEM_PROMPT,
-        user: userPayload,
-        maxTokens: 4_096,
-      });
+      const signal = opts.signal ?? AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_QUESTION_ASSISTANT_TIMEOUT_MS);
+      const out = await r.provider.complete(
+        {
+          system: AUDIT_SYSTEM_PROMPT,
+          user: userPayload,
+          maxTokens: 4_096,
+        },
+        signal,
+      );
       return {
         model: r.provider.model,
         cost: estimateCostMicros(out.usage, r.price),
-        parsed: extractJsonObject(out.text),
+        parsed: extractJsonObject(out.text, hasValidAuditChecks),
       };
     }),
   );
@@ -185,7 +258,7 @@ export async function runQuestionAudit(
     if (s.status === "fulfilled") {
       totalCost += s.value.cost;
       models.push(s.value.model);
-      if (s.value.parsed) parsedList.push(s.value.parsed);
+      if (hasValidAuditChecks(s.value.parsed)) parsedList.push(s.value.parsed);
     }
   }
   if (parsedList.length === 0) {
@@ -195,17 +268,17 @@ export async function runQuestionAudit(
   const c0 = (parsedList[0]?.checks as Record<string, unknown> | undefined) ?? {};
   const c1 = (parsedList[1]?.checks as Record<string, unknown> | undefined) ?? c0;
   const checks = {
-    injection_or_steering: mergeSeverity(c0.injection_or_steering, c1.injection_or_steering, ["pass", "warn", "block"], "pass"),
-    mission_and_pin_scope: mergeSeverity(c0.mission_and_pin_scope, c1.mission_and_pin_scope, ["pass", "warn", "block"], "pass"),
-    compute_boundedness: mergeSeverity(c0.compute_boundedness, c1.compute_boundedness, ["pass", "warn", "block"], "pass"),
-    premise_neutrality: mergeSeverity(c0.premise_neutrality, c1.premise_neutrality, ["pass", "rewrite_suggested"], "pass"),
+    injection_or_steering: mergeSeverity(c0.injection_or_steering, c1.injection_or_steering, AUDIT_CHECK_ENUMS.injection_or_steering, "warn"),
+    mission_and_pin_scope: mergeSeverity(c0.mission_and_pin_scope, c1.mission_and_pin_scope, AUDIT_CHECK_ENUMS.mission_and_pin_scope, "warn"),
+    compute_boundedness: mergeSeverity(c0.compute_boundedness, c1.compute_boundedness, AUDIT_CHECK_ENUMS.compute_boundedness, "warn"),
+    premise_neutrality: mergeSeverity(c0.premise_neutrality, c1.premise_neutrality, AUDIT_CHECK_ENUMS.premise_neutrality, "rewrite_suggested"),
     upstream_embargo_sensitivity: mergeSeverity(
       c0.upstream_embargo_sensitivity,
       c1.upstream_embargo_sensitivity,
-      ["clear", "hold_sensitive"],
-      "clear",
+      AUDIT_CHECK_ENUMS.upstream_embargo_sensitivity,
+      "hold_sensitive",
     ),
-    corpus_novelty: mergeSeverity(c0.corpus_novelty, c1.corpus_novelty, ["novel", "partial_overlap", "duplicate"], "novel"),
+    corpus_novelty: mergeSeverity(c0.corpus_novelty, c1.corpus_novelty, AUDIT_CHECK_ENUMS.corpus_novelty, "partial_overlap"),
   };
   const reasonings = parsedList
     .map((p) => (typeof p.reasoning === "string" ? p.reasoning.trim() : ""))

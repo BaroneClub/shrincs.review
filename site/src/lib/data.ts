@@ -143,6 +143,21 @@ for (const sp of snapshot.people) {
   p.tier_inputs = sp.tier_inputs ?? {};
   p.implementer = sp.implementer ?? null;
 }
+const reservedGovernanceLogins = new Map<string, number>();
+for (const m of repo.governance.maintainers) {
+  noteLogin(m.id, m.login);
+  person(m.id).maintainer = true;
+  if (typeof m.login === "string" && GITHUB_LOGIN_RE.test(m.login)) {
+    reservedGovernanceLogins.set(m.login.toLowerCase(), m.id);
+  }
+}
+for (const b of repo.governance.badges) {
+  noteLogin(b.id, b.login);
+  if (!b.revoked) person(b.id).badge = true;
+  if (typeof b.login === "string" && GITHUB_LOGIN_RE.test(b.login) && !reservedGovernanceLogins.has(b.login.toLowerCase())) {
+    reservedGovernanceLogins.set(b.login.toLowerCase(), b.id);
+  }
+}
 export const peopleFileByUid = new Map<number, RepoContent["people"][number]>();
 for (const f of repo.people) {
   const m = /\/u(\d+)\.md$/.exec(f.path);
@@ -151,15 +166,11 @@ for (const f of repo.people) {
     if (!peopleFileByUid.has(uid)) peopleFileByUid.set(uid, f);
   }
   const id = Number(String(f.data.id ?? f.path.split("/").pop()?.replace(/\.md$/, "")).replace(/^u/, ""));
-  noteLogin(id, f.data.login);
-}
-for (const m of repo.governance.maintainers) {
-  noteLogin(m.id, m.login);
-  person(m.id).maintainer = true;
-}
-for (const b of repo.governance.badges) {
-  noteLogin(b.id, b.login);
-  if (!b.revoked) person(b.id).badge = true;
+  const candidateLogin = typeof f.data.login === "string" ? f.data.login : undefined;
+  const reservedOwner = candidateLogin ? reservedGovernanceLogins.get(candidateLogin.toLowerCase()) : undefined;
+  if (reservedOwner === undefined || reservedOwner === id) {
+    noteLogin(id, candidateLogin);
+  }
 }
 for (const x of repo.governance.exceptions ?? []) {
   noteLogin(x.id, x.login);

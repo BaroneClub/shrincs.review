@@ -389,18 +389,45 @@ describe("scripts/ops/enforce-issue-hygiene.ts", () => {
     expect(a).toMatchObject({ repo: "shrincsnet/shrincs.review", sinceMinutes: 30, apply: true, blockOrg: true });
   });
 
-  it("loads earned-trust contributors from people/ and --known-contributors", () => {
+  it("loads logins from people/ front-matter only (never trusting people/* for maintainer/tier/mergedCount) and loads maintainers strictly from maintainersFile (plat-07)", () => {
     const dir = mkdtempSync(join(tmpdir(), "sg-people-"));
     try {
-      writeFileSync(join(dir, "alice.md"), "---\nlogin: alice\ntier: T2\n---\n");
-      writeFileSync(join(dir, "bare.md"), "---\nlogin: bareuser\ntier: T1\nmerged_count: 0\n---\n");
+      // Self-authored people/* claiming maintainer: true, tier: T5, merged_count: 99 in front matter OR body must NEVER elevate trust!
+      writeFileSync(
+        join(dir, "u999.md"),
+        "---\nid: u999\nlogin: selfclaimed\nmaintainer: true\ntier: T5\nmerged_count: 99\n---\nmaintainer: true\nlogin: bodyvictim\n",
+      );
+      // Markdown file without front matter (body-only `login:` / `maintainer: true`) must be ignored completely!
+      writeFileSync(join(dir, "nofm.md"), "login: bodyonly\nmaintainer: true\ntier: T4\n");
+      // JSON people file must only record login presence, never maintainer/tier/mergedCount.
+      writeFileSync(
+        join(dir, "u888.json"),
+        JSON.stringify({ login: "jsonuser", maintainer: true, tier: "T5", mergedCount: 42 }),
+      );
       const listFile = join(dir, "known.txt");
       writeFileSync(listFile, "# comment\nbob\n");
-      const map = loadKnownContributors({ peopleDir: dir, knownContributors: listFile });
-      expect(map.get("alice")?.tier).toBe("T2");
+      const maintFile = join(dir, "maintainers.yaml");
+      writeFileSync(
+        maintFile,
+        'maintainers:\n  - id: 6456095\n    login: "Rob1Ham"\n    since: "2026-12-10"\n',
+      );
+
+      const map = loadKnownContributors({
+        peopleDir: dir,
+        knownContributors: listFile,
+        maintainersFile: maintFile,
+      });
+      expect(map.get("selfclaimed")).toEqual({});
+      expect(map.get("jsonuser")).toEqual({});
+      expect(map.has("bodyvictim")).toBe(false);
+      expect(map.has("bodyonly")).toBe(false);
       expect(map.get("bob")?.mergedCount).toBe(1);
-      // bareuser is loaded with tier T1 + mergedCount 0 so resolveTrustLevel STILL treats them as untrusted!
-      expect(resolveTrustLevel({ authorLogin: "bareuser", authorAssociation: "NONE", person: map.get("bareuser") })).toBe("untrusted");
+      expect(map.get("rob1ham")?.maintainer).toBe(true);
+
+      expect(resolveTrustLevel({ authorLogin: "selfclaimed", authorAssociation: "NONE", person: map.get("selfclaimed") })).toBe("untrusted");
+      expect(resolveTrustLevel({ authorLogin: "jsonuser", authorAssociation: "NONE", person: map.get("jsonuser") })).toBe("untrusted");
+      expect(resolveTrustLevel({ authorLogin: "bob", authorAssociation: "NONE", person: map.get("bob") })).toBe("contributor");
+      expect(resolveTrustLevel({ authorLogin: "Rob1Ham", authorAssociation: "NONE", person: map.get("rob1ham") })).toBe("exempt");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

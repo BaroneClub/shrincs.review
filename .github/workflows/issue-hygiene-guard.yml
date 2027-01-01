@@ -47,6 +47,7 @@ jobs:
           sparse-checkout: |
             /scripts/ops/enforce-issue-hygiene.ts
             /infra/lambdas/hygiene/spam-guard.ts
+            /governance/
             /people/
             /package.json
             /bun.lock
@@ -71,5 +72,6 @@ jobs:
           bun scripts/ops/enforce-issue-hygiene.ts \
             --repo "$GITHUB_REPOSITORY" \
             --since-minutes "$SINCE_MINUTES" \
+            --maintainers-file governance/maintainers.yaml \
             --skip-pr-comments \
             "$MODE_FLAG"

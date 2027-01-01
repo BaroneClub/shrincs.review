@@ -166,13 +166,23 @@ describe("merge-train checker isolation (train-host)", () => {
     for (const k of ["NoNewPrivileges=yes", "ProtectSystem=strict", "CapabilityBoundingSet=", "PrivateTmp=yes"]) expect(daemon).toMatch(new RegExp(`^${k}$`, "m"));
   });
 
-  it("install.sh refuses secrets in train.env, never starts the checker without the firewall, and prunes old releases and stale worktrees", () => {
+  it("install.sh refuses secrets in train.env, guards against symlink LPE, never starts the checker without the firewall, and prunes old releases and stale worktrees", () => {
     expect(install).toMatch(/\(TOKEN\|SECRET\|PRIVATE_KEY\|PASSWORD\)/);
     expect(install).toMatch(/systemctl restart shrincs-train-firewall\.service \|\| die/);
     expect(install).toMatch(/must not be in group \$TRAIN_USER/);
+    expect(install).toContain('[ ! -L "$DATA_DIR" ] || die "refusing symlink $DATA_DIR"');
+    expect(install).toContain('install -d -o root -g root -m 0751 "$DATA_DIR"');
+    expect(install).toContain("chown root:root \"$DATA_DIR\"");
+    expect(install).toContain("for sub in mirror.git staging work context deps; do");
+    expect(install).toContain('[ ! -L "$DATA_DIR/$sub" ] || die "refusing symlink $DATA_DIR/$sub"');
+    expect(install.indexOf("for svc in shrincs-merge-train.service shrincs-train-checker.service")).toBeLessThan(
+      install.indexOf('install -d -o root -g root -m 0751 "$DATA_DIR"'),
+    );
     expect(install).toContain("pruning old release");
     expect(install).toContain("CURRENT_NAME=");
     expect(install).toContain("prune_stale_worktrees");
+    expect(install).toContain('find -P "$DATA_DIR/work"');
+    expect(install).toContain('find -P "$DATA_DIR/staging"');
     expect(install).toContain("! -name 'batch-current'");
   });
 

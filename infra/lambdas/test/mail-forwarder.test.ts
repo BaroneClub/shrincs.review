@@ -344,11 +344,27 @@ describe("mail-forwarder: notices instead of the original", () => {
     expect(send.mock.calls[1]![0].raw.toString("latin1")).not.toContain(ATTACHMENT);
   });
 
-  it("virus FAIL: a notice only, the original is never read", async () => {
+  it("virus FAIL: verifies object exists in S3 via head() first, sends a notice with byte size, and never reads the body (plat-16)", async () => {
     const { store, mail, fwd } = setup();
+    const head = vi.spyOn(store, "head");
     expect((await fwd(sns(notification({ virusVerdict: { status: "FAIL" } })))).outcomes).toEqual(["notice-virus"]);
+    expect(head).toHaveBeenCalledTimes(1);
     expect(store.gets).toBe(0);
     expect(mail.sent[0]!.raw.toString("latin1")).not.toContain(ATTACHMENT);
+
+    // Spoofed virus FAIL notification referencing a non-existent S3 object fails closed before sending any notice!
+    const missing = setup();
+    await expect(
+      missing.fwd(
+        sns(
+          notification({
+            virusVerdict: { status: "FAIL" },
+            action: { type: "S3", bucketName: BUCKET, objectKey: "inbound/nonexistent-virus" },
+          }),
+        ),
+      ),
+    ).rejects.toThrow(/not found/);
+    expect(missing.mail.sent).toHaveLength(0);
   });
 
   it("notices retry sending-rate throttling and degrade cleanly to quota-exhausted on daily quota errors (SEC-32)", async () => {
@@ -373,13 +389,23 @@ describe("mail-forwarder: loops and refusals", () => {
     expect(mail.sent).toHaveLength(0);
   });
 
-  it("ignores other notification types and refuses objects outside the mail bucket/prefix", async () => {
-    const { mail, fwd } = setup();
+  it("ignores other notification types and refuses objects outside the mail bucket/prefix or without an @shrincs.review recipient (plat-16)", async () => {
+    const { store, mail, fwd } = setup();
+    const head = vi.spyOn(store, "head");
     expect((await fwd(sns({ notificationType: "AmazonSnsSubscriptionSucceeded" }))).outcomes).toEqual(["skipped-not-received"]);
     await expect(fwd(sns(notification({ action: { type: "S3", bucketName: "other-bucket", objectKey: "inbound/x" } })))).rejects.toThrow(/refusing/);
     await expect(fwd(sns(notification({ action: { type: "S3", bucketName: BUCKET, objectKey: "secrets/x" } })))).rejects.toThrow(/refusing/);
+    await expect(
+      fwd(sns(notification({ recipients: ["victim@external.example"] }, { destination: ["victim@external.example"] }))),
+    ).rejects.toThrow(/refusing.*shrincs\.review/);
+    await expect(fwd(sns(notification({ recipients: [] }, { destination: [] })))).rejects.toThrow(/refusing.*shrincs\.review/);
+    expect(head).not.toHaveBeenCalled();
+    // Subdomain recipient @alerts.shrincs.review is accepted.
+    expect(
+      (await fwd(sns(notification({ recipients: ["ops@alerts.shrincs.review"] }, { destination: ["ops@alerts.shrincs.review"] })))).outcomes,
+    ).toEqual(["forwarded"]);
     await expect(fwd({ Records: [{ EventSource: "aws:sqs" }] })).rejects.toThrow(/SNS/);
-    expect(mail.sent).toHaveLength(0);
+    expect(mail.sent).toHaveLength(1);
   });
 
   it("a missing object fails the invocation (retried)", async () => {

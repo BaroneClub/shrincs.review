@@ -395,7 +395,7 @@ fn issue_237127_mcp_returns_32000_still_building_with_retry_after_during_corpus_
             "arguments": { "query": "signing state" }
         }
     });
-    let auth = McpAuth { person: None, ask_only: false, request_id: "req-still-building".into() };
+    let auth = McpAuth { person: None, ask_only: false, patron_bot: false, request_id: "req-still-building".into() };
     let reply = handle_mcp(&late_ctx, &task_req, &rpc_req, &auth).unwrap();
 
     release.store(true, Ordering::SeqCst);

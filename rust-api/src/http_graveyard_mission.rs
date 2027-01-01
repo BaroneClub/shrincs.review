@@ -2,7 +2,7 @@
 use crate::{
     app::{Lane, Route, cached, mutation, plain, require_auth}, auth::{Auth, check_origin_and_csrf}, context::Ctx,
     graveyard_mission::{self as mission, require_schnitzel}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, Reply, TaskRequest, attempt}, js,
-    mutation_boundary::Access::Contributor, util::{ApiError, Category, HOUR, Object, Res, invalid, iso, sha256},
+    mutation_boundary::Access::Contributor, util::{ApiError, Category, HOUR, Object, Res, fail, invalid, iso, sha256},
 };
 use rusqlite::params;
 use serde_json::Value;
@@ -28,6 +28,9 @@ fn misalignment(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     Ok(Reply::json_reply(&mission::misalignment_detail_public(ctx, c.param("id"))?))
 }
 fn verify(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
+    if a.session.channel == crate::auth::PATRON_BOT_CHANNEL {
+        return fail(Category::NotEligible, "patron-bot-token-scope");
+    }
     mission::verify_misalignment(ctx, a.person, c.param("id"), body, &c.request_id)
 }
 

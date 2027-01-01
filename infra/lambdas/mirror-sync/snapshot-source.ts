@@ -64,6 +64,7 @@ function isMissingRoute(err: unknown): boolean {
 async function fetchJson(fetchFn: typeof fetch, url: string): Promise<unknown> {
   const res = await fetchFn(url, {
     headers: { "User-Agent": "shrincs-mirror-sync", accept: "application/json", "accept-encoding": "gzip" },
+    signal: AbortSignal.timeout(25_000),
   });
   if (res.status === 404) throw new SnapshotRouteMissing(url);
   if (!res.ok) throw new Error(`mirror-sync: GET ${url} failed (${res.status})`);
@@ -81,6 +82,7 @@ export async function fetchFullSnapshot(
   deps.log.info("mirror-sync.snapshot.fallback_fetch", { runId, source: "full-snapshot" });
   const snapRes = await deps.fetchFn(snapUrl, {
     headers: { "User-Agent": "shrincs-mirror-sync", accept: "application/json", "accept-encoding": "gzip" },
+    signal: AbortSignal.timeout(60_000),
   });
   if (!snapRes.ok) throw new Error(`mirror-sync: GET ${snapUrl} failed (${snapRes.status})`);
   return (await snapRes.json()) as PublicSnapshotData;

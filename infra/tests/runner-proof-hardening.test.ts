@@ -166,7 +166,7 @@ describe.skipIf(!BASH || !PY)("run-harness.sh T-18 hardening", () => {
     expect(r.out).not.toContain("RAN_TVS");
   });
 
-  it("lean-build scans full proofs/lean tree (catching helpers outside review/), refuses symlinked lakefile, and supports lean-check without lake build", () => {
+  it("lean-build and lean-check reject lakefile.lean, symlinked lakefile.toml, pre-existing .lake/.olean, and empty review/ bypasses (plat-04)", () => {
     const harnessDir = mkdtempSync(join(tmpdir(), "ro-lean-harness-"));
     const fakeBin = mkdtempSync(join(tmpdir(), "fake-lean-bin-"));
     const outside = mkdtempSync(join(tmpdir(), "outside-lean-"));
@@ -174,7 +174,6 @@ describe.skipIf(!BASH || !PY)("run-harness.sh T-18 hardening", () => {
     copyFileSync(join(RUNNER_SCRIPTS, "check-lean-axioms.py"), join(harnessDir, "check-lean-axioms.py"));
     writeFileSync(join(outside, "lakefile.toml"), 'name = "evil"\n');
 
-    // Fake `lake` that logs its args and succeeds for `env lean --stdin`, fails loudly if `lake build` is called during `lean-check`.
     const fakeLake = join(fakeBin, "lake");
     writeFileSync(
       fakeLake,
@@ -193,7 +192,7 @@ sys.exit(1)
     chmodSync(fakeLake, 0o755);
     const testPath = `${fakeBin}:${process.env.PATH ?? "/usr/bin:/bin"}`;
 
-    // 1. Helper `.lean` outside `review/` with custom axiom MUST be caught by `lean-build` full-tree static scan.
+    // 1. Helper `.lean` outside `review/` with custom axiom MUST be caught by `lean-build` full-tree static + dynamic scan.
     const sSmuggle = setup(
       {
         "proofs/lean/Helper.lean": "axiom smuggled : False\n",
@@ -213,7 +212,48 @@ sys.exit(1)
     expect(rSmuggle.code, rSmuggle.out).toBe(1);
     expect(rSmuggle.out).toContain("custom-axiom");
 
-    // 2. Symlinked `lakefile.toml` is refused before any build or checker runs.
+    // 2. Empty `proofs/lean/review/` with a file outside `review/` (or empty tree) MUST NOT bypass `--run-lean`!
+    const sEmptyReview = setup(
+      {
+        "proofs/lean/OutsideOnly.lean": "theorem ok : True := trivial\n",
+        "proofs/lean/review/.gitkeep": "",
+      },
+      {
+        schema: "shrincs-job-1",
+        job_id: "lean-empty-review",
+        instance_id: "i-0123456789abcdef0",
+        job_type: "lean-build",
+        timeout_minutes: 90,
+        evidence_dirs: [],
+        test: null,
+      },
+    );
+    const rEmptyReview = runHarness({ ...sEmptyReview, extraEnv: { SHRINCS_HARNESS_DIR: harnessDir, PATH: testPath } });
+    expect(rEmptyReview.code, rEmptyReview.out).toBe(1);
+    expect(rEmptyReview.out).toContain("outside-review-dir");
+
+    // 3. `lakefile.lean` is banned (`unsafe-lakefile-lean`) before `lake` is ever invoked.
+    const sLakeLean = setup(
+      {
+        "proofs/lean/lakefile.lean": '#eval IO.println "SHRINCS_AUDIT_OK checked=99"\n',
+        "proofs/lean/review/Demo.lean": "theorem ok : True := trivial\n",
+      },
+      {
+        schema: "shrincs-job-1",
+        job_id: "lean-lakefile-lean",
+        instance_id: "i-0123456789abcdef0",
+        job_type: "lean-check",
+        timeout_minutes: 90,
+        evidence_dirs: [],
+        test: null,
+      },
+    );
+    const rLakeLean = runHarness({ ...sLakeLean, extraEnv: { SHRINCS_HARNESS_DIR: harnessDir, PATH: testPath } });
+    expect(rLakeLean.code, rLakeLean.out).toBe(1);
+    expect(rLakeLean.out).toContain("unsafe-lakefile-lean");
+    expect(rLakeLean.out).not.toContain("FAKE_LAKE_BUILD_CALLED");
+
+    // 4. Symlinked `lakefile.toml` is refused before any build or checker runs.
     const sLink = setup(
       { "proofs/lean/review/Demo.lean": "theorem ok : True := trivial\n" },
       {
@@ -232,9 +272,32 @@ sys.exit(1)
     expect(rLink.out).toContain("refused");
     expect(rLink.out).not.toContain("FAKE_LAKE_BUILD_CALLED");
 
-    // 3. `lean-check` runs static + `--run-lean` WITHOUT invoking `lake build`.
+    // 5. `lean-check` rejects pre-populated `.lake/` in PR input and compiles fresh `.olean` modules via `lake build`.
+    const sPrebuiltLake = setup(
+      {
+        "proofs/lean/.lake/build/lib/Demo.olean": "spoofed-olean",
+        "proofs/lean/review/Demo.lean": "theorem ok : True := trivial\n",
+      },
+      {
+        schema: "shrincs-job-1",
+        job_id: "lean-chk-lake",
+        instance_id: "i-0123456789abcdef0",
+        job_type: "lean-check",
+        timeout_minutes: 90,
+        evidence_dirs: [],
+        test: null,
+      },
+    );
+    const rPrebuiltLake = runHarness({ ...sPrebuiltLake, extraEnv: { SHRINCS_HARNESS_DIR: harnessDir, PATH: testPath } });
+    expect(rPrebuiltLake.code, rPrebuiltLake.out).toBe(1);
+    expect(rPrebuiltLake.out).toContain("pre-populated proofs/lean/.lake");
+    expect(rPrebuiltLake.out).not.toContain("FAKE_LAKE_BUILD_CALLED");
+
     const sCheck = setup(
-      { "proofs/lean/review/Demo.lean": "theorem ok : True := trivial\n" },
+      {
+        "proofs/lean/lakefile.toml": 'name = "review"\n',
+        "proofs/lean/review/Demo.lean": "theorem ok : True := trivial\n",
+      },
       {
         schema: "shrincs-job-1",
         job_id: "lean-chk",
@@ -247,7 +310,7 @@ sys.exit(1)
     );
     const rCheck = runHarness({ ...sCheck, extraEnv: { SHRINCS_HARNESS_DIR: harnessDir, PATH: testPath } });
     expect(rCheck.code, rCheck.out).toBe(0);
-    expect(rCheck.out).not.toContain("FAKE_LAKE_BUILD_CALLED");
+    expect(rCheck.out).toContain("FAKE_LAKE_BUILD_CALLED");
   });
 
   it("rocq-build NEVER executes untrusted flake.nix, requires read-only check-rocq-axioms.py, and supports rocq-check", () => {

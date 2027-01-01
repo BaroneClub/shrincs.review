@@ -146,6 +146,58 @@ pub(crate) fn ready(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<bool> {
     Ok(kept.as_ref().is_some_and(|e| e.matches(repo, &ctx.policy, &stamp)))
 }
 
+/// If `SharedAtlasCache` does not yet hold an up-to-date atlas for `(repo, ctx.policy, stamp)` and another caller
+/// (e.g. `Server::prepare`) is currently building `"knowledge-atlas"`, wait on that single-flight latch before starting
+/// dependent work such as cold-start `mcp::corpus` derivation.
+pub(crate) fn wait_if_building(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res {
+    let stamp = atlas_stamp(ctx)?;
+    let cache = ctx.app.state.get(SharedAtlasCache::default);
+    if cache.last.lock().as_ref().is_some_and(|e| e.matches(repo, &ctx.policy, &stamp)) {
+        return Ok(());
+    }
+    if let Some(latch) = cache.maker.peek() {
+        if ctx.waited_out {
+            return Err(crate::app::still_building().into());
+        }
+        ctx.wait_for(latch)?;
+    }
+    Ok(())
+}
+
+/// Return the shared `KnowledgeAtlas`, reusing any matching entry in `SharedAtlasCache` or building and caching it
+/// single-flight via `OneMaker` using the caller's precomputed `BuildAtlasOptions` on a miss.
+pub(crate) fn get_or_build_atlas<'a>(
+    ctx: &Ctx,
+    repo: &Arc<RepoContent>,
+    opts: BuildAtlasOptions<'a>,
+) -> Res<Arc<KnowledgeAtlas>> {
+    let stamp = atlas_stamp(ctx)?;
+    let cache = ctx.app.state.get(SharedAtlasCache::default);
+    let kept = || {
+        cache
+            .last
+            .lock()
+            .as_ref()
+            .filter(|e| e.matches(repo, &ctx.policy, &stamp))
+            .map(|e| e.atlas.clone())
+    };
+    cache.maker.get_once(ctx, "knowledge-atlas", kept, || {
+        let _job = ctx.app.heavy_job("knowledge-atlas");
+        let (cause, started) = (cache.cause(repo, &ctx.policy, &stamp), std::time::Instant::now());
+        let atlas = build_atlas(ctx, repo, opts)?;
+        let old = cache.last.lock().replace(Entry {
+            repo: Arc::downgrade(repo),
+            policy: ctx.policy.clone(),
+            stamp: stamp.clone(),
+            built_at: None,
+            atlas: atlas.clone(),
+        });
+        drop(old);
+        ctx.app.note_atlas_build(cause, started.elapsed().as_millis() as u64);
+        Ok(atlas)
+    })
+}
+
 /// Return the shared `KnowledgeAtlas`, building it single-flight via `OneMaker` on a miss.
 pub(crate) fn get_atlas(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Arc<KnowledgeAtlas>> {
     let stamp = atlas_stamp(ctx)?;

@@ -68,6 +68,8 @@ class CheckLeanAxiomsTests(unittest.TestCase):
             ("partial def diverge (n : Nat) : Nat := diverge (n + 1)", "partial"),
             ("@[implemented_by fakeImpl] def f : Nat := 0", "implemented_by"),
             ('@[extern "c_bad"] opaque g : Nat', "extern"),
+            ("@[csimp] theorem bad_csimp : f = g := rfl", "csimp"),
+            ("attribute [csimp] bad_csimp", "csimp"),
         ]
         for snippet, expected_kind in cases:
             with self.subTest(snippet=snippet):
@@ -87,6 +89,7 @@ class CheckLeanAxiomsTests(unittest.TestCase):
             ("theorem t : False := by «admit»", "admit"),
             ("@[«implemented_by» evil] def f : Nat := 0", "implemented_by"),
             ('attribute [«extern» "c_fn"] bar', "extern"),
+            ("@[«csimp»] theorem bad_csimp : f = g := rfl", "csimp"),
         ]
         for snippet, expected_kind in cases:
             with self.subTest(snippet=snippet):
@@ -198,6 +201,9 @@ elif mode == "violation":
 elif mode == "missing_sentinel":
     print("silent output without sentinel")
     sys.exit(0)
+elif mode == "zero_checked":
+    print("SHRINCS_AUDIT_OK checked=0")
+    sys.exit(0)
 else:
     print("build error")
     sys.exit(1)
@@ -232,6 +238,8 @@ else:
             self.assertIn("info.isUnsafe", sent)
             self.assertIn("Lean.Compiler.getImplementedBy?", sent)
             self.assertIn("Lean.isExtern", sent)
+            self.assertIn("Lean.Compiler.hasCSimpAttribute", sent)
+            self.assertIn("Lean.Compiler.CSimp.ext.getState", sent)
             self.assertIn("Lean.collectAxioms", sent)
 
             # 2. Violations from Lean metaprogram are parsed and fail exit code.
@@ -278,6 +286,45 @@ else:
             )
             self.assertEqual(r_out.returncode, 1)
             self.assertEqual(json.loads(r_out.stdout)["violations"][0]["kind"], "outside-review-dir")
+            outside.unlink()
+
+            # 5. checked=0 sentinel fails closed with no-constants-checked (plat-04).
+            r_zero = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--lean-dir", str(root), "--run-lean", str(lean_file)],
+                env={**base_env, "FAKE_LAKE_MODE": "zero_checked"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_zero.returncode, 1)
+            self.assertEqual(json.loads(r_zero.stdout)["violations"][0]["kind"], "no-constants-checked")
+
+            # 6. Empty proof tree in --run-lean mode fails closed with empty-proof-tree (plat-04).
+            empty_dir = root / "empty_review"
+            empty_dir.mkdir()
+            r_empty = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--lean-dir", str(root), "--run-lean", str(empty_dir)],
+                env={**base_env, "FAKE_LAKE_MODE": "ok"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_empty.returncode, 1)
+            self.assertEqual(json.loads(r_empty.stdout)["violations"][0]["kind"], "empty-proof-tree")
+
+            # 7. lakefile.lean is rejected with unsafe-lakefile-lean and NEVER invokes lake (plat-04).
+            captured.unlink(missing_ok=True)
+            (root / "lakefile.lean").write_text('#eval IO.println "SHRINCS_AUDIT_OK checked=1"\n', encoding="utf-8")
+            r_lf = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--lean-dir", str(root), "--run-lean", str(lean_file)],
+                env={**base_env, "FAKE_LAKE_MODE": "ok"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_lf.returncode, 1)
+            self.assertIn("unsafe-lakefile-lean", [v["kind"] for v in json.loads(r_lf.stdout)["violations"]])
+            self.assertFalse(captured.exists(), "lake env lean must never be invoked when lakefile.lean exists")
 
 
 if __name__ == "__main__":

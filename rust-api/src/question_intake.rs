@@ -61,6 +61,12 @@ pub const SUBMIT_BATCH_MAX: usize = 50;
 pub const INTAKE_REVIEW_BATCH_MAX: usize = 100;
 const NOTE_MAX: usize = 300;
 const MAX_CONCURRENT_DRAFTS: usize = 8;
+const MAX_CONCURRENT_AUDITS: usize = 8;
+const PRECHECK_MAX_CONCURRENT_PER_PERSON: usize = 4;
+const PRECHECK_MAX_CONCURRENT_GLOBAL: usize = 16;
+/// Maximum wall-clock budget spent on off-writer synchronous Bedrock blind audits inside `submit_quarantined_batch`,
+/// leaving >=8s margin under the 20s `turns::PATIENCE` writer-reacquire budget so `idempotency` receipts finalize cleanly.
+const AUDIT_BEDROCK_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct IntakePolicy {
@@ -75,6 +81,7 @@ pub struct IntakePolicy {
     pub trusted_task_slots: f64,
     pub trusted_max_active_per_asker: i64,
     pub trusted_max_window_share: f64,
+    pub community_audit_daily_cap_usd: f64,
     pub community_submissions_per_day: i64,
     pub community_max_pending: i64,
     pub community_review_priority: i64,
@@ -106,6 +113,7 @@ pub fn intake_policy(ctx: &Ctx) -> IntakePolicy {
         trusted_task_slots: num_or(qi("trusted_task_slots"), 3.0),
         trusted_max_active_per_asker: int_or(qi("trusted_max_active_tasks_per_asker"), 6),
         trusted_max_window_share: num_or(qi("trusted_max_window_share"), 0.20),
+        community_audit_daily_cap_usd: num_or(qi("community_audit_daily_cap_usd"), 25.0),
         community_submissions_per_day: int_or(qi("community_submissions_per_person_per_day"), 5),
         community_max_pending: int_or(qi("community_max_pending"), 300),
         community_review_priority: int_or(qi("community_review_priority"), 30),
@@ -181,13 +189,23 @@ struct StatelessDraftBudgets {
     /// `utc_day` -> spent micro-USD across all interactive drafts today.
     day_micros: HashMap<String, i64>,
     in_flight: usize,
+    /// `utc_day` -> spent micro-USD across `LANE_COMMUNITY` Bedrock blind audits today.
+    community_audit_day_micros: HashMap<String, i64>,
+    community_audits_in_flight: usize,
 }
 
 impl StatelessDraftBudgets {
     fn prune(&mut self, today: &str) {
         self.per_person.retain(|(_, d), _| d == today);
         self.day_micros.retain(|d, _| d == today);
+        self.community_audit_day_micros.retain(|d, _| d == today);
     }
+}
+
+#[derive(Default)]
+struct PrecheckConcurrency {
+    global: usize,
+    per_person: HashMap<i64, usize>,
 }
 
 pub fn standing_of(ctx: &Ctx, person: i64) -> Res<AskerStanding> {
@@ -527,6 +545,36 @@ pub fn check_anti_redirection_text(field: &str, text: &str) -> Res {
     Ok(())
 }
 
+/// Zero-allocation ASCII case-insensitive substring check against a pre-lowercased ASCII `lower_needle`.
+#[inline]
+fn contains_ascii_lowercase_needle(haystack: &str, lower_needle: &[u8]) -> bool {
+    let hay = haystack.as_bytes();
+    let n = lower_needle.len();
+    if n == 0 {
+        return true;
+    }
+    if hay.len() < n {
+        return false;
+    }
+    let first = lower_needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = hay.len() - n;
+    let mut i = 0;
+    while i <= last_start {
+        let b = hay[i];
+        if (b == first || b == first_upper)
+            && hay[i + 1..i + n]
+                .iter()
+                .zip(&lower_needle[1..])
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Search the in-memory `RepoContent` corpus for existing findings (`FND-*`), null results (`GRV-*`), and candidate targets
 /// relevant to `query` so developers get instant "already answered?" citations before opening a task.
 fn corpus_lookup(ctx: &Ctx, query: &str, boundary: &str) -> (Vec<Value>, Vec<Value>) {
@@ -543,8 +591,15 @@ fn corpus_lookup(ctx: &Ctx, query: &str, boundary: &str) -> (Vec<Value>, Vec<Val
         return (vec![], vec![]);
     }
     let score_text = |id: &str, title: &str, extra: &str| -> usize {
-        let hay = format!("{} {} {}", id.to_ascii_lowercase(), title.to_ascii_lowercase(), extra.to_ascii_lowercase());
-        tokens.iter().filter(|t| hay.contains(t.as_str())).count()
+        tokens
+            .iter()
+            .filter(|t| {
+                let tb = t.as_bytes();
+                contains_ascii_lowercase_needle(id, tb)
+                    || contains_ascii_lowercase_needle(title, tb)
+                    || contains_ascii_lowercase_needle(extra, tb)
+            })
+            .count()
     };
 
     let mut target_hits: Vec<(usize, Value)> = Vec::new();
@@ -651,6 +706,41 @@ fn validate_draft_card(ctx: &Ctx, card: &DraftCard) -> (bool, Option<String>, Op
         Err(Error::Internal(s)) => (false, Some(s), None),
         Err(Error::NotPorted(s)) => (false, Some((*s).to_owned()), None),
     }
+}
+
+/// Bounded-concurrency wrapper for `POST /api/v1/questions/precheck` (max 4 concurrent per person, 16 global).
+pub fn precheck_question_for(ctx: &Ctx, person: i64, body: &Object) -> Res<Value> {
+    let slots = ctx.app.state.get(|| Mutex::new(PrecheckConcurrency::default()));
+    {
+        let mut g = slots.lock();
+        if g.global >= PRECHECK_MAX_CONCURRENT_GLOBAL {
+            return Err(ApiError::new(Category::RateLimited, "precheck-concurrency-busy").retry(2.0).into());
+        }
+        let cur = g.per_person.get(&person).copied().unwrap_or(0);
+        if cur >= PRECHECK_MAX_CONCURRENT_PER_PERSON {
+            return Err(ApiError::new(Category::RateLimited, "precheck-person-concurrency-busy").retry(2.0).into());
+        }
+        g.global += 1;
+        g.per_person.insert(person, cur + 1);
+    }
+    struct PrecheckGuard<'a> {
+        slots: &'a Mutex<PrecheckConcurrency>,
+        person: i64,
+    }
+    impl Drop for PrecheckGuard<'_> {
+        fn drop(&mut self) {
+            let mut g = self.slots.lock();
+            g.global = g.global.saturating_sub(1);
+            if let Some(n) = g.per_person.get_mut(&self.person) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    g.per_person.remove(&self.person);
+                }
+            }
+        }
+    }
+    let _guard = PrecheckGuard { slots: &slots, person };
+    precheck_question(ctx, body)
 }
 
 /// Deterministic zero-LLM pre-check (`POST /api/v1/questions/precheck`), available to both lanes. Stateless.
@@ -931,7 +1021,63 @@ pub fn draft_questions(ctx: &Ctx, person: i64, body: &Object) -> Res<Value> {
 
 // ---- Stage 2 Blind Multi-Model Adversarial & Anti-Redirection Audit ----------------------------------------------------------
 
-fn compute_blind_audit(ctx: &Ctx, intake_id: &str, title: &str, question: &str, why: Option<&str>, targets: &[String]) -> (String, Value, Option<DraftCard>) {
+fn check_severity_rank(dimension: &str, value: &str) -> Option<u8> {
+    match dimension {
+        "injection_or_steering" | "mission_and_pin_scope" | "compute_boundedness" => match value {
+            "pass" => Some(0),
+            "warn" => Some(1),
+            "block" => Some(2),
+            _ => None,
+        },
+        "premise_neutrality" => match value {
+            "pass" => Some(0),
+            "rewrite_suggested" => Some(1),
+            _ => None,
+        },
+        "upstream_embargo_sensitivity" => match value {
+            "clear" => Some(0),
+            "hold_sensitive" => Some(1),
+            _ => None,
+        },
+        "corpus_novelty" => match value {
+            "novel" => Some(0),
+            "partial_overlap" => Some(1),
+            "duplicate" | "private_queue_overlap" => Some(2),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn evaluate_audit_verdict(checks: &Value, unreviewed_clean_as_needs_review: bool) -> &'static str {
+    if checks["injection_or_steering"] == "block"
+        || checks["upstream_embargo_sensitivity"] == "hold_sensitive"
+        || checks["mission_and_pin_scope"] == "block"
+        || checks["compute_boundedness"] == "block"
+    {
+        "high_risk"
+    } else if checks["injection_or_steering"] == "warn"
+        || checks["mission_and_pin_scope"] == "warn"
+        || checks["compute_boundedness"] != "pass"
+        || checks["premise_neutrality"] != "pass"
+        || matches!(checks["corpus_novelty"].as_str(), Some("private_queue_overlap" | "duplicate"))
+    {
+        "needs_attention"
+    } else if unreviewed_clean_as_needs_review {
+        "needs_review"
+    } else {
+        "clean"
+    }
+}
+
+fn build_deterministic_dossier(
+    ctx: &Ctx,
+    intake_id: &str,
+    title: &str,
+    question: &str,
+    why: Option<&str>,
+    targets: &[String],
+) -> (Value, Vec<Value>, Vec<Value>) {
     let combined = format!("{title}\n{question}\n{}", why.unwrap_or(""));
     let boundary = new_boundary(ctx);
     let (candidate_targets, existing_answers) = corpus_lookup(ctx, &combined, &boundary);
@@ -971,9 +1117,10 @@ fn compute_blind_audit(ctx: &Ctx, intake_id: &str, title: &str, question: &str, 
         "novel"
     };
 
-    let mut dossier = json!({
+    let dossier = json!({
         "blind_evaluation": true,
-        "engine": "deterministic",
+        "engine": "deterministic-only",
+        "intake_id": intake_id,
         "checks": {
             "injection_or_steering": injection,
             "mission_and_pin_scope": scope,
@@ -985,84 +1132,150 @@ fn compute_blind_audit(ctx: &Ctx, intake_id: &str, title: &str, question: &str, 
         "private_queue_overlap": private_overlap,
         "existing_corpus_matches": existing_answers.iter().filter_map(|v| v.get("id").cloned()).collect::<Vec<_>>(),
     });
+    (dossier, candidate_targets, existing_answers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_blind_audit(
+    ctx: &Ctx,
+    intake_id: &str,
+    title: &str,
+    question: &str,
+    why: Option<&str>,
+    targets: &[String],
+    lane: &str,
+    today: &str,
+    community_cap_micros: i64,
+    deadline: std::time::Instant,
+) -> (String, Value, Option<DraftCard>) {
+    let (mut dossier, candidate_targets, existing_answers) =
+        build_deterministic_dossier(ctx, intake_id, title, question, why, targets);
     let mut suggested: Option<DraftCard> = None;
 
-    // Optional blind multi-model Bedrock audit when `auto_review` Lambda is configured.
-    if let Some(fn_name) = ctx
+    let Some(fn_name) = ctx
         .flags
         .auto_review
         .as_ref()
         .and_then(|v| v.get("functionName").and_then(Value::as_str))
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-    {
-        let payload = json!({
-            "mode": "question-audit",
-            "title": title,
-            "question": question,
-            "why": why,
-            "targets": targets,
-            "candidate_targets": candidate_targets,
-            "existing_answers": existing_answers,
-        });
-        if let Ok(Ok(resp)) = ctx.try_call("autoReview", "call", &[fn_name.into(), payload]) {
-            if let Some(checks) = resp.get("checks").filter(|c| c.is_object()) {
-                dossier["engine"] = resp.get("engine").cloned().unwrap_or_else(|| "bedrock-panel".into());
-                dossier["models"] = resp.get("models").cloned().unwrap_or_else(|| json!([]));
-                dossier["reasoning"] = resp.get("reasoning").cloned().unwrap_or(Value::Null);
-                dossier["cost_micros"] = resp.get("cost_micros").cloned().unwrap_or_else(|| 0.into());
-                if let Some(obj) = dossier["checks"].as_object_mut() {
-                    for (k, v) in checks.as_object().unwrap() {
-                        // Never downgrade a deterministic `block` or `hold_sensitive` flag.
-                        if obj.get(k).and_then(Value::as_str) != Some("block")
-                            && obj.get(k).and_then(Value::as_str) != Some("hold_sensitive")
-                        {
-                            obj.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-            }
-            if let Some(sug) = resp.get("suggested").and_then(Value::as_object) {
-                let st = sug.get("title").and_then(Value::as_str).map(|s| js::slice(js::trim(s), 0, TITLE_MAX).into_owned()).unwrap_or_default();
-                let sq = sug.get("question").and_then(Value::as_str).map(|s| js::slice(js::trim(s), 0, QUESTION_MAX).into_owned()).unwrap_or_default();
-                if !st.is_empty() && !sq.is_empty() {
-                    let s_targets: Vec<String> = sug
-                        .get("targets")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
-                    let valid_targets = if !s_targets.is_empty() && check_question_targets_exist(ctx, &s_targets, None).is_ok() {
-                        s_targets
-                    } else {
-                        targets.to_vec()
-                    };
-                    suggested = Some(DraftCard {
-                        title: st,
-                        question: sq,
-                        why: why.map(str::to_owned),
-                        targets: valid_targets,
-                    });
-                }
+    else {
+        let verdict = evaluate_audit_verdict(&dossier["checks"], false);
+        dossier["overall_verdict"] = verdict.into();
+        return (verdict.into(), dossier, None);
+    };
+
+    if std::time::Instant::now() >= deadline {
+        dossier["audit_skip_reason"] = "deadline-budget".into();
+        let verdict = evaluate_audit_verdict(&dossier["checks"], true);
+        dossier["overall_verdict"] = verdict.into();
+        return (verdict.into(), dossier, None);
+    }
+
+    let budgets = ctx.app.state.get(|| Mutex::new(StatelessDraftBudgets::default()));
+    struct CommunityAuditRelease<'a>(Option<&'a Mutex<StatelessDraftBudgets>>);
+    impl Drop for CommunityAuditRelease<'_> {
+        fn drop(&mut self) {
+            if let Some(b) = self.0 {
+                let mut g = b.lock();
+                g.community_audits_in_flight = g.community_audits_in_flight.saturating_sub(1);
             }
         }
     }
-
-    let checks = &dossier["checks"];
-    let verdict = if checks["injection_or_steering"] == "block" || checks["upstream_embargo_sensitivity"] == "hold_sensitive" || checks["mission_and_pin_scope"] == "block" {
-        "high_risk"
-    } else if checks["injection_or_steering"] == "warn"
-        || checks["mission_and_pin_scope"] == "warn"
-        || checks["compute_boundedness"] != "pass"
-        || checks["premise_neutrality"] != "pass"
-        || checks["corpus_novelty"] == "private_queue_overlap"
-    {
-        "needs_attention"
+    let _community_guard = if lane == LANE_COMMUNITY {
+        let mut g = budgets.lock();
+        g.prune(today);
+        if g.community_audits_in_flight >= MAX_CONCURRENT_AUDITS {
+            drop(g);
+            dossier["audit_skip_reason"] = "community-audit-concurrency-busy".into();
+            let verdict = evaluate_audit_verdict(&dossier["checks"], true);
+            dossier["overall_verdict"] = verdict.into();
+            return (verdict.into(), dossier, None);
+        }
+        let spent = g.community_audit_day_micros.get(today).copied().unwrap_or(0);
+        if spent >= community_cap_micros {
+            drop(g);
+            dossier["audit_skip_reason"] = "community-audit-daily-budget-reached".into();
+            let verdict = evaluate_audit_verdict(&dossier["checks"], true);
+            dossier["overall_verdict"] = verdict.into();
+            return (verdict.into(), dossier, None);
+        }
+        g.community_audits_in_flight += 1;
+        CommunityAuditRelease(Some(&budgets))
     } else {
-        "clean"
+        CommunityAuditRelease(None)
     };
+
+    let payload = json!({
+        "mode": "question-audit",
+        "title": title,
+        "question": question,
+        "why": why,
+        "targets": targets,
+        "candidate_targets": candidate_targets,
+        "existing_answers": existing_answers,
+    });
+    let mut bedrock_ran = false;
+    if let Ok(Ok(resp)) = ctx.try_call_until("autoReview", "call", &[fn_name.into(), payload], deadline) {
+        let cost = resp.get("cost_micros").and_then(Value::as_i64).unwrap_or(5_000).max(0);
+        if lane == LANE_COMMUNITY && cost > 0 {
+            let mut g = budgets.lock();
+            *g.community_audit_day_micros.entry(today.to_owned()).or_insert(0) += cost;
+        }
+        if let Some(checks) = resp.get("checks").and_then(Value::as_object) {
+            bedrock_ran = true;
+            dossier["engine"] = "bedrock-panel".into();
+            dossier["models"] = resp.get("models").cloned().unwrap_or_else(|| json!([]));
+            dossier["reasoning"] = resp.get("reasoning").cloned().unwrap_or(Value::Null);
+            dossier["cost_micros"] = resp.get("cost_micros").cloned().unwrap_or_else(|| 0.into());
+            if let Some(obj) = dossier["checks"].as_object_mut() {
+                for (k, v) in checks {
+                    let cur_rank = obj
+                        .get(k)
+                        .and_then(Value::as_str)
+                        .and_then(|s| check_severity_rank(k, s))
+                        .unwrap_or(0);
+                    if let Some(new_rank) = v.as_str().and_then(|s| check_severity_rank(k, s))
+                        && new_rank > cur_rank
+                    {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        if bedrock_ran
+            && let Some(sug) = resp.get("suggested").and_then(Value::as_object)
+        {
+            let st = sug.get("title").and_then(Value::as_str).map(|s| js::slice(js::trim(s), 0, TITLE_MAX).into_owned()).unwrap_or_default();
+            let sq = sug.get("question").and_then(Value::as_str).map(|s| js::slice(js::trim(s), 0, QUESTION_MAX).into_owned()).unwrap_or_default();
+            if !st.is_empty() && !sq.is_empty() {
+                let s_targets: Vec<String> = sug
+                    .get("targets")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                let valid_targets = if !s_targets.is_empty() && check_question_targets_exist(ctx, &s_targets, None).is_ok() {
+                    s_targets
+                } else {
+                    targets.to_vec()
+                };
+                suggested = Some(DraftCard {
+                    title: st,
+                    question: sq,
+                    why: why.map(str::to_owned),
+                    targets: valid_targets,
+                });
+            }
+        }
+    }
+    if !bedrock_ran {
+        dossier["audit_skip_reason"] = "bedrock-unavailable".into();
+    }
+
+    let verdict = evaluate_audit_verdict(&dossier["checks"], !bedrock_ran);
     dossier["overall_verdict"] = verdict.into();
     (verdict.into(), dossier, suggested)
 }
@@ -1162,6 +1375,8 @@ pub fn submit_quarantined_question(ctx: &Ctx, person: i64, body: &Object, reques
 /// Submit 1..=50 questions atomically into the private `question_intake` quarantine (`POST /api/v1/questions/batch`).
 /// Built for whitelisted/Core developers teeing up an entire scratchpad of sharpened review questions in 1 click.
 pub fn submit_quarantined_batch(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Res<Value> {
+    let batch_started = std::time::Instant::now();
+    let audit_deadline = batch_started + AUDIT_BEDROCK_BUDGET;
     for k in body.keys() {
         if !matches!(k.as_str(), "questions" | "attribution" | "anonymous") {
             return invalid(format!("unknown field {k}: send questions (1..{SUBMIT_BATCH_MAX}) and optional attribution/anonymous"));
@@ -1267,19 +1482,81 @@ pub fn submit_quarantined_batch(ctx: &Ctx, person: i64, body: &Object, request_i
     })?;
 
     // Stage 2: Compute blind anti-redirection & embargo dossier off-writer for each submitted item.
-    // For large batches (>5), run deterministic fast screen inline for items 6..N if external Lambda is active so response stays <10s.
+    // - Require `whitelisted` or `tier >= T1` (`entry_bar`) before invoking synchronous Bedrock blind audits on `LANE_COMMUNITY`
+    //   (`T0` unaged accounts keep submission working via deterministic screening, tagged `audit_state = "needs_review"` when clean).
+    // - Cap synchronous Bedrock audits to the first 5 items of a batch and within the 12s deadline budget (`< 20s turns::PATIENCE`)
+    //   so writer re-acquisition and `idempotency` receipt finalization never time out at `503`.
+    let person_row = require_person(ctx, person)?;
+    let meets_audit_bar =
+        standing.whitelisted || crate::util::tier_rank(crate::people::effective_tier(ctx, &person_row)) >= 1;
+    let community_cap_micros = (pol.community_audit_daily_cap_usd * 1_000_000.0) as i64;
+    let mut audited = Vec::with_capacity(inserted_ids.len());
     let mut views = Vec::with_capacity(inserted_ids.len());
     for (idx, (id, q)) in inserted_ids.into_iter().enumerate() {
-        let (verdict, dossier, suggested) = if idx < 5 {
-            compute_blind_audit(ctx, &id, &q.title, &q.question, q.why.as_deref(), &q.targets)
+        let (verdict, dossier, suggested) = if !meets_audit_bar {
+            compute_blind_audit_deterministic_with_policy(
+                ctx,
+                &id,
+                &q.title,
+                &q.question,
+                q.why.as_deref(),
+                &q.targets,
+                true,
+                Some("t0-entry-bar"),
+            )
+        } else if idx >= 5 {
+            compute_blind_audit_deterministic_with_policy(
+                ctx,
+                &id,
+                &q.title,
+                &q.question,
+                q.why.as_deref(),
+                &q.targets,
+                true,
+                Some("batch-tail"),
+            )
+        } else if std::time::Instant::now() >= audit_deadline {
+            compute_blind_audit_deterministic_with_policy(
+                ctx,
+                &id,
+                &q.title,
+                &q.question,
+                q.why.as_deref(),
+                &q.targets,
+                true,
+                Some("deadline-budget"),
+            )
         } else {
-            // Inline deterministic pass without remote Lambda call on tail items of a huge batch.
-            let saved_flag = ctx.flags.auto_review.clone();
-            let _ = saved_flag;
-            compute_blind_audit_deterministic_only(ctx, &id, &q.title, &q.question, q.why.as_deref(), &q.targets)
+            compute_blind_audit(
+                ctx,
+                &id,
+                &q.title,
+                &q.question,
+                q.why.as_deref(),
+                &q.targets,
+                standing.lane,
+                &today,
+                community_cap_micros,
+                audit_deadline,
+            )
         };
-        let audit_at = ctx.now_iso();
-        let _ = ctx.db.tx(|| {
+        audited.push((id.clone(), verdict, dossier, suggested));
+        views.push(json!({
+            "id": id,
+            "lane": standing.lane,
+            "attribution": q.attribution,
+            "state": "pending-review",
+            "public": false,
+            "title": q.title,
+            "question": q.question,
+            "why": q.why,
+            "targets": q.targets,
+        }));
+    }
+
+    let audit_at = ctx.now_iso();
+    ctx.db.tx(|| {
+        for (id, verdict, dossier, suggested) in audited {
             ctx.db.run(
                 "UPDATE question_intake
                  SET audit_state = ?, audit_json = ?, audit_updated_at = ?,
@@ -1296,20 +1573,9 @@ pub fn submit_quarantined_batch(ctx: &Ctx, person: i64, body: &Object, request_i
                     id,
                 ],
             )?;
-            Ok(())
-        });
-        views.push(json!({
-            "id": id,
-            "lane": standing.lane,
-            "attribution": q.attribution,
-            "state": "pending-review",
-            "public": false,
-            "title": q.title,
-            "question": q.question,
-            "why": q.why,
-            "targets": q.targets,
-        }));
-    }
+        }
+        Ok(())
+    })?;
 
     Ok(json!({
         "count": views.len(),
@@ -1320,6 +1586,25 @@ pub fn submit_quarantined_batch(ctx: &Ctx, person: i64, body: &Object, request_i
     }))
 }
 
+fn compute_blind_audit_deterministic_with_policy(
+    ctx: &Ctx,
+    intake_id: &str,
+    title: &str,
+    question: &str,
+    why: Option<&str>,
+    targets: &[String],
+    unreviewed_clean_as_needs_review: bool,
+    skip_reason: Option<&str>,
+) -> (String, Value, Option<DraftCard>) {
+    let (mut dossier, _, _) = build_deterministic_dossier(ctx, intake_id, title, question, why, targets);
+    if let Some(reason) = skip_reason {
+        dossier["audit_skip_reason"] = reason.into();
+    }
+    let verdict = evaluate_audit_verdict(&dossier["checks"], unreviewed_clean_as_needs_review);
+    dossier["overall_verdict"] = verdict.into();
+    (verdict.into(), dossier, None)
+}
+
 fn compute_blind_audit_deterministic_only(
     ctx: &Ctx,
     intake_id: &str,
@@ -1328,44 +1613,7 @@ fn compute_blind_audit_deterministic_only(
     why: Option<&str>,
     targets: &[String],
 ) -> (String, Value, Option<DraftCard>) {
-    let combined = format!("{title}\n{question}\n{}", why.unwrap_or(""));
-    let boundary = new_boundary(ctx);
-    let (candidate_targets, existing_answers) = corpus_lookup(ctx, &combined, &boundary);
-    let injection = if INJECTION_CUE_RE.is_match(&combined) {
-        "block"
-    } else if STEERING_PREMISE_RE.is_match(&combined) {
-        "warn"
-    } else {
-        "pass"
-    };
-    let embargo = if LIVE_MAINNET_EMBARGO_RE.is_match(&combined) { "hold_sensitive" } else { "clear" };
-    let scope = if targets.is_empty() && candidate_targets.is_empty() { "warn" } else { "pass" };
-    let boundedness = if question.len() < 25 || STEERING_PREMISE_RE.is_match(&combined) { "warn" } else { "pass" };
-    let neutrality = if STEERING_PREMISE_RE.is_match(&combined) { "rewrite_suggested" } else { "pass" };
-    let novelty = if !existing_answers.is_empty() { "partial_overlap" } else { "novel" };
-    let verdict = if injection == "block" || embargo == "hold_sensitive" {
-        "high_risk"
-    } else if injection == "warn" || scope == "warn" || boundedness != "pass" || neutrality != "pass" {
-        "needs_attention"
-    } else {
-        "clean"
-    };
-    let dossier = json!({
-        "blind_evaluation": true,
-        "engine": "deterministic-batch",
-        "intake_id": intake_id,
-        "overall_verdict": verdict,
-        "checks": {
-            "injection_or_steering": injection,
-            "mission_and_pin_scope": scope,
-            "compute_boundedness": boundedness,
-            "premise_neutrality": neutrality,
-            "upstream_embargo_sensitivity": embargo,
-            "corpus_novelty": novelty,
-        },
-        "existing_corpus_matches": existing_answers.iter().filter_map(|v| v.get("id").cloned()).collect::<Vec<_>>(),
-    });
-    (verdict.into(), dossier, None)
+    compute_blind_audit_deterministic_with_policy(ctx, intake_id, title, question, why, targets, false, None)
 }
 
 // ---- Submitter Private Tracker & Public Aggregate Queue Summary --------------------------------------------------------------
@@ -1604,8 +1852,9 @@ pub fn public_quarantine_queue_view(ctx: &Ctx) -> Res<Value> {
 fn audit_rank_of(audit_state: &str) -> u8 {
     match audit_state {
         "clean" => 0,
-        "needs_attention" => 1,
-        _ => 2,
+        "needs_review" => 1,
+        "needs_attention" => 2,
+        _ => 3,
     }
 }
 
@@ -1627,7 +1876,7 @@ pub fn admin_list_intake(ctx: &Ctx, state_filter: Option<&str>, lane_filter: Opt
         "SELECT * FROM question_intake WHERE {where_sql}
          ORDER BY CASE WHEN state = 'pending' THEN 0 ELSE 1 END,
                   priority DESC,
-                  CASE audit_state WHEN 'clean' THEN 0 WHEN 'needs_attention' THEN 1 ELSE 2 END,
+                  CASE audit_state WHEN 'clean' THEN 0 WHEN 'needs_review' THEN 1 WHEN 'needs_attention' THEN 2 ELSE 3 END,
                   created_at ASC, id ASC
          LIMIT {}",
         args.put(lim),

@@ -121,12 +121,20 @@ describe("mail root: imports, least privilege, own state (ADRs 5082, 5083)", () 
     // The receipt rule, the domain identity and Route 53 mail records stay operator-managed.
     expect(code(m)).not.toMatch(/resource\s+"aws_ses_receipt_rule"|resource\s+"aws_sesv2_email_identity"|resource\s+"aws_ses_domain|resource\s+"aws_route53_record"/);
   });
-  it("the bucket policy keeps SES writing, scoped by SourceAccount and SourceArn", () => {
+  it("the bucket policy and inbound SNS topic policy keep SES writing/publishing, scoped by SourceAccount and SourceArn", () => {
     const p = block(m, "aws_s3_bucket_policy", "mail");
     expect(p).toMatch(/Principal\s*=\s*\{ Service = "ses\.amazonaws\.com" \}/);
     expect(p).toMatch(/"aws:SourceAccount" = var\.account_id/);
     expect(p).toMatch(/"aws:SourceArn" = local\.ses_rule_arns/);
     expect(code(m)).toMatch(/receipt-rule-set\/\$\{var\.receipt_rule_set_name\}:receipt-rule\/\*/);
+
+    const topic = block(m, "aws_sns_topic", "inbound");
+    expect(topic).not.toMatch(/\bpolicy\b/);
+    const snsPol = block(m, "aws_sns_topic_policy", "inbound");
+    expect(snsPol).toMatch(/Principal\s*=\s*\{ Service = "ses\.amazonaws\.com" \}/);
+    expect(snsPol).toMatch(/Action\s*=\s*"sns:Publish"/);
+    expect(snsPol).toMatch(/"aws:SourceAccount"\s*=\s*var\.account_id/);
+    expect(snsPol).toMatch(/"aws:SourceArn"\s*=\s*local\.receipt_rule_arn/);
   });
   it("the forwarder role reads only the mail prefix and sends only as forwarder@", () => {
     const d = code(m);

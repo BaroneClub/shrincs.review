@@ -330,15 +330,25 @@ const BWRAP_ISOLATION = [
   "--clearenv",
 ] as const;
 
-const SYSTEM_DIRS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] as const;
+const SYSTEM_DIRS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"] as const;
+const MINIMAL_ETC_PATHS = ["/etc/ld.so.cache", "/etc/alternatives", "/etc/ssl", "/etc/ca-certificates"] as const;
 
-/** Read-only mounts of the system directories a toolchain needs. Nothing else of the host exists in the sandbox. */
+/**
+ * Read-only mounts of the system directories a toolchain needs, with `/etc` isolated as an empty tmpfs exposing only
+ * dynamic linker, alternatives, and TLS CA bundles (never host `/etc/shrincs/*.env` or `/etc/passwd`).
+ */
 function systemReadOnlyMounts(): string[] {
   const args: string[] = [];
   for (const sysPath of SYSTEM_DIRS) {
     const st = lstatOrNull(sysPath);
     if (st?.isSymbolicLink()) args.push("--symlink", readlinkSync(sysPath), sysPath);
     else if (st?.isDirectory()) args.push("--ro-bind", sysPath, sysPath);
+  }
+  args.push("--tmpfs", "/etc");
+  for (const etcPath of MINIMAL_ETC_PATHS) {
+    if (existsSync(etcPath)) {
+      args.push("--ro-bind", etcPath, etcPath);
+    }
   }
   return args;
 }
@@ -603,10 +613,14 @@ function prepareCandidateCache(sharedCacheDir: string | undefined): {
     }
     rmSync(ephCache, { recursive: true, force: true });
   }
+  // Non-reflink shared cache fallback: always wipe shared CCACHE_DIR before and after every candidate proposal so one
+  // candidate's compiled object cache can never poison a subsequent proposal, and wipe full build caches on failure.
+  rmSync(join(absShared, "ccache"), { recursive: true, force: true });
   return {
     cacheDir: absShared,
     isolated: false,
     cleanup: (failed) => {
+      rmSync(join(absShared, "ccache"), { recursive: true, force: true });
       if (failed) cleanBuildCache(absShared);
     },
   };

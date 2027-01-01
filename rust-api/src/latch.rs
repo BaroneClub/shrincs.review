@@ -44,6 +44,11 @@ pub struct MakingHook(pub OnceLock<Box<dyn Fn(&'static str) + Send + Sync>>);
 #[derive(Default)]
 pub struct OneMaker(Mutex<Option<Arc<Latch>>>);
 impl OneMaker {
+    /// Active single-flight latch if a build is currently in progress.
+    pub fn peek(&self) -> Option<Arc<Latch>> {
+        self.0.lock().clone()
+    }
+
     /// What `kept` finds, or what `make` makes and keeps.
     pub fn get<T>(&self, ctx: &Ctx, name: &'static str, kept: impl Fn() -> Option<T>, make: impl FnOnce() -> Res<T>) -> Res<T> {
         self.get_in(ctx, name, false, kept, make)
