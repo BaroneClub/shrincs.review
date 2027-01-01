@@ -1,0 +1,13 @@
+|s|=     0 compact_size=00
+|s|=     1 compact_size=01
+|s|=    75 compact_size=4b
+|s|=   252 compact_size=fc
+|s|=   253 compact_size=fdfd00
+|s|=   254 compact_size=fdfe00
+|s|= 65535 compact_size=fdffff
+|s|= 65536 compact_size=fe00000100
+one-byte length (len & 0xff)                  differs from the text at  69748 of 70001 lengths; lowest 253; in 0..179: 0; in 0..252: 0
+threshold at 252 (>=252 -> 0xfd)              differs from the text at      1 of 70001 lengths; lowest 252; in 0..179: 0; in 0..252: 1
+threshold at 65535 (>=65535 -> 0xfe)          differs from the text at      1 of 70001 lengths; lowest 65535; in 0..179: 0; in 0..252: 0
+no 0xfe form (65536+ as 0xfd, low 16 bits)    differs from the text at   4465 of 70001 lengths; lowest 65536; in 0..179: 0; in 0..252: 0
+leaf hash differs under one-byte mutant: |s|=252 False  |s|=253 True
