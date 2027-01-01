@@ -1,0 +1,49 @@
+=== Run A (this hunt, cloud, Python 3.13.18): mutant reference.py, pinned vectors untouched
+### mutant reference.py (challenge inputs swapped, L197), pinned vectors untouched
+--- python3:
+    assert sig3 == v["signature"]
+           ^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+rc=1
+--- python3 -O:
+secp521r1: ALL curve, SWU, HD, Schnorr, MuSig2, and Adaptor checks MATCH Roasbeef packed66 vectors bit-for-bit!
+rc=0
+--- PYTHONOPTIMIZE=1 python3 (as ci/check_repro.sh L20 would run it in such an environment):
+secp521r1: ALL curve, SWU, HD, Schnorr, MuSig2, and Adaptor checks MATCH Roasbeef packed66 vectors bit-for-bit!
+rc=0
+
+=== Run B (helper run, same pin): pinned reference.py, corrupted vectors (shake256.txt signature last digit 2->0, adaptor.txt even.secret 5->0)
+--- python3: AssertionError rc=1
+--- python3 -O: secp521r1: ALL curve, SWU, HD, Schnorr, MuSig2, and Adaptor checks MATCH Roasbeef packed66 vectors bit-for-bit! rc=0
+
+=== Quoted code @5576d1da62415864b2046e0e208ad63f89d95258
+   371	def check_all() -> None:
+   372	    # 1. Curve checks
+   373	    assert P.bit_length() == 521 and N.bit_length() == 521
+   374	    assert P % 4 == 3
+   375	    assert is_on_curve(G)
+   376	    assert point_mul(G, N) is None
+   377	    # Verify x = 0 IS a valid finite point on P-521 (0x00^66 decodes!).
+...
+   420	    pk3 = encode_packed(point_mul(G, 3))
+   421	    assert pk3 == v["public"]
+   422	    sig3 = schnorr_sign(3, b"libp521", b"\x00" * 31 + b"\x04")
+   423	    assert sig3 == v["signature"]
+...
+   487	
+   488	    print("secp521r1: ALL curve, SWU, HD, Schnorr, MuSig2, and Adaptor checks MATCH Roasbeef packed66 vectors bit-for-bit!")
+   489	
+   490	
+   491	if __name__ == "__main__":
+   492	    check_all()
+
+p521/ci/check_repro.sh:
+    18	
+    19	echo "=== [2/7] Verifying pure-Python reference & SafeGCD b=521 bound proof ==="
+    20	python3 p521/tools/reference.py
+    21	python3 p521/tools/verify_safegcd_bound.py
+
+grep -c 'raise\|sys.exit' in check_all (L371-488):
+0
+asserts in check_all:
+28

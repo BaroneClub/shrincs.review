@@ -1,0 +1,12 @@
+### mutant reference.py (challenge inputs swapped, L197), pinned vectors untouched
+--- python3:
+    assert sig3 == v["signature"]
+           ^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+rc=1
+--- python3 -O:
+secp521r1: ALL curve, SWU, HD, Schnorr, MuSig2, and Adaptor checks MATCH Roasbeef packed66 vectors bit-for-bit!
+rc=0
+--- PYTHONOPTIMIZE=1 python3 (as ci/check_repro.sh L20 would run it in such an environment):
+secp521r1: ALL curve, SWU, HD, Schnorr, MuSig2, and Adaptor checks MATCH Roasbeef packed66 vectors bit-for-bit!
+rc=0
