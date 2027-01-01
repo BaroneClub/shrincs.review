@@ -1,0 +1,115 @@
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1.md  (L42-L60)
+   42  ### Overview
+   43  
+   44  This section describes the scheme informally and lists its differences from [BIP340](bip-0340.mediawiki).
+   45  The rationale for the design decisions is given in footnotes.
+   46  For decisions that are carried over from BIP340 unchanged, see also the Design section of BIP340.
+   47  
+   48  Like BIP340, this document uses Schnorr signatures.[^ecdsa]
+   49  A secret key is an integer *d*, and the corresponding public key is the point *P = d⋅G*.
+   50  A signature on a message *m* is a pair *(R, s)* of a point *R* and an integer *s*[^variant] that satisfies *s⋅G = R + e⋅P*, where the challenge *e* is a hash of *R*, *P*[^key-prefixing] and *m*.
+   51  
+   52  Apart from the curve and the sizes that follow from it, the scheme differs from BIP340 in the following ways:
+   53  
+   54  - **No x-only.** The encodings of public keys and of the nonce point *R* determine the entire point, rather than only its X coordinate.[^x-only]
+   55  - **Header byte.** Public keys, secret keys, and signatures start with a header byte, which holds the bits that do not fit in the remaining bytes[^header-byte] and indicates the type of the object.[^header-type]
+   56  - **Short challenge.** As in BIP340, the challenge hash is SHA256.
+   57    But unlike in BIP340, its 256-bit output, which is the challenge *e*, is much shorter than the 521-bit scalars.[^challenge-size][^challenge-128]
+   58  - **Nonce derivation.** The nonce derivation uses *xSHA256*, a customizable extendable-output function (cXOF) based on SHA256 that this document introduces, to obtain a 66-byte mask and a 521-bit nonce, and it derives the mask from the public key in addition to the auxiliary random data.
+   59    An extendable-output function has outputs of variable length, and it is customizable if it takes a name that separates domains, like the tag of a tagged hash in BIP340.
+   60  - **Tags.** The tags of all hash functions start with *secp521r1-schnorr/*, which separates them from the tags of BIP340.
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1.md  (L217-L223)
+  217  Algorithm *Sign(sk, m, a)*:[^cost-of-hashing]
+  218  
+  219  - Inputs:
+  220    - The secret key *sk*: a 66-byte array
+  221    - The message *m*: a byte array with *len(m) < 2<sup>32</sup> - 132*[^message-size]
+  222    - Auxiliary random data *a*: a 32-byte array
+  223  - Let *d = scalar_from_bytes_nonzero_checked(sk)*; fail if that fails.
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1.md  (L246-L249)
+  246  > [!WARNING]
+  247  > **No matter which method is used to generate *k*, the value must be indistinguishable from a fresh uniformly random integer in the range *1..n-1* and must not be even partially predictable for the attacker.**
+  248  > If the nonce is derived from the secret key and the message without randomness, this implies that the same inputs must not be used in another context.
+  249  > The most reliable way to ensure this is not to reuse the same secret key across different signing schemes.
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1.md  (L276-L288)
+  276  ### Verification
+  277  
+  278  Algorithm *Verify(pk, m, sig)*:
+  279  
+  280  - Inputs:
+  281    - The public key *pk*: a 66-byte array
+  282    - The message *m*: a byte array
+  283    - A signature *sig*: a 131-byte array
+  284  - Let *P = point_from_bytes(pk)*; fail if that fails.
+  285  - Let *(R, s) = sig_from_bytes(sig)*; fail if that fails.
+  286  - Let *e = int_from_bytes(hash<sub>secp521r1-schnorr/challenge</sub>(point_to_bytes(R) || point_to_bytes(P) || m))*.[^challenge-range]
+  287  - Fail if *s⋅G ≠ R + e⋅P*.
+  288  - Return success iff no failure occurred before reaching this point.
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1.md  (L514-L517)
+  514  [^message-size]: **Why is the message length limited, and how should large messages be handled?**\
+  515      The signature scheme accepts byte strings of arbitrary size as input messages, except that the default signing algorithm accepts only messages shorter than *2<sup>32</sup> - 132* bytes (about 4 GiB), because *xSHA256* encodes the length of its input in 4 bytes.
+  516      Pre-hashing is recommended for performance reasons in applications that deal with large messages.
+  517      Without pre-hashing, the signing algorithm hashes the message twice, one pass after the other, so the full message must be available throughout signing.
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-0340.mediawiki  (L217-L259)
+  217  === Usage Considerations ===
+  218  
+  219  ==== Messages of Arbitrary Size ====
+  220  
+  221  The signature scheme specified in this BIP accepts byte strings of arbitrary size as input messages.<ref>In theory, the message size is restricted due to the fact that SHA256 accepts byte strings only up to size of 2^61-1 bytes.</ref>
+  222  It is understood that implementations may reject messages which are too large in their environment or application context,
+  223  e.g., messages which exceed predefined buffers or would otherwise cause resource exhaustion.
+  224  
+  225  Earlier revisions of this BIP required messages to be exactly 32 bytes.
+  226  This restriction puts a burden on callers
+  227  who typically need to perform pre-hashing of the actual input message by feeding it through SHA256 (or another collision-resistant cryptographic hash function)
+  228  to create a 32-byte digest which can be passed to signing or verification
+  229  (as for example done in [[bip-0341.mediawiki|BIP341]].)
+  230  
+  231  Since pre-hashing may not always be desirable,
+  232  e.g., when actual messages are shorter than 32 bytes,<ref>Another reason to omit pre-hashing is to protect against certain types of cryptanalytic advances against the hash function used for pre-hashing: If pre-hashing is used, an attacker that can find collisions in the pre-hashing function can necessarily forge signatures under chosen-message attacks. If pre-hashing is not used, an attacker that can find collisions in SHA256 (as used inside the signature scheme) may not be able to forge signatures. However, this seeming advantage is mostly irrelevant in the context of Bitcoin, which already relies on collision resistance of SHA256 in other places, e.g., for transaction hashes.</ref>
+  233  the restriction to 32-byte messages has been lifted.
+  234  We note that pre-hashing is recommended for performance reasons in applications that deal with large messages.
+  235  If large messages are not pre-hashed,
+  236  the algorithms of the signature scheme will perform more hashing internally.
+  237  In particular, the signing algorithm needs two sequential hashing passes over the message,
+  238  which means that the full message must necessarily be kept in memory during signing,
+  239  and large messages entail a runtime penalty.<ref>Typically, messages of 56 bytes or longer enjoy a performance benefit from pre-hashing, assuming the speed of SHA256 inside the signing algorithm matches that of the pre-hashing done by the calling application.</ref>
+  240  
+  241  ==== Domain Separation ====
+  242  
+  243  It is good cryptographic practice to use a key pair only for a single purpose.
+  244  Nevertheless, there may be situations in which it may be desirable to use the same key pair in multiple contexts,
+  245  i.e., to sign different types of messages within the same application
+  246  or even messages in entirely different applications
+  247  (e.g., a secret key may be used to sign Bitcoin transactions as well plain text messages).
+  248  
+  249  As a consequence, applications should ensure that a signed application message intended for one context is never deemed valid in a different context
+  250  (e.g., a signed plain text message should never be misinterpreted as a signed Bitcoin transaction, because this could cause unintended loss of funds).
+  251  This is called "domain separation" and it is typically realized by partitioning the message space.
+  252  Even if key pairs are intended to be used only within a single context,
+  253  domain separation is a good idea because it makes it easy to add more contexts later.
+  254  
+  255  As a best practice, we recommend applications to use exactly one of the following methods to pre-process application messages before passing it to the signature scheme:
+  256  * Either, pre-hash the application message using ''hash<sub>name</sub>'', where ''name'' identifies the context uniquely (e.g., "foo-app/signed-bar"),
+  257  * or prefix the actual message with a 33-byte string that identifies the context uniquely (e.g., the UTF-8 encoding of "foo-app/signed-bar", padded with null bytes to 33 bytes).
+  258  
+  259  As the two pre-processing methods yield different message sizes (32 bytes vs. at least 33 bytes), there is no risk of collision between them.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L186-L191)
+  186          let *m<sub>i+1</sub>* = hash<sub>TapCombine</sub>(*m<sub>i</sub>* || *sig<sub>i</sub>*).[^sequential-combining]
+  187        - For each *i* from 1 to *n*,
+  188          verify *sig<sub>i</sub>* on *m<sub>i</sub>* under *pk<sub>i</sub>* with component *i*'s scheme:
+  189          *Verify*(*pk<sub>i</sub>*, *m<sub>i</sub>*, *sig<sub>i</sub>*) of [BIP340] for secp256k1,
+  190          *Verify*(*pk<sub>i</sub>*, *m<sub>i</sub>*, *sig<sub>i</sub>*) of [BIP-Schnorr-secp521r1] for secp521r1,
+  191          and `shrincs_verify`(*m<sub>i</sub>*, *sig<sub>i</sub>*, *ctx*, *pk<sub>i</sub>*) of [BIP363] with *ctx* the 8 ASCII bytes `bitcoin0` for SHRINCS.[^shrincs-ctx]
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L227-L229)
+  227  A signature opcode verifies a signature for *pubkey* on the message
+  228  *m* = hash<sub>TapSighash</sub>(0x01 || *msg*),[^epoch]
+  229  where *msg* is the concatenation of the fields below, in order, with the size of each in bytes in parentheses.
+
