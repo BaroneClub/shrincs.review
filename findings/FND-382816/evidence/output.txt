@@ -1,0 +1,113 @@
+===== quoted places (file and lines) =====
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-waystone.md  (L63-L82)
+   63  This section specifies the P2MR script validation rules. Validity is defined by exclusion: a block or transaction is valid if no condition exists that marks it failed. Byte array concatenation (*||*) and tagged SHA-256 hashes (*hash<sub>tag</sub>(x)*) follow [BIP340][].
+   64  
+   65  A P2MR output is a native segwit output (see [BIP141][]) with version number 2, and a 32-byte witness program. The following rules apply when it is spent:
+   66  - Let *r* be the 32-byte array containing the witness program (the second push in the scriptPubKey).
+   67  - If there are at least two witness elements, and the first byte of the top witness stack element is 0x50, this top element is called *annex* *a* and is removed from the witness stack.
+   68  - Fail if the witness stack is empty or has only 1 element.
+   69  - The top stack element is called the control block *c*, and must have length *1 + 32m*, for a value of *m* that is an integer between 0 and 128, inclusive. Fail if it does not have such a length.
+   70  - Call the element below it *s*, the script.
+   71  - Let *v = c[0]* and call it the *leaf version*.[^leaf-version]
+   72  - Let *k<sub>0</sub> = hash<sub>TapLeaf</sub>(v || compact_size(size of s) || s)*; also call it the *leaf hash*.
+   73  - For *j* in *[0,1,...,m-1]*:
+   74    - Let *e<sub>j</sub> = c[1+32j:33+32j]*.
+   75    - Let *k<sub>j+1</sub>* depend on whether *k<sub>j</sub>* &lt; *e<sub>j</sub>* (lexicographically):
+   76      - If *k<sub>j</sub>* &lt; *e<sub>j</sub>*: *k<sub>j+1</sub> = hash<sub>TapBranch</sub>(k<sub>j</sub> || e<sub>j</sub>)*.
+   77      - If *k<sub>j</sub>* &ge; *e<sub>j</sub>*: *k<sub>j+1</sub> = hash<sub>TapBranch</sub>(e<sub>j</sub> || k<sub>j</sub>)*.
+   78  - If *k<sub>m</sub>* &ne; *r*, fail.
+   79  - If the *leaf version* *v* is undefined, succeed with no further execution.
+   80  - Execute the script, according to the script rules defined for the *leaf version* *v*, using the witness stack elements excluding the script *s*, the control block *c*, and the annex *a* if present, as initial stack.
+   81  
+   82  [BIP-Wayscript][BIP-Wayscript] defines script rules for leaf version 0xc2. All other leaf versions, including 0xc0, are undefined, and can be given rules by future soft forks.[^tapscript]
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-waystone.md  (L84-L104)
+   84  ## Constructing and Spending P2MR Outputs
+   85  
+   86  This section provides guidance on how to construct and spend P2MR outputs.
+   87  It is relevant to wallet software that implements receiving and spending, and does not describe consensus rules.
+   88  
+   89  P2MR outputs are constructed much like [BIP341][] Taproot outputs, except without the last tweaking step.
+   90  The P2MR control block consists of the full leaf version byte followed by the Merkle path.
+   91  When adapting a BIP342 signature check to Wayscript, prefix the public key with the appropriate public key type.
+   92  Without the prefix, Wayscript interprets the first byte of the key as its type, and most types accept any nonempty signature.
+   93  
+   94  When porting a script that reuses a signature, recheck the signature operation budget before funding the output.
+   95  At the same depth, a P2MR control block is 32 bytes shorter than a Taproot control block, and Wayscript omits the extra 50 units granted by [BIP342][].
+   96  
+   97  Conceptually, every P2MR output corresponds to a combination of spending conditions encoded in scripts and organized in a tree.
+   98  Satisfying any of these conditions is sufficient to spend the output.
+   99  Once the spending conditions are split into a tree whose leaves are (leaf_version, script) tuples,
+  100  the output script can be created and spent using the Python3 algorithms below.
+  101  
+  102  **Do not send funds to P2MR outputs before activation.**
+  103  Until then, [BIP141][] requires neither a Merkle proof nor a signature to spend them.
+  104  
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-waystone.md  (L255-L260)
+  255  [^leaf-version]: **What constraints are there on the leaf version?**\
+  256  
+  257      A P2MR control block has no internal key, so its first byte does not carry a parity bit as in [BIP341][], and the leaf version is the whole byte.
+  258      Unlike in Taproot, a leaf version can therefore be odd.
+  259      It still cannot be 0x50, which would be ambiguous with the annex.
+  260  
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-0341.mediawiki  (L63-L63)
+   63  * If there are at least two witness elements, and the first byte of the last element is 0x50<ref>'''Why is the first byte of the annex <code>0x50</code>?''' The <code>0x50</code> is chosen as it could not be confused with a valid P2WPKH or P2WSH spending. As the control block's initial byte's lowest bit is used to indicate the parity of the public key's Y coordinate, each leaf version needs an even byte value and the immediately following odd byte value that are both not yet used in P2WPKH or P2WSH spending. To indicate the annex, only an "unpaired" available byte is necessary like <code>0x50</code>. This choice maximizes the available options for future script versions.</ref>, this last element is called ''annex'' ''a''<ref>'''What is the purpose of the annex?''' The annex is a reserved space for future extensions, such as indicating the validation costs of computationally expensive new opcodes in a way that is recognizable without knowing the scriptPubKey of the output being spent. Until the meaning of this field is defined by another softfork, users SHOULD NOT include <code>annex</code> in transactions, or it may lead to PERMANENT FUND LOSS.</ref> and is removed from the 
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-0360.mediawiki  (L226-L226)
+  226  * If there are at least three witness elements, and the first byte of the last element is 0x50, this last element is called ''annex a'' and is removed from the witness stack. The annex (or the lack thereof) is always covered by the signature and contributes to transaction weight, but is otherwise ignored during P2MR validation.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L62-L67)
+   62  - **Non-malleability.**
+   63    Third parties cannot change a valid signature, including a hybrid one, into another valid one,
+   64    which would change the wtxid.
+   65    Neither can they change the parts of a witness that no script can read:
+   66    the Merkle path and annex of a signed input,
+   67    and, if a signature in the transaction does not use `SIGHASH_ANYONECANPAY`, the annex of every input that spends a P2MR output.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L239-L241)
+  239  An input has an *annex*, as defined by [BIP-Waystone], if it spends a P2MR output
+  240  and its witness has at least two elements, the last of which starts with `0x50`.
+  241  The annex is that last element, including this first byte.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L304-L313)
+  304  Test vectors must include:
+  305  
+  306  - spends with undefined key types such as `0x00`, `0x04`, and `0x05` (the secp256k1 bit with an undefined bit), which succeed at consensus as unknown key types;
+  307  - spends with key type `0x01` whose signature has no hash type byte or was made for the [BIP342] message with `key_version` `0x00`, which fail;
+  308  - spends where one input checks two hybrid keys of the same type that share their first component key, and a signature made for one key fails for the other;
+  309  - spends with hybrid key types whose component keys or signatures are in another order, which fail;
+  310  - spends of a leaf that appears at two depths of the tree, where a signature made with one Merkle path fails with the other;
+  311  - transactions where an annex is added to, removed from, or changed on another P2MR input, which invalidates signatures without `SIGHASH_ANYONECANPAY` but not signatures with it;
+  312  - a P2MR input whose annex is the single byte `0x50`, whose message differs from that of the same input without an annex;
+  313  - inputs spending P2TR, P2A, and other outputs whose last witness element starts with `0x50`, which do not change the message.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L596-L621)
+  596  [^other-annexes]: **Why does the message commit to the annexes of other inputs?**\
+  597      The rest of another P2MR input's witness is limited by its spent output, which the message commits to, and by its script,
+  598      but no script can read an annex.
+  599      Without this commitment, the spender of another P2MR input could re-sign it with a different annex,
+  600      and anyone could add, remove, or change the annex of a P2MR input that checks no signature,
+  601      changing the wtxid and the weight of the transaction, and with it the feerate.
+  602      With `SIGHASH_ANYONECANPAY`, the message commits only to the input's own annex, as in [BIP341],
+  603      because the signer does not know the other inputs.
+  604  
+  605  [^sha-annexes-position]: **Why does *sha_annexes* follow *sha_sequences*?**\
+  606      There, it comes after the other hashes over all inputs and is under the same condition,
+  607      so an implementation that caches the transaction part of the message across inputs caches it too.
+  608  
+  609  [^annex-leaf-versions]: **Why do P2MR inputs of every leaf version contribute their annex?**\
+  610      P2MR inputs are identified by their spent scriptPubKeys, which SigMsg already commits to.
+  611      [BIP-Waystone] separates the annex before it reads the leaf version,
+  612      so the rule needs only an input's spent scriptPubKey and the shape of its witness,
+  613      and it covers P2MR inputs of every leaf version, including leaf versions defined later.
+  614  
+  615  [^annex-outputs]: **Why do inputs that spend other output types contribute no annex?**\
+  616      Consensus does not constrain the witness of a P2A output or of a witness program without defined rules,
+  617      so committing to an element that looks like an annex would not fix its weight,
+  618      and a later soft fork could give that element another meaning.
+  619      P2TR inputs are not included either:
+  620      a rule that lists output types cannot cover output types defined later,
+  621      so adding P2TR would add a second scriptPubKey template without making the rule complete.
+
