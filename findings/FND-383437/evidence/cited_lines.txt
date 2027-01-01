@@ -1,0 +1,128 @@
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L100-L104)
+  100  Signatures use the BIP342 signature message, which extends that of [BIP341], with these main changes:
+  101  
+  102  - it commits to the Merkle path of the leaf as well as the leaf, for *non-malleability*;
+  103  - it commits to the whole public key instead of the key version of BIP342, for *domain separation*;
+  104  - unless the signature uses `SIGHASH_ANYONECANPAY`, it commits to the annex of every input that spends a P2MR output, again for *non-malleability*.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L231-L258)
+  231  Compared with the [BIP342] signature message, which is SigMsg(*hash_type*, 1) of [BIP341] followed by an extension, there are five differences:
+  232  
+  233  - **Epoch:** the epoch byte is `0x01`, not `0x00`.
+  234  - **Added:** *sha_annexes*, which commits to the annexes of all inputs that spend P2MR outputs, follows *sha_sequences* when *hash_type* does not include `SIGHASH_ANYONECANPAY`.[^other-annexes]
+  235  - **Removed:** *sha_annex* when *hash_type* does not include `SIGHASH_ANYONECANPAY`, because *sha_annexes* then commits to the input's annex.
+  236  - **Replaced:** *leaf_path_hash* takes the place of *tapleaf_hash*.[^merkle-path]
+  237  - **Replaced:** the whole *pubkey* takes the place of the 1-byte *key_version*.[^pubkey-commitment]
+  238  
+  239  An input has an *annex*, as defined by [BIP-Waystone], if it spends a P2MR output
+  240  and its witness has at least two elements, the last of which starts with `0x50`.
+  241  The annex is that last element, including this first byte.
+  242  
+  243  - Control:
+  244    - *hash_type* (1): one of the values allowed in [Script execution](#script-execution).
+  245  - Transaction data:
+  246    - *nVersion* (4): the version of the transaction.
+  247    - *nLockTime* (4): the lock time of the transaction.
+  248    - If *hash_type* & 0x80 does not equal `SIGHASH_ANYONECANPAY`:
+  249      - *sha_prevouts* (32): the SHA256 of the serialization of all input outpoints.
+  250      - *sha_amounts* (32): the SHA256 of the serialization of all input amounts.
+  251      - *sha_scriptpubkeys* (32): the SHA256 of all spent outputs' scriptPubKeys, serialized as script inside `CTxOut`.
+  252      - *sha_sequences* (32): the SHA256 of the serialization of all input nSequence values.
+  253      - *sha_annexes* (32):[^sha-annexes-position]
+  254        the SHA256 of the concatenation of compact_size(size of *a*) || *a* over every input of the transaction in order,
+  255        where *a* is the input's annex,
+  256        or the empty byte string if it has none, so that such an input contributes the single byte `0x00`.
+  257        Inputs that spend P2MR outputs with any leaf version, including leaf versions other than `0xc2`, contribute their annexes,[^annex-leaf-versions]
+  258        and inputs that spend other output types contribute `0x00`.[^annex-outputs]
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L284-L290)
+  284  ## Security
+  285  
+  286  A hybrid signature can be forged only if every one of its component schemes can be forged,
+  287  provided hash<sub>TapCombine</sub> is collision resistant.[^sequential-combining]
+  288  
+  289  When signing with a hybrid key, a signer must never reuse a SHRINCS state counter,
+  290  even to sign the same transaction again.[^shrincs-state]
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L482-L487)
+  482  [^shrincs-state]: **Why must a signer never reuse a SHRINCS state counter, even to sign the same transaction again?**\
+  483      [BIP363] requires this of every signer, and hybrid keys give a further reason.
+  484      For a SHRINCS key alone, repeating a signing call returns the identical signature.
+  485      In a hybrid signature, an earlier component's signature may differ the second time,
+  486      for example because its nonce is randomized,
+  487      and the SHRINCS component would then sign a different message with the same one-time key.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L596-L607)
+  596  [^other-annexes]: **Why does the message commit to the annexes of other inputs?**\
+  597      The rest of another P2MR input's witness is limited by its spent output, which the message commits to, and by its script,
+  598      but no script can read an annex.
+  599      Without this commitment, the spender of another P2MR input could re-sign it with a different annex,
+  600      and anyone could add, remove, or change the annex of a P2MR input that checks no signature,
+  601      changing the wtxid and the weight of the transaction, and with it the feerate.
+  602      With `SIGHASH_ANYONECANPAY`, the message commits only to the input's own annex, as in [BIP341],
+  603      because the signer does not know the other inputs.
+  604  
+  605  [^sha-annexes-position]: **Why does *sha_annexes* follow *sha_sequences*?**\
+  606      There, it comes after the other hashes over all inputs and is under the same condition,
+  607      so an implementation that caches the transaction part of the message across inputs caches it too.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-0341.mediawiki  (L113-L123)
+  113  * Data about this input:
+  114  ** ''spend_type'' (1): equal to ''(ext_flag * 2) + annex_present'', where ''annex_present'' is 0 if no annex is present, or 1 otherwise (the original witness stack has two or more witness elements, and the first byte of the last element is ''0x50'')
+  115  ** If ''hash_type & 0x80'' equals <code>SIGHASH_ANYONECANPAY</code>:
+  116  *** ''outpoint'' (36): the <code>COutPoint</code> of this input (32-byte hash + 4-byte little-endian).
+  117  *** ''amount'' (8): value of the previous output spent by this input.
+  118  *** ''scriptPubKey'' (35): ''scriptPubKey'' of the previous output spent by this input, serialized as script inside <code>CTxOut</code>. Its size is always 35 bytes.
+  119  *** ''nSequence'' (4): ''nSequence'' of this input.
+  120  ** If ''hash_type & 0x80'' does not equal <code>SIGHASH_ANYONECANPAY</code>:
+  121  *** ''input_index'' (4): index of this input in the transaction input vector. Index of the first input is 0.
+  122  ** If an annex is present (the lowest bit of ''spend_type'' is set):
+  123  *** ''sha_annex'' (32): the SHA256 of ''(compact_size(size of annex) || annex)'', where ''annex'' includes the mandatory ''0x50'' prefix.
+
+== git show 19e39029f73ff8a1b096ec67798d8d9675955406:bip-0363.md  (L3017-L3038)
+ 3017  #### On Managing State
+ 3018  
+ 3019  A SHRINCS secret key needs its accompanying state to use the high-efficiency stateful signing component.
+ 3020  Every SHRINCS key has a fixed number of stateful signature slots which allow the signer to use compact WOTS+C signatures via the FXMSS (stateful) signing path.
+ 3021  As previously discussed in [the section on WOTS](#wots-schemes), reusing a one-time signature keypair within FXMSS to sign distinct messages will break the security of the scheme and permit forgeries.
+ 3022  To avoid using the same WOTS+C keypair more than once, signers using FXMSS must track a single integer, called the _state counter._
+ 3023  This counter tracks the number of signatures previously issued by the keypair.
+ 3024  It increments once for every stateful FXMSS signature created, and _must never decrement._
+ 3025  When signing, the SHRINCS stateful signing algorithm chooses which WOTS+C leaf to use based on the state counter and the FXMSS tree structure.
+ 3026  Signers may restrict the tree depths and counter range they support. The last usable counter is determined by both the tree and the signer's supported counter range.
+ 3027  
+ 3028  It is **absolutely critical for security that signers manage state counters extremely carefully.**
+ 3029  Implementors must take care to avoid many dangerous state management practices which lead to state reuse:
+ 3030  
+ 3031  - State counters must not be backed up and restored by any mechanism.
+ 3032  - State counters must not live in unprotected storage (e.g. shared memory, a user-accessible folder, etc).
+ 3033  - State counters must not be exported and imported into other software.
+ 3034  - Implementations must not allow concurrent signing.
+ 3035  - If the next counter is within the signer's supported counter range, signers must increment the state counter in persistent storage _before_ computing an FXMSS signature.
+ 3036  - If incrementing the last usable counter would exceed that range, signers must record exhaustion in persistent storage _before_ signing with that counter. Subsequent calls must pass `None` to use the stateless path.
+ 3037  
+ 3038  Implementations MUST ensure that a state counter is not modified, accidentally or maliciously, other than by the updates specified in this section.
+
+== git show 19e39029f73ff8a1b096ec67798d8d9675955406:bip-0363.md  (L3212-L3218)
+ 3212  
+ 3213  > [!CAUTION]
+ 3214  > Using the same key to sign different `(message, ctx)` pairs with the same `state_ctr` is
+ 3215  > a security vulnerability. The caller must follow [On Managing State](#on-managing-state).
+ 3216  > If incrementing the last usable counter would exceed the signer's supported counter range,
+ 3217  > the caller must durably record exhaustion before signing with that counter and pass `None`
+ 3218  > on subsequent calls.
+
+== git show 19e39029f73ff8a1b096ec67798d8d9675955406:bip-0363/docs/state.md  (L14-L16)
+   14  This complexity is instead offloaded to the caller, which in the case of Bitcoin, would be wallet and SDK developers.
+   15  
+   16  The consequences of state misuse are severe: Sign two different messages with the same key and state counter, and an adversary who observed both signatures gains the ability to forge.
+
+== git show 19e39029f73ff8a1b096ec67798d8d9675955406:bip-0363/docs/state.md  (L181-L187)
+  181  ### Fresh Addresses
+  182  
+  183  **The easiest way for a wallet to avoid state reuse is to avoid address reuse.**
+  184  
+  185  If a consumer wallet only receives one UTXO per address and uses a unique SHRINCS key per address, then state reuse is only possible when double-signing the same transaction, or replacing an unconfirmed transaction using RBF.
+  186  Once that UTXO is spent and confirmed, if no other UTXOs are ever received on that address, the wallet may never need to use that SHRINCS key pair again.
+  187  This lowers the risk of state reuse happening in the first place, because the number of times a wallet ever signs with a given key pair remains low.
+
