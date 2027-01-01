@@ -367,8 +367,8 @@ fn get_returns_approved_ask_questions_and_hides_pending_or_rejected_ones() {
     let observer = api.sign_in(42);
     Db::hold(&api.env.db).run("UPDATE people SET tier = 'T0' WHERE id = 42", []).unwrap();
 
-    // Maintainer question opens immediately (no queue).
-    let (st, open_q) = api.ask(
+    // Under rates-15 pre-publication quarantine, both submissions enter private question_intake until approved.
+    let (st, first_q) = api.ask(
         &maintainer,
         "POST",
         "/api/v1/questions",
@@ -378,10 +378,11 @@ fn get_returns_approved_ask_questions_and_hides_pending_or_rejected_ones() {
             "targets": ["SPC-state"]
         }),
     );
-    assert_eq!(st, 200, "{open_q}");
-    let open_id = open_q["question"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(st, 200, "{first_q}");
+    assert_eq!(first_q["state"], "pending-review");
+    let first_qin = first_q["intake"]["id"].as_str().unwrap().to_owned();
 
-    // T0 observer question goes to pending-review queue.
+    // T0 observer question also goes to private pre-publication quarantine.
     let (st_q, queued_q) = api.ask(
         &observer,
         "POST",
@@ -393,7 +394,18 @@ fn get_returns_approved_ask_questions_and_hides_pending_or_rejected_ones() {
     );
     assert_eq!(st_q, 200, "{queued_q}");
     assert_eq!(queued_q["state"], "pending-review");
-    let queued_id = queued_q["question"]["id"].as_str().unwrap().to_owned();
+    let queued_id = queued_q["intake"]["id"].as_str().unwrap().to_owned();
+
+    // Maintainer approves the first question; it publishes as ASK-* and opens TASK-*.
+    let maint_browser = api.browser(1);
+    let (st_app, app_body) = api.ask(
+        &maint_browser,
+        "POST",
+        "/api/v1/admin/questions/intake/review",
+        json!({ "decisions": [{ "id": first_qin, "decision": "approve" }] }),
+    );
+    assert_eq!(st_app, 200, "{app_body}");
+    let open_id = app_body["results"][0]["ask_id"].as_str().unwrap().to_owned();
 
     {
         let ctx = api.env.app.ctx(Db::hold(&api.env.db));
@@ -407,23 +419,24 @@ fn get_returns_approved_ask_questions_and_hides_pending_or_rejected_ones() {
         assert_eq!(got["targets"], json!(["SPC-state"]));
         assert_eq!(got["incoming_total"], 0);
 
-        // Pending-review question must NOT be returned by `get` (ADR 0041).
+        // Pending-review quarantined question must NOT be returned by `get`.
         let err = call_tool(&ctx, "get", Some(&json!({ "id": queued_id })), &ToolCaller::default()).unwrap_err();
         assert!(matches!(err, ToolError::InvalidParams(_)));
     }
 
-    // Reject the queued question and confirm it remains hidden.
-    let maint_browser = api.browser(1);
+    // Decline the queued question and confirm neither QIN-* nor any phantom ASK-* is visible.
     let (st_rev, rev_body) = api.ask(
         &maint_browser,
         "POST",
-        "/api/v1/admin/questions/review",
-        json!({ "decisions": [{ "id": queued_id, "decision": "reject", "reason": "off-topic" }] }),
+        "/api/v1/admin/questions/intake/review",
+        json!({ "decisions": [{ "id": queued_id, "decision": "decline", "reason": "off-topic" }] }),
     );
     assert_eq!(st_rev, 200, "{rev_body}");
     let ctx = api.env.app.ctx(Db::hold(&api.env.db));
     let err_rej = call_tool(&ctx, "get", Some(&json!({ "id": queued_id })), &ToolCaller::default()).unwrap_err();
     assert!(matches!(err_rej, ToolError::InvalidParams(_)));
+    let err_no_ask2 = call_tool(&ctx, "get", Some(&json!({ "id": "ASK-000002" })), &ToolCaller::default()).unwrap_err();
+    assert!(matches!(err_no_ask2, ToolError::InvalidParams(_)));
 }
 
 #[test]

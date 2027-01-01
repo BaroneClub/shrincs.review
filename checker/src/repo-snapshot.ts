@@ -143,6 +143,8 @@ const GOVERNANCE_FILES = new Set([
   "trusted-reporters.yaml",
   "unranked.yaml",
   "prize-claims.yaml",
+  "whitelisted-askers.yaml",
+  "bitcoin-contributors.yaml",
 ]);
 
 type DeltaPathClass =

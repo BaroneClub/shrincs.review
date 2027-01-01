@@ -196,6 +196,7 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
     expect(loaded.governance).toEqual({
       maintainers: [], badges: [], exceptions: [], conflicts: [], throughput: [],
       implementers: [], org_admins: [], bug_credits: [], trusted_reporters: [], unranked: [], prize_claims: [],
+      whitelisted_askers: [], bitcoin_contributors: [],
     });
     expect(extractedEntries).toEqual(["findings", "policy"]);
     expect(readdirSync(scratchDir)).toEqual([]);
