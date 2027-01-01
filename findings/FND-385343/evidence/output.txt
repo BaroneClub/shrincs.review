@@ -1,0 +1,40 @@
+## truncate.py
+$ python3 t.py   (cloud workspace, Python 3, stdlib only)
+counters 4096 compressed 1278
+gzip.decompress cut 1270 -> EOFError Compressed file ended before the end-of-stream marker was reached
+zlib.decompressobj cut 1270 -> no exception, got 4096 of 4096 counters, eof = False
+   keys with counter>0 now read as 0: 0
+gzip.decompress cut 639 -> EOFError Compressed file ended before the end-of-stream marker was reached
+zlib.decompressobj cut 639 -> no exception, got 1922 of 4096 counters, eof = False
+   keys with counter>0 now read as 0: 1247
+huffman [1, 2, 1] bits 7 pad 1 -> decodes to [1, 2, 1, 0]
+
+Pinned text relied on (SHRINCS/bips 7bfbd444, bip-XXXX/docs/state.md blob 67ab237b):
+L12  "The counter or a record of exhaustion is stored in a persistent, durable, rollback-resistant and tamper-proof storage medium."
+L131 "many SHRINCS keys may have the same state counter, namely zero ... Z[0] = H(0x000000...)"
+L192 "we can use compression algorithms (e.g. huffman trees) to losslessly compress a block of many state counters"
+L193 "passing the state counters through the GZip algorithm before storing them"
+L195 "this format could be standardized across wallets."
+No line of state.md states a key count in a block, an end-of-stream check, or a padding rule.
+
+## flip.py
+Run in the cloud workspace (python3 flip.py, Python 3 zlib on Linux):
+block: 256 counters, 734 Huffman bits
+flips tried: 734
+flips that lower >=1 counter (reuse risk): 667
+flips that lower >=10 counters: 478
+worst single flip: bit 0 lowers 103 of 256 counters
+raw 1-byte array: max counters lowered by one flip: 1
+gzip flip: rejected (error)
+raw deflate (no CRC): 394 of 824 single flips decode to a full block with a lowered counter
+(Note: one run was also made by mistake on the Mac, giving the same Huffman numbers and "334 of 888" for raw deflate, a different zlib build.)
+
+Quoted places (SHRINCS/bips 7bfbd444, bip-XXXX/docs/state.md):
+L12: "The counter or a record of exhaustion is stored in a persistent, durable, rollback-resistant and tamper-proof storage medium."
+L29: "wallets must store state counters only on durable, rollback-resistant storage media, such as secure elements, TPMs, or on dedicated signing devices."
+L171: "the signer should use an authenticated encryption scheme to hide, sign, and authenticate the state uploaded to such a medium." (Remote Media only)
+L192: "This means we can use compression algorithms (e.g. huffman trees) to losslessly compress a block of many state counters down to a much smaller size."
+L193: "Even an approach as simple as passing the state counters through the GZip algorithm before storing them can reduce their combined size by a factor of ~3x."
+L195: "More elegant compression algorithms can be optimized specifically to compress UXMSS state counters, and this format could be standardized across wallets."
+No line requires an integrity check on a compressed block stored locally, or warns that a corrupted compressed block lowers counters of many keys.
+Nearest public records checked: FND-027799 (GZip bomb / auth-then-decompress on remote media), FND-375349 (key-index binding of blocks), FND-020246/FND-026995 (size leak via AEAD), FND-260148 (GZip ratio). None covers corruption amplification lowering counters.
