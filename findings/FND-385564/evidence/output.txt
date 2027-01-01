@@ -1,0 +1,89 @@
+Target: rbitcoin-org/libsecp521r1 5576d1da62415864b2046e0e208ad63f89d95258, p521/src/tests.c blob d6e5dcc2728174aebed50d5a26c335980b8f4d4a
+Host: x86-64 Ubuntu 24.04, gcc 13.3.0 -O2 -std=c89. Command: bash repro.sh <checkout>
+
+clean count=64 rc=0 20ms :: ALL CORE ARITHMETIC TESTS PASSED.
+clean_int64 count=64 rc=0 53ms :: ALL CORE ARITHMETIC TESTS PASSED.
+clean count=1073741824 rc=0 5ms :: ALL CORE ARITHMETIC TESTS PASSED.
+clean_int64 count=1073741824 rc=0 15ms :: ALL CORE ARITHMETIC TESTS PASSED.
+clean count=2147483647 rc=0 5ms :: ALL CORE ARITHMETIC TESTS PASSED.
+clean_int64 count=2147483647 rc=0 15ms :: ALL CORE ARITHMETIC TESTS PASSED.
+Mutant 1: field_9x58_impl.h:215 cmp_var returns 1 instead of -1. Mutant 2: field_9x58_impl.h:366 storage_cmov mask1 = 0.
+mutant_cmp_var count=64 rc=134 2ms :: p521/src/tests.c:218: test condition failed: (cmp1 < 0) == (cmp2 < 0)
+mutant_storage_cmov count=64 rc=134 2ms :: p521/src/tests.c:179: test condition failed: p521_fe_equal(&c, &b)
+mutant_cmp_var count=1 rc=134 2ms :: p521/src/tests.c:218: test condition failed: (cmp1 < 0) == (cmp2 < 0)
+mutant_storage_cmov count=1 rc=134 2ms :: p521/src/tests.c:179: test condition failed: p521_fe_equal(&c, &b)
+mutant_cmp_var count=1073741824 rc=0 5ms :: ALL CORE ARITHMETIC TESTS PASSED.
+mutant_storage_cmov count=1073741824 rc=0 5ms :: ALL CORE ARITHMETIC TESTS PASSED.
+mutant_cmp_var count=2147483647 rc=0 5ms :: ALL CORE ARITHMETIC TESTS PASSED.
+mutant_storage_cmov count=2147483647 rc=0 5ms :: ALL CORE ARITHMETIC TESTS PASSED.
+
+UBSan build (gcc -O1 -fsanitize=undefined), ./ubsan 1073741824:
+p521/src/tests.c:165:29: runtime error: signed integer overflow: 1073741824 * 4 cannot be represented in type 'int'
+p521/src/tests.c:367:29: runtime error: signed integer overflow: 1073741824 * 8 cannot be represented in type 'int'
+p521/src/tests.c:578:33: runtime error: signed integer overflow: 1073741824 * 2 cannot be represented in type 'int'
+Running libsecp521r1 core arithmetic tests (count=1073741824)...
+  field tests passed.
+  scalar & 2D Antipa Half-GCD tests passed.
+  group (a = -3, x = 0, degenerate Brier-Joye) tests passed.
+ALL CORE ARITHMETIC TESTS PASSED.
+
+gcov build (gcc -O0 --coverage), count 1073741824: first lines of two randomized loop bodies never executed (##### in tests.c.gcov lines 168, 169, 172, 216, 371, 377).
+
+Also run, same binary plus clang 18.1.3 -O2: 536870912 and 715827883 did not finish in 20 s (killed by timeout), 1073741824 and 2147483647 printed PASSED in 5-6 ms.
+
+Source (p521/src/tests.c):
+165:    for (iter = 0; iter < 4 * g_count; iter++) {
+367:    for (iter = 0; iter < 8 * g_count; iter++) {
+578:        for (iter = 0; iter < 2 * g_count; iter++) {
+651:    if (argc > 1) {
+652:        g_count = atoi(argv[1]);
+653:        if (g_count < 1) g_count = 1;
+
+==== second, independent run (reproduce_scalar_mutant.sh): scalar mutant ====
+Command: bash reproduce.sh <checkout>   (x86_64 Linux, gcc 13.3.0, Ubuntu clang 18.1.3). Excerpt of the gcc and UBSan parts.
+The clang 18.1.3 rows gave the same exit codes and last lines for every row; only the ms differ.
+
+5576d1da62415864b2046e0e208ad63f89d95258
+d6e5dcc2728174aebed50d5a26c335980b8f4d4a
+18:static int g_count = 64;
+165:    for (iter = 0; iter < 4 * g_count; iter++) {
+367:    for (iter = 0; iter < 8 * g_count; iter++) {
+578:        for (iter = 0; iter < 2 * g_count; iter++) {
+652:        g_count = atoi(argv[1]);
+653:        if (g_count < 1) g_count = 1;
+656:    printf("Running libsecp521r1 core arithmetic tests (count=%d)...\n", g_count);
+604c604
+<     w1->d[2] = (in.d[6] >> 5) | (in.d[7] << 59);
+---
+>     w1->d[2] = (in.d[6] >> 5) | (in.d[7] << 58);
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+orig  count=1 exit=0 ms=4 | ALL CORE ARITHMETIC TESTS PASSED.
+orig  count=64 exit=0 ms=16 | ALL CORE ARITHMETIC TESTS PASSED.
+orig  count=1073741824 exit=0 ms=4 | ALL CORE ARITHMETIC TESTS PASSED.
+orig  count=2147483647 exit=0 ms=4 | ALL CORE ARITHMETIC TESTS PASSED.
+orig -DVERIFY count=64 exit=0 ms=108 | ALL CORE ARITHMETIC TESTS PASSED.
+orig -DVERIFY count=1073741824 exit=0 ms=35 | ALL CORE ARITHMETIC TESTS PASSED.
+orig -DVERIFY count=2147483647 exit=0 ms=24 | ALL CORE ARITHMETIC TESTS PASSED.
+mut  count=1 exit=134 ms=2 | src/tests.c:404: test condition failed: p521_scalar_eq(&d, &a)
+mut  count=64 exit=134 ms=7 | src/tests.c:404: test condition failed: p521_scalar_eq(&d, &a)
+mut  count=1073741824 exit=0 ms=4 | ALL CORE ARITHMETIC TESTS PASSED.
+mut  count=2147483647 exit=0 ms=4 | ALL CORE ARITHMETIC TESTS PASSED.
+mut  count=536870912 (stopped at 5 s) |   field tests passed.
+mut  count=536870912 (stopped at 5 s) |   scalar & 2D Antipa Half-GCD tests passed.
+mut -DVERIFY count=64 exit=134 ms=16 | src/tests.c:404: test condition failed: p521_scalar_eq(&d, &a)
+mut -DVERIFY count=1073741824 exit=0 ms=9 | ALL CORE ARITHMETIC TESTS PASSED.
+mut -DVERIFY count=2147483647 exit=0 ms=9 | ALL CORE ARITHMETIC TESTS PASSED.
+--- UBSan, unmodified source, count=2147483647
+src/tests.c:165:29: runtime error: signed integer overflow: 2147483647 * 4 cannot be represented in type 'int'
+src/tests.c:367:29: runtime error: signed integer overflow: 2147483647 * 8 cannot be represented in type 'int'
+src/tests.c:578:33: runtime error: signed integer overflow: 2147483647 * 2 cannot be represented in type 'int'
+Running libsecp521r1 core arithmetic tests (count=2147483647)...
+  field tests passed.
+  scalar & 2D Antipa Half-GCD tests passed.
+  group (a = -3, x = 0, degenerate Brier-Joye) tests passed.
+ALL CORE ARITHMETIC TESTS PASSED.
+exit=0
+
+==== third run by the drafting hunt, gcc -O2 -std=c89, unmodified source, 20 s timeout ====
+count=64 PASSED rc=0; count=268435455 and 268435456 killed by timeout (rc=143); count=1073741824 PASSED rc=0; count=2147483647 PASSED rc=0
+Makefile L171-172: check-tests runs test_core 64 and test_core_verify 32.
