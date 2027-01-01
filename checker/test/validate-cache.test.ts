@@ -738,4 +738,59 @@ describe("validate-cache", () => {
     const warmMissing = await runCached(root, cacheDir);
     expect(warmMissing.issues).toEqual(refMissing);
   });
+
+  it("flushes L1/L2 SQLite writes incrementally in bounded chunks so cold rebuilds are memory-bounded and resumable", () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-chunked-"));
+    dirs.push(cacheDir);
+    const { root, write } = makeCheckout();
+    // Create > 520 files so UNCACHED_CHUNK (512) spans multiple chunks and triggers incremental flushes.
+    for (let i = 1; i <= 540; i++) {
+      const id = `TASK-${String(i).padStart(6, "0")}`;
+      write(`tasks/${id}.md`, common(id, "task"));
+    }
+
+    const script = `
+      import assert from "node:assert/strict";
+      import { loadPolicy } from "./checker/src/policy.ts";
+      import { loadRepo } from "./checker/src/loader.ts";
+      import { loadValidatedRepoAsync } from "./checker/src/validate-cache.ts";
+      import { validateContent } from "./checker/src/validate.ts";
+
+      const [root, cacheDir] = process.argv.slice(1);
+      const policy = loadPolicy(root);
+      const refIssues = [];
+      const refRepo = loadRepo(root, refIssues);
+      refIssues.push(...validateContent(refRepo, policy));
+
+      const flushes = [];
+      const coldIssues = [];
+      const cold = await loadValidatedRepoAsync(root, policy, coldIssues, {
+        env: { SHRINCS_VALIDATE_CACHE_DIR: cacheDir },
+        cacheFlushThreshold: 256,
+        onCacheFlush: (c) => flushes.push(c),
+      });
+      coldIssues.push(...validateContent(cold.repo, policy, { prechecked: cold.prechecked, pinIssuesByPath: cold.pinIssuesByPath }));
+
+      assert.ok(flushes.length >= 2, "expected >= 2 incremental flushes, got " + flushes.length);
+      assert.equal(flushes.reduce((acc, f) => acc + f.l2, 0), cold.cacheStats?.misses);
+      assert.deepEqual(coldIssues, refIssues);
+
+      const warmIssues = [];
+      const warm = await loadValidatedRepoAsync(root, policy, warmIssues, {
+        env: { SHRINCS_VALIDATE_CACHE_DIR: cacheDir },
+        cacheFlushThreshold: 256,
+      });
+      warmIssues.push(...validateContent(warm.repo, policy, { prechecked: warm.prechecked, pinIssuesByPath: warm.pinIssuesByPath }));
+      assert.equal(warm.cacheStats?.misses, 0);
+      assert.ok((warm.cacheStats?.l1Hits ?? 0) >= 540, "expected >= 540 L1 hits, got " + warm.cacheStats?.l1Hits);
+      assert.deepEqual(warmIssues, coldIssues);
+    `;
+    const result = spawnSync("bun", ["--smol", "-e", script, root, cacheDir], {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+  });
 });

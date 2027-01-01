@@ -86,11 +86,17 @@ export function sanitizeCheckEnv(env: Readonly<Record<string, string | undefined
   return out;
 }
 
+/**
+ * Per-step check timeout on the merge-train host (default 25 minutes). Raised from 10 minutes on 2027-01-01 after
+ * corpus growth past 411k records pushed full cold-cache `validate` runs past 600 s on the 2-vCPU m9g.large host.
+ */
+export const DEFAULT_STEP_TIMEOUT_MS = 25 * 60_000;
+
 export const runStep = Effect.fn("TrainChecks.runStep")(function* (
   step: CheckStep,
   cwd: string,
   env: Record<string, string>,
-  timeoutMs = 10 * 60_000,
+  timeoutMs = DEFAULT_STEP_TIMEOUT_MS,
 ) {
   const start = yield* Clock.currentTimeMillis;
   const childEnv = sanitizeCheckEnv(env);
@@ -140,16 +146,20 @@ export const runStep = Effect.fn("TrainChecks.runStep")(function* (
   return { name: step.name, ok: false, code: -1, ms: now - start, tail: "step timed out" } satisfies StepResult;
 });
 
-/** Both steps run in parallel, as `queue-build` and `queue-test` do on separate runners. */
+/**
+ * Runs the record-group steps sequentially so `validate` and `seed-baseline` (Vitest) do not contend for peak memory
+ * and the 2 vCPUs inside `shrincs-train-checker.service`'s `MemoryMax=5500M` cgroup on the 8 GiB merge-train host.
+ */
 export const runRecordGroupChecks = Effect.fn("TrainChecks.runRecordGroupChecks")(function* (
   cwd: string,
   env: Record<string, string>,
   contextFile: string | null,
+  stepTimeoutMs = DEFAULT_STEP_TIMEOUT_MS,
 ) {
   const steps = yield* Effect.forEach(
     recordGroupSteps(contextFile),
-    (s) => runStep(s, cwd, env),
-    { concurrency: "unbounded" },
+    (s) => runStep(s, cwd, env, stepTimeoutMs),
+    { concurrency: 1 },
   );
   return { ok: steps.every((s) => s.ok), steps } satisfies CheckOutcome;
 });

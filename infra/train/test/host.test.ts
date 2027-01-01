@@ -18,12 +18,14 @@ import { TestClock } from "effect/testing";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { AwsConditionalCheckFailed, AwsFunctionError, AwsRequestError, timeoutFor, TrainAws } from "../src/aws.ts";
 import { checkRequest, MAX_CHECKER_REQUEST_BYTES, serve } from "../src/checker-main.ts";
+import { DEFAULT_STEP_TIMEOUT_MS } from "../src/checks.ts";
 import { TrainDynamoState } from "../src/dynamo-state.ts";
 import {
   askChecker,
   beginStatusCycle,
   CheckerSocketError,
   daemonExitLine,
+  DEFAULT_CHECKER_TIMEOUT_MS,
   drainEvents,
   failStatusCycle,
   HOLD_RECHECK_MS,
@@ -44,6 +46,7 @@ import {
   publishFreshCycle,
   readHostConfig,
   releaseLockOnExit,
+  resolveMissingGateFunctionName,
   runMonitoredCycle,
   STALE_MARGIN_MS,
   STATUS_STALLED_AFTER_MS,
@@ -1705,6 +1708,66 @@ describe("host helpers (ADR 5098)", () => {
         ),
       );
       expect(triggeredSizes).toEqual([1]);
+    });
+
+    it("skips missing-gate backstop invokes against read-only *-train-verdict functions unless MISSING_GATE_FUNCTION_NAME is set", async () => {
+      expect(DEFAULT_CHECKER_TIMEOUT_MS).toBe(30 * 60_000);
+      expect(DEFAULT_CHECKER_TIMEOUT_MS).toBeGreaterThan(DEFAULT_STEP_TIMEOUT_MS);
+
+      expect(
+        resolveMissingGateFunctionName({
+          hygieneFunctionName: "shrincs-review-train-verdict",
+          missingGateFunctionName: Option.none(),
+        }),
+      ).toBeUndefined();
+      expect(
+        resolveMissingGateFunctionName({
+          hygieneFunctionName: "shrincs-review-train-verdict",
+          missingGateFunctionName: Option.some("shrincs-review-hygiene"),
+        }),
+      ).toBe("shrincs-review-hygiene");
+      expect(
+        resolveMissingGateFunctionName({
+          hygieneFunctionName: "shrincs-review-hygiene",
+          missingGateFunctionName: Option.none(),
+        }),
+      ).toBe("shrincs-review-hygiene");
+
+      let called = 0;
+      const aws = TrainAws.make({
+        region: "us-east-1",
+        request: () =>
+          Effect.sync(() => {
+            called++;
+            return { status: 202, text: "" };
+          }),
+      });
+      const trigger = makeMissingGateBackstop({
+        aws,
+        hygieneFunctionName: "shrincs-review-train-verdict",
+        contentRepo: "example/review",
+      });
+      const nowMs = Date.parse("2026-12-20T12:20:00Z");
+      const verdict = [
+        42,
+        {
+          ok: false as const,
+          number: 42,
+          skip: "gate-missing" as const,
+          missingGate: {
+            number: 42,
+            headOid: "a".repeat(40),
+            headRef: "t/TASK-1/42",
+            baseRef: "main",
+            updatedAt: "2026-12-20T12:00:00Z",
+          },
+        },
+      ] as const;
+      const triggered = await Effect.runPromise(
+        trigger([verdict], nowMs, 5000).pipe(Effect.provide(Logger.layer([Logger.make(() => {})]))),
+      );
+      expect(triggered).toBe(0);
+      expect(called).toBe(0);
     });
   });
 });

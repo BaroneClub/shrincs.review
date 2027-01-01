@@ -54,6 +54,8 @@ const CACHE_SCHEMA_VERSION = "v4";
 const MAX_VALIDATION_WORKERS = 8;
 const IO_CONCURRENCY = 128;
 const UNCACHED_CHUNK = 512;
+/** Flush queued SQLite L1/L2 cache writes once this many rows accumulate so cold rebuilds stay memory-bounded and resumable. */
+export const CACHE_FLUSH_THRESHOLD = 4096;
 const RACY_NS = 2_000_000_000n; // 2 s racy-mtime/ctime safety margin
 const PRUNE_AGE_S = 14 * 86_400;
 
@@ -491,7 +493,19 @@ export async function loadValidatedRepoAsync(
   root: string,
   policy: Policy,
   issues: Issue[],
-  { env = process.env, onProgress, selectiveHashing = true }: { env?: Env; onProgress?: (phase: string) => void; selectiveHashing?: boolean } = {},
+  {
+    env = process.env,
+    onProgress,
+    selectiveHashing = true,
+    cacheFlushThreshold = CACHE_FLUSH_THRESHOLD,
+    onCacheFlush,
+  }: {
+    env?: Env;
+    onProgress?: (phase: string) => void;
+    selectiveHashing?: boolean;
+    cacheFlushThreshold?: number;
+    onCacheFlush?: (counts: { l1: number; l2: number }) => void;
+  } = {},
 ): Promise<ValidatedLoadResult> {
   const issuesStart = issues.length;
   const report = (phase: string) => onProgress?.(phase);
@@ -694,9 +708,39 @@ export async function loadValidatedRepoAsync(
       for (let i = 0; i < items.length; i++) if (!hitMask[i]) toRead.push(i);
       report(`cache: ${l1Hits} up-to-date file(s), reading and checking ${toRead.length}`);
 
-      // Queue DB writes to flush in one transaction.
+      // Flush DB writes in bounded incremental transactions so cold rebuilds never buffer 400k+ JSON payloads in RAM
+      // and survive timeout/OOM interruptions with all previously committed chunks already cached.
       const l1Writes: [string, string, number, number, number, string, string, string, Buffer][] = [];
       const l2Writes: [Buffer, string, string, Buffer, string | null, string | null, string | null, number][] = [];
+      const flushThreshold = Math.max(1, cacheFlushThreshold);
+      const putL1 = db.query(
+        "INSERT OR REPLACE INTO l1_stat (worktree_id, rel_path, dev, ino, size, mtime_ns, ctime_ns, written_ns, content_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      const putL2 = db.query(
+        "INSERT OR REPLACE INTO l2_record (context_sha, rel_path, kind, content_sha, parse_error, issues_json, compact_json, last_used_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      let wroteAnyL2 = false;
+      const flushCacheWrites = (pruneOld: boolean): void => {
+        if (l1Writes.length === 0 && l2Writes.length === 0 && !(pruneOld && wroteAnyL2)) return;
+        const l1Count = l1Writes.length;
+        const l2Count = l2Writes.length;
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          for (const w of l1Writes) putL1.run(...w);
+          for (const w of l2Writes) putL2.run(...w);
+          if (l2Count > 0) wroteAnyL2 = true;
+          if (pruneOld && wroteAnyL2) {
+            db.query("DELETE FROM l2_record WHERE context_sha != ? AND last_used_s < ?").run(contextSha, nowS - PRUNE_AGE_S);
+          }
+          db.exec("COMMIT");
+          if (l1Count > 0 || l2Count > 0) onCacheFlush?.({ l1: l1Count, l2: l2Count });
+        } catch {
+          try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+        } finally {
+          l1Writes.length = 0;
+          l2Writes.length = 0;
+        }
+      };
 
       // Process misses in bounded chunks so we never hold all raw file buffers in RAM at once.
       for (let offset = 0; offset < toRead.length; offset += UNCACHED_CHUNK) {
@@ -765,6 +809,9 @@ export async function loadValidatedRepoAsync(
             l1Writes.push([worktreeId, it.rel, st.dev, st.ino, st.size, st.mtimeNs.toString(), st.ctimeNs.toString(), nowNs.toString(), contentSha]);
           }
         }
+        if (l1Writes.length >= flushThreshold || l2Writes.length >= flushThreshold) {
+          flushCacheWrites(false);
+        }
       }
 
       // Replay deferred parse errors and finding children in exact `loadRepo` order.
@@ -781,26 +828,7 @@ export async function loadValidatedRepoAsync(
       }
 
       report(`read and checked ${items.length} files (${l1Hits} cached, ${l2Hits} content hits, ${misses} new); writing cache`);
-      // Flush writes in one transaction (fail-open on busy/error).
-      if (l1Writes.length > 0 || l2Writes.length > 0) {
-        try {
-          const putL1 = db.query(
-            "INSERT OR REPLACE INTO l1_stat (worktree_id, rel_path, dev, ino, size, mtime_ns, ctime_ns, written_ns, content_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          );
-          const putL2 = db.query(
-            "INSERT OR REPLACE INTO l2_record (context_sha, rel_path, kind, content_sha, parse_error, issues_json, compact_json, last_used_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-          );
-          db.exec("BEGIN IMMEDIATE");
-          for (const w of l1Writes) putL1.run(...w);
-          for (const w of l2Writes) putL2.run(...w);
-          if (l2Writes.length > 0) {
-            db.query("DELETE FROM l2_record WHERE context_sha != ? AND last_used_s < ?").run(contextSha, nowS - PRUNE_AGE_S);
-          }
-          db.exec("COMMIT");
-        } catch {
-          try { db.exec("ROLLBACK"); } catch { /* ignore */ }
-        }
-      }
+      flushCacheWrites(true);
       cacheStats = { l1Hits, l2Hits, misses };
     } catch (e) {
       // Rethrow strict adapter parse errors; fail open on SQLite errors.

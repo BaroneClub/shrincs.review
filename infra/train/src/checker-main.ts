@@ -12,7 +12,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import { runRecordGroupChecks } from "./checks.ts";
+import { DEFAULT_STEP_TIMEOUT_MS, runRecordGroupChecks } from "./checks.ts";
 
 export class CheckerRequestError extends Schema.TaggedError<CheckerRequestError>()(
   "TrainChecker.RequestError",
@@ -69,6 +69,7 @@ export function serve(
   workDir: string,
   env: Record<string, string>,
   contextDir: string = resolve(workDir, "..", "context"),
+  stepTimeoutMs: number = DEFAULT_STEP_TIMEOUT_MS,
 ): Server {
   if (existsSync(socket)) rmSync(socket);
   const gate = Semaphore.makeUnsafe(1);
@@ -91,7 +92,7 @@ export function serve(
 
       const handleLine = Effect.gen(function* () {
         const req = yield* Effect.fromResult(checkRequest(line, workDir, contextDir));
-        return yield* runRecordGroupChecks(req.tree, env, req.context);
+        return yield* runRecordGroupChecks(req.tree, env, req.context, stepTimeoutMs);
       });
 
       const guarded = gate.withPermitsIfAvailable(1)(handleLine).pipe(
@@ -129,14 +130,19 @@ export function serve(
   return server;
 }
 
+const PositiveIntFromString = Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1));
+
 const checkerEnvConfig = Config.all({
   socket: Config.NonEmptyString("CHECKER_SOCKET"),
   workDir: Config.NonEmptyString("WORK_DIR"),
   contextDir: Config.option(Config.NonEmptyString("CONTEXT_DIR")),
+  stepTimeoutMs: Config.schema(PositiveIntFromString, "CHECK_STEP_TIMEOUT_MS").pipe(
+    Config.withDefault(DEFAULT_STEP_TIMEOUT_MS),
+  ),
 });
 
 if (process.argv[1] && /(?:checker-main\.ts|checker\.js)$/.test(process.argv[1])) {
-  const { socket, workDir, contextDir } = Effect.runSync(checkerEnvConfig);
+  const { socket, workDir, contextDir, stepTimeoutMs } = Effect.runSync(checkerEnvConfig);
   const childEnv: Record<string, string> = { ...(process.env as Record<string, string>) };
   if (childEnv.HOME) {
     if (childEnv.SHRINCS_VALIDATE_CACHE === undefined) {
@@ -147,5 +153,5 @@ if (process.argv[1] && /(?:checker-main\.ts|checker\.js)$/.test(process.argv[1])
     childEnv.VITEST_FS_MODULE_CACHE_PATH ??= resolve(childEnv.SHRINCS_VITEST_CACHE_DIR, "fs-module-cache");
     childEnv.XDG_CACHE_HOME ??= resolve(childEnv.HOME, ".cache");
   }
-  serve(socket, workDir, childEnv, Option.getOrUndefined(contextDir));
+  serve(socket, workDir, childEnv, Option.getOrUndefined(contextDir), stepTimeoutMs);
 }

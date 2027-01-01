@@ -62,6 +62,29 @@ const PositiveIntFromString = Schema.FiniteFromString.check(Schema.isInt(), Sche
  */
 export const VERDICT_CONCURRENCY = 4;
 
+/**
+ * Socket timeout waiting for the checker to complete all record-group steps (default 30 minutes). Kept strictly
+ * above `TrainChecks.DEFAULT_STEP_TIMEOUT_MS` (25 minutes) so a slow `validate` + `seed-baseline` sequence always
+ * returns a structured `CheckOutcome` before the daemon aborts the socket.
+ */
+export const DEFAULT_CHECKER_TIMEOUT_MS = 30 * 60_000;
+
+const TRAIN_VERDICT_ONLY_FN = /(?:^|-)train-verdict$/i;
+
+/**
+ * Returns the Lambda function name for async `pull_request.synchronize` missing-gate backstop invokes, or `undefined`
+ * when the configured target is an isolated read-only `*-train-verdict` function (`TRAIN_VERDICT_ONLY=true`, which
+ * rejects non-verdict events).
+ */
+export function resolveMissingGateFunctionName(cfg: {
+  readonly hygieneFunctionName: string;
+  readonly missingGateFunctionName: Option.Option<string>;
+}): string | undefined {
+  const fn = Option.getOrElse(cfg.missingGateFunctionName, () => cfg.hygieneFunctionName).trim();
+  if (!fn || TRAIN_VERDICT_ONLY_FN.test(fn)) return undefined;
+  return fn;
+}
+
 export const hostConfig = Config.all({
   mode: Config.schema(Mode, "TRAIN_MODE"),
   contentRepo: Config.schema(RepoSlug, "CONTENT_REPO"),
@@ -72,11 +95,15 @@ export const hostConfig = Config.all({
   statusBucket: Config.NonEmptyString("STATUS_BUCKET"),
   brokerFunctionName: Config.NonEmptyString("BROKER_FUNCTION_NAME"),
   hygieneFunctionName: Config.NonEmptyString("HYGIENE_FUNCTION_NAME"),
+  missingGateFunctionName: Config.option(Config.NonEmptyString("MISSING_GATE_FUNCTION_NAME")),
   mirrorDir: Config.NonEmptyString("MIRROR_DIR"),
   workDir: Config.NonEmptyString("WORK_DIR"),
   stagingDir: Config.option(Config.NonEmptyString("STAGING_DIR")),
   contextDir: Config.option(Config.NonEmptyString("CONTEXT_DIR")),
   checkerSocket: Config.NonEmptyString("CHECKER_SOCKET"),
+  checkerTimeoutMs: Config.schema(PositiveIntFromString, "CHECKER_TIMEOUT_MS").pipe(
+    Config.withDefault(DEFAULT_CHECKER_TIMEOUT_MS),
+  ),
   defaultBranch: Config.NonEmptyString("DEFAULT_BRANCH").pipe(Config.withDefault("main")),
   maxBatch: Config.schema(PositiveIntFromString, "MAX_BATCH").pipe(Config.withDefault(100)),
   maxPerHour: Config.schema(PositiveIntFromString, "MAX_PER_HOUR").pipe(Config.withDefault(1200)),
@@ -129,7 +156,7 @@ export const MAX_CHECKER_RESPONSE_BYTES = 8 * 1024 * 1024;
 export const askChecker = Effect.fn("TrainHost.askChecker")(function* (
   socket: string,
   req: { readonly tree: string; readonly context: string | null },
-  timeoutMs = 15 * 60_000,
+  timeoutMs = DEFAULT_CHECKER_TIMEOUT_MS,
 ) {
   const line = yield* Effect.callback<string, CheckerSocketError>((resume) => {
     const c = createConnection(socket);
@@ -1115,7 +1142,7 @@ export function makeMissingGateBackstop(opts: MissingGateBackstopOptions) {
     ) {
       return 0;
     }
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(opts.hygieneFunctionName)) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(opts.hygieneFunctionName) || TRAIN_VERDICT_ONLY_FN.test(opts.hygieneFunctionName)) {
       return 0;
     }
     for (const [k, at] of cooldowns) {
@@ -1398,7 +1425,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
                   baseSha: batch.base,
                 });
                 const ctx = yield* fetchContextIndex(cfg.taskApiBase, stagingDir, contextFile, cfg.httpsProxy);
-                return yield* askChecker(cfg.checkerSocket, { tree, context: ctx });
+                return yield* askChecker(cfg.checkerSocket, { tree, context: ctx }, cfg.checkerTimeoutMs);
               }),
             ).pipe(
               Effect.mapError((cause) => new TrainCheckError({ message: String(cause).slice(0, 300), cause })),
@@ -1472,10 +1499,16 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
           }),
         );
 
-        const triggerMissingGates = cfg.mode === "live"
+        const missingGateFn = cfg.mode === "live" ? resolveMissingGateFunctionName(cfg) : undefined;
+        if (cfg.mode === "live" && missingGateFn === undefined) {
+          yield* Effect.logInfo("train.missing-gate-backstop-disabled").pipe(
+            Effect.annotateLogs({ reason: "train-verdict-only", hygiene_function: cfg.hygieneFunctionName }),
+          );
+        }
+        const triggerMissingGates = missingGateFn
           ? makeMissingGateBackstop({
             aws,
-            hygieneFunctionName: cfg.hygieneFunctionName,
+            hygieneFunctionName: missingGateFn,
             contentRepo: cfg.contentRepo,
             minGraphqlRemaining: cfg.minGraphqlRemaining,
             concurrency: cfg.verdictConcurrency,

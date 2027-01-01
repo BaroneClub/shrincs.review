@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vitest";
-import { failingRecordPaths, failureLine, recordGroupSteps, runStep, sanitizeCheckEnv } from "../src/checks.ts";
+import { DEFAULT_STEP_TIMEOUT_MS, failingRecordPaths, failureLine, recordGroupSteps, runStep, sanitizeCheckEnv } from "../src/checks.ts";
 
 describe("failingRecordPaths", () => {
   const added = ["graveyard/GRV-000001.md", "graveyard/GRV-000002.md", "graveyard/GRV-000003.md", "findings/FND-000001/finding.md"];
@@ -160,6 +160,10 @@ describe("failureLine", () => {
 });
 
 describe("runStep process group cleanup", () => {
+  it("defaults the per-step timeout to 25 minutes for full-corpus validation on m9g.large", () => {
+    expect(DEFAULT_STEP_TIMEOUT_MS).toBe(25 * 60_000);
+  });
+
   it("kills the entire detached process group (including grandchildren) on timeout", async () => {
     const dir = mkdtempSync(join(tmpdir(), "train-checks-pg-"));
     const pidFile = join(dir, "grandchild.pid");
