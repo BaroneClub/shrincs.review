@@ -694,15 +694,13 @@ pub fn publish_approved_question(
     let mut spec = ask_spec(ctx, AskKind::Question, &e, None, Some(&recorded));
     if force_backlog {
         spec.unwindowed = false;
+        spec.force_backlog = true;
     }
     ensure_synthetic(ctx, &spec, request_id, actor)?;
     let task = ctx
         .db
         .get::<String>("SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ?", [&spec.subject])?
         .ok_or_else(|| Error::Internal(format!("no task for {}", spec.subject)))?;
-    if force_backlog {
-        ctx.db.run("UPDATE tasks SET backlog = 1 WHERE id = ?", [&task])?;
-    }
     if let Some(hmac) = subject_asker_hmac {
         ctx.db.run("INSERT OR REPLACE INTO anonymous_task_askers (task, asker_hmac) VALUES (?, ?)", params![task, hmac])?;
     }

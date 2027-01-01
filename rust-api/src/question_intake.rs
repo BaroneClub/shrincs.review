@@ -62,7 +62,7 @@ pub const INTAKE_REVIEW_BATCH_MAX: usize = 100;
 const NOTE_MAX: usize = 300;
 const MAX_CONCURRENT_DRAFTS: usize = 8;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct IntakePolicy {
     pub pre_publication_quarantine: bool,
     pub require_human_approval: bool,
@@ -1401,7 +1401,50 @@ crate::row! {
     }
 }
 
-/// Submitter's own submissions (`GET /api/v1/me/questions`), matching both named and anonymous items via `asker_hmac`.
+fn is_whitelisted_asker_readonly(ctx: &Ctx, person: i64) -> Res<bool> {
+    if person <= 0 {
+        return Ok(false);
+    }
+    let now = ctx.now();
+    Ok(is_maintainer(ctx, person)
+        || is_implementer_id(ctx, person)?
+        || bitcoin_contributor_of(&ctx.governance, person).is_some()
+        || active_whitelisted_asker(&ctx.governance, person, now).is_some()
+        || ctx.db.exists("SELECT 1 FROM verified_bitcoin_contributors WHERE person = ?", [person])?
+        || ctx.db.exists("SELECT 1 FROM asker_reservations WHERE person = ?", [person])?)
+}
+
+crate::row! {
+    struct LegacyQueuedRow {
+        question: String,
+        decision: String,
+        reason: Option<String>,
+        note: Option<String>,
+        by: Option<i64>,
+        queued_at: String,
+        decided_at: Option<String>,
+        author: i64,
+        body: String,
+        link: Option<String>,
+        why: Option<String>,
+        round_task: Option<String>,
+        login: Option<String>,
+    }
+}
+
+fn legacy_intake_state(decision: &str) -> &str {
+    match decision {
+        "rejected" => "declined",
+        other => other,
+    }
+}
+
+fn legacy_targets(link: Option<&str>) -> Vec<String> {
+    link.filter(|l| !l.is_empty()).map(|l| l.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// Submitter's own submissions (`GET /api/v1/me/questions`), matching both named and anonymous items via `asker_hmac`
+/// and including any pre-quarantine `question_reviews` submissions authored by `person` (#265602).
 pub fn my_questions(ctx: &Ctx, person: i64) -> Res<Value> {
     let standing = standing_of(ctx, person)?;
     let hmac = asker_anon_hmac(ctx, person);
@@ -1409,7 +1452,7 @@ pub fn my_questions(ctx: &Ctx, person: i64) -> Res<Value> {
         "SELECT * FROM question_intake WHERE asker_hmac = ? ORDER BY created_at DESC, id DESC LIMIT 200",
         [&hmac],
     )?;
-    let items: Vec<Value> = rows
+    let mut items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
             let task_state = match r.published_task_id.as_deref() {
@@ -1437,6 +1480,56 @@ pub fn my_questions(ctx: &Ctx, person: i64) -> Res<Value> {
             })
         })
         .collect();
+    let legacy_rows = ctx.db.all::<LegacyQueuedRow>(
+        "SELECT r.question, r.decision, r.reason, r.note, r.by, r.queued_at, r.decided_at,
+                e.author, e.body, e.link, e.why, e.round_task, p.login
+         FROM question_reviews r
+         JOIN implementer_entries e ON e.id = r.question
+         LEFT JOIN people p ON p.id = e.author
+         WHERE e.author = ?
+         ORDER BY r.queued_at DESC, r.question DESC
+         LIMIT 200",
+        [person],
+    )?;
+    if !legacy_rows.is_empty() {
+        for r in legacy_rows {
+            let (title, question) = crate::questions::split(&r.body);
+            let st = legacy_intake_state(&r.decision);
+            let task_state = match r.round_task.as_deref() {
+                Some(tid) => ctx.db.get::<(String, i64)>("SELECT base_state, backlog FROM tasks WHERE id = ?", [tid]).ok().flatten(),
+                None => None,
+            };
+            items.push(json!({
+                "id": r.question,
+                "lane": standing.lane,
+                "attribution": ATTRIBUTION_NAMED,
+                "state": st,
+                "public": r.decision == "approved",
+                "title": title,
+                "question": question,
+                "why": r.why,
+                "targets": legacy_targets(r.link.as_deref()),
+                "created_at": r.queued_at,
+                "decided_at": r.decided_at,
+                "decision_reason": r.reason,
+                "decision_note": r.note,
+                "published_ask_id": (r.decision == "approved").then_some(r.question),
+                "published_task_id": r.round_task,
+                "task_base_state": task_state.as_ref().map(|(s, _)| s.as_str()),
+                "task_in_backlog": task_state.as_ref().map(|(_, b)| *b != 0),
+            }));
+        }
+        items.sort_by(|a, b| {
+            let ca = a.get("created_at").and_then(Value::as_str).unwrap_or("");
+            let cb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+            cb.cmp(ca).then_with(|| {
+                let ia = a.get("id").and_then(Value::as_str).unwrap_or("");
+                let ib = b.get("id").and_then(Value::as_str).unwrap_or("");
+                ib.cmp(ia)
+            })
+        });
+        items.truncate(200);
+    }
     Ok(json!({
         "standing": standing,
         "questions": items,
@@ -1445,6 +1538,7 @@ pub fn my_questions(ctx: &Ctx, person: i64) -> Res<Value> {
 
 /// Public `GET /api/v1/questions/queue` & MCP `question_queue` when `pre_publication_quarantine` is active:
 /// exposes aggregate counts ONLY — never unapproved or declined question text or submitter handles.
+/// Includes any pre-existing pending/decided rows from `question_reviews` (#265602).
 pub fn public_quarantine_queue_view(ctx: &Ctx) -> Res<Value> {
     let by_state_lane = ctx.db.all::<(String, String, i64)>(
         "SELECT state, lane, COUNT(*) AS n FROM question_intake GROUP BY state, lane",
@@ -1460,6 +1554,26 @@ pub fn public_quarantine_queue_view(ctx: &Ctx) -> Res<Value> {
             "pending" => pending_community += n,
             "approved" => approved += n,
             "declined" | "held" => declined += n,
+            _ => {}
+        }
+    }
+    for author in ctx.db.all::<i64>(
+        "SELECT COALESCE(e.author, 0) FROM question_reviews r LEFT JOIN implementer_entries e ON e.id = r.question WHERE r.decision = 'pending'",
+        [],
+    )? {
+        if is_whitelisted_asker_readonly(ctx, author)? {
+            pending_trusted += 1;
+        } else {
+            pending_community += 1;
+        }
+    }
+    for (decision, n) in ctx.db.all::<(String, i64)>(
+        "SELECT decision, COUNT(*) AS n FROM question_reviews WHERE decision != 'pending' GROUP BY decision",
+        [],
+    )? {
+        match decision.as_str() {
+            "approved" => approved += n,
+            "rejected" => declined += n,
             _ => {}
         }
     }
@@ -1487,16 +1601,25 @@ pub fn public_quarantine_queue_view(ctx: &Ctx) -> Res<Value> {
 
 // ---- Stage 3 & 4: Maintainer Triage Console & Budget-Bounded Public Release --------------------------------------------------
 
+fn audit_rank_of(audit_state: &str) -> u8 {
+    match audit_state {
+        "clean" => 0,
+        "needs_attention" => 1,
+        _ => 2,
+    }
+}
+
 pub fn admin_list_intake(ctx: &Ctx, state_filter: Option<&str>, lane_filter: Option<&str>, limit: usize) -> Res<Value> {
     let boundary = new_boundary(ctx);
     let state = state_filter.filter(|s| !s.is_empty()).unwrap_or("pending");
+    let valid_lane = lane_filter.filter(|l| matches!(*l, LANE_TRUSTED | LANE_COMMUNITY));
     let mut args = Args::default();
     let mut where_sql = if state == "all" {
         String::from("1 = 1")
     } else {
         format!("state = {}", args.put(state.to_owned()))
     };
-    if let Some(lane) = lane_filter.filter(|l| matches!(*l, LANE_TRUSTED | LANE_COMMUNITY)) {
+    if let Some(lane) = valid_lane {
         where_sql.push_str(&format!(" AND lane = {}", args.put(lane.to_owned())));
     }
     let lim = (limit.clamp(1, 200)) as i64;
@@ -1511,11 +1634,18 @@ pub fn admin_list_intake(ctx: &Ctx, state_filter: Option<&str>, lane_filter: Opt
     );
     let rows = ctx.db.all::<IntakeRow>(&sql, args.params())?;
     let counts = public_quarantine_queue_view(ctx)?["counts"].clone();
-    let items: Vec<Value> = rows
+    let mut ranked: Vec<((u8, i64, u8, String, String), Value)> = rows
         .into_iter()
         .map(|r| {
             let env = |text: &str| envelope(ctx, text, &r.id, r.asker_id, Some(&boundary));
-            json!({
+            let key = (
+                u8::from(r.state != "pending"),
+                -r.priority,
+                audit_rank_of(&r.audit_state),
+                r.created_at.clone(),
+                r.id.clone(),
+            );
+            let val = json!({
                 "id": r.id,
                 "lane": r.lane,
                 "priority": r.priority,
@@ -1546,9 +1676,106 @@ pub fn admin_list_intake(ctx: &Ctx, state_filter: Option<&str>, lane_filter: Opt
                 "published_ask_id": r.published_ask_id,
                 "published_task_id": r.published_task_id,
                 "created_at": r.created_at,
-            })
+            });
+            (key, val)
         })
         .collect();
+
+    // Also include pre-existing `question_reviews` (`ASK-*`) rows matching `state` & `lane_filter` (#265602).
+    let legacy_decision_filter = match state {
+        "all" => Some(None),
+        "pending" => Some(Some("pending")),
+        "approved" => Some(Some("approved")),
+        "declined" | "rejected" => Some(Some("rejected")),
+        _ => None,
+    };
+    if let Some(dec_filter) = legacy_decision_filter {
+        let mut l_args = Args::default();
+        let l_where = match dec_filter {
+            Some(dec) => format!("WHERE r.decision = {}", l_args.put(dec.to_owned())),
+            None => String::new(),
+        };
+        let l_sql = format!(
+            "SELECT r.question, r.decision, r.reason, r.note, r.by, r.queued_at, r.decided_at,
+                    e.author, e.body, e.link, e.why, e.round_task, p.login
+             FROM question_reviews r
+             JOIN implementer_entries e ON e.id = r.question
+             LEFT JOIN people p ON p.id = e.author
+             {l_where}
+             ORDER BY CASE WHEN r.decision = 'pending' THEN 0 ELSE 1 END, r.queued_at ASC, r.question ASC
+             LIMIT {}",
+            l_args.put(lim),
+        );
+        let legacy_rows = ctx.db.all::<LegacyQueuedRow>(&l_sql, l_args.params())?;
+        if !legacy_rows.is_empty() {
+            let pol = intake_policy(ctx);
+            let mut merged_with_legacy = false;
+            for r in legacy_rows {
+                let whitelisted = is_whitelisted_asker_readonly(ctx, r.author)?;
+                let lane = if whitelisted { LANE_TRUSTED } else { LANE_COMMUNITY };
+                if valid_lane.is_some_and(|wanted| wanted != lane) {
+                    continue;
+                }
+                let priority = if whitelisted { pol.trusted_review_priority } else { pol.community_review_priority };
+                let (title_raw, question_raw) = crate::questions::split(&r.body);
+                let targets = legacy_targets(r.link.as_deref());
+                let (audit_state, dossier, _) =
+                    compute_blind_audit_deterministic_only(ctx, &r.question, title_raw, question_raw, r.why.as_deref(), &targets);
+                let anon = r.author <= 0;
+                let asker_id = (!anon).then_some(r.author);
+                let asker_login = if anon {
+                    Some("Anonymous contributor".to_owned())
+                } else {
+                    r.login.or_else(|| Some(format!("u{}", r.author)))
+                };
+                let hmac = asker_anon_hmac(ctx, r.author);
+                let st = legacy_intake_state(&r.decision).to_owned();
+                let env = |text: &str| envelope(ctx, text, &r.question, asker_id, Some(&boundary));
+                let key = (
+                    u8::from(st != "pending"),
+                    -priority,
+                    audit_rank_of(&audit_state),
+                    r.queued_at.clone(),
+                    r.question.clone(),
+                );
+                let val = json!({
+                    "id": r.question,
+                    "lane": lane,
+                    "priority": priority,
+                    "attribution": if anon { ATTRIBUTION_ANONYMOUS } else { ATTRIBUTION_NAMED },
+                    "asker_id": asker_id,
+                    "asker_login": asker_login,
+                    "asker_fingerprint": &hmac[..12],
+                    "title_raw": title_raw,
+                    "question_raw": question_raw,
+                    "why_raw": r.why,
+                    "title": env(title_raw),
+                    "question": env(question_raw),
+                    "why": r.why.as_deref().map(env),
+                    "targets": targets,
+                    "state": st,
+                    "audit_state": audit_state,
+                    "audit": dossier,
+                    "suggested": Value::Null,
+                    "decision_by": r.by,
+                    "decision_reason": r.reason,
+                    "decision_note": r.note,
+                    "decided_at": r.decided_at,
+                    "published_ask_id": (r.decision == "approved").then_some(r.question),
+                    "published_task_id": r.round_task,
+                    "created_at": r.queued_at,
+                });
+                ranked.push((key, val));
+                merged_with_legacy = true;
+            }
+            if merged_with_legacy {
+                ranked.sort_by(|a, b| a.0.cmp(&b.0));
+                ranked.truncate(lim as usize);
+            }
+        }
+    }
+
+    let items: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
     Ok(json!({
         "counts": counts,
         "boundary": boundary,
@@ -1566,35 +1793,187 @@ pub const INTAKE_DECLINE_REASONS: [&str; 7] = [
     "sensitive-upstream-hold",
 ];
 
-fn should_defer_to_backlog(ctx: &Ctx, pol: &IntakePolicy, lane: &str, asker_hmac: &str) -> Res<bool> {
-    let (max_per_asker, max_share) = if lane == LANE_TRUSTED {
-        (pol.trusted_max_active_per_asker, pol.trusted_max_window_share)
-    } else {
-        (pol.community_max_active_per_asker, pol.community_max_window_share)
-    };
-    let active_for_asker = ctx.db.count(
-        "SELECT COUNT(*) AS n FROM question_intake qi
-         JOIN tasks t ON t.id = qi.published_task_id
-         WHERE qi.asker_hmac = ? AND qi.state = 'approved' AND t.base_state = 'open' AND t.backlog = 0",
-        [asker_hmac],
-    )?;
-    if active_for_asker >= max_per_asker {
-        return Ok(true);
-    }
-    let total_active_window = ctx.db.count("SELECT COUNT(*) AS n FROM tasks WHERE base_state = 'open' AND backlog = 0", [])?.max(1);
-    // Only apply percentage window-share deferral once the active offer pool has >= 20 tasks so small dev/test suites open immediately.
-    if total_active_window >= 20 {
-        let active_lane_questions = ctx.db.count(
-            "SELECT COUNT(*) AS n FROM question_intake qi
-             JOIN tasks t ON t.id = qi.published_task_id
-             WHERE qi.lane = ? AND qi.state = 'approved' AND t.base_state = 'open' AND t.backlog = 0",
-            [lane],
-        )?;
-        if ((active_lane_questions + 1) as f64 / total_active_window as f64) > max_share {
-            return Ok(true);
+#[derive(Clone, Debug)]
+pub struct IntakeTaskMeta {
+    pub lane: String,
+    pub asker_hmac: String,
+}
+
+/// Shared active-window pacing state for `question_intake` tasks across approval (`should_defer_to_backlog`),
+/// window promotion (`window::refill_window`), and targeted `claim-by-id` (#265599).
+#[derive(Clone, Debug, Default)]
+pub struct IntakeWindowState {
+    pol: IntakePolicy,
+    window_cap: i64,
+    total_active: i64,
+    active_by_asker: HashMap<String, i64>,
+    active_by_lane: HashMap<String, i64>,
+    backlog_by_task: HashMap<String, IntakeTaskMeta>,
+}
+
+impl IntakeWindowState {
+    pub fn empty() -> IntakeWindowState {
+        IntakeWindowState {
+            window_cap: i64::MAX,
+            ..Default::default()
         }
     }
-    Ok(false)
+
+    pub fn load(ctx: &Ctx) -> Res<IntakeWindowState> {
+        let pol = intake_policy(ctx);
+        let win_pol = crate::window::task_window(ctx);
+        let window_cap = if win_pol.enabled && win_pol.size > 0 { win_pol.size } else { i64::MAX };
+        let mut kinds: Vec<String> = win_pol.kinds.clone();
+        if !kinds.iter().any(|k| k == "lead-research") {
+            kinds.push("lead-research".into());
+        }
+        let crate::tasks::AnsweredOrPending { answered, .. } = crate::tasks::answered_or_pending_task_ids(ctx)?;
+        let mut a = Args::default();
+        let kind_list = a.list(kinds);
+        let active_sql = format!(
+            "SELECT t.id FROM tasks t INDEXED BY tasks_active_available
+             WHERE t.base_state = 'open' AND t.backlog = 0 AND t.kind IN {kind_list}
+               AND t.slots > 0
+               AND (t.synthetic = 0 OR t.subject IS NULL OR (t.subject NOT LIKE '%#sourcing' AND t.subject NOT LIKE '%#misalignment'))",
+        );
+        let mut active_ids: HashSet<String> = ctx
+            .db
+            .all::<String>(&active_sql, a.params())?
+            .into_iter()
+            .filter(|id| !answered.contains(id))
+            .collect();
+
+        let mut active_by_asker: HashMap<String, i64> = HashMap::new();
+        let mut active_by_lane: HashMap<String, i64> = HashMap::new();
+        let mut backlog_by_task: HashMap<String, IntakeTaskMeta> = HashMap::new();
+        for (task_id, lane, asker_hmac, backlog) in ctx.db.all::<(String, String, String, i64)>(
+            "SELECT qi.published_task_id, qi.lane, qi.asker_hmac, t.backlog
+             FROM question_intake qi
+             JOIN tasks t ON t.id = qi.published_task_id
+             WHERE qi.state = 'approved' AND qi.published_task_id IS NOT NULL AND t.base_state = 'open'",
+            [],
+        )? {
+            if answered.contains(&task_id) {
+                continue;
+            }
+            if backlog == 0 {
+                active_ids.insert(task_id);
+                *active_by_asker.entry(asker_hmac).or_default() += 1;
+                *active_by_lane.entry(lane).or_default() += 1;
+            } else {
+                backlog_by_task.insert(task_id, IntakeTaskMeta { lane, asker_hmac });
+            }
+        }
+        Ok(IntakeWindowState {
+            pol,
+            window_cap,
+            total_active: active_ids.len() as i64,
+            active_by_asker,
+            active_by_lane,
+            backlog_by_task,
+        })
+    }
+
+    pub fn has_backlog_tasks(&self) -> bool {
+        !self.backlog_by_task.is_empty()
+    }
+
+    pub fn backlog_task_count(&self) -> i64 {
+        self.backlog_by_task.len() as i64
+    }
+
+    pub fn total_active(&self) -> i64 {
+        self.total_active
+    }
+
+    pub fn window_cap(&self) -> i64 {
+        self.window_cap
+    }
+
+    pub fn lane_of_backlog_task(&self, task_id: &str) -> Option<&str> {
+        self.backlog_by_task.get(task_id).map(|m| m.lane.as_str())
+    }
+
+    fn caps_for_lane(&self, lane: &str) -> (i64, f64) {
+        if lane == LANE_TRUSTED {
+            (self.pol.trusted_max_active_per_asker, self.pol.trusted_max_window_share)
+        } else {
+            (self.pol.community_max_active_per_asker, self.pol.community_max_window_share)
+        }
+    }
+
+    pub fn can_accept_lane_and_asker(
+        &self,
+        lane: &str,
+        asker_hmac: &str,
+        non_lane_promotable: i64,
+        max_after_batch: i64,
+    ) -> bool {
+        let (max_per_asker, max_share) = self.caps_for_lane(lane);
+        let cur_asker = self.active_by_asker.get(asker_hmac).copied().unwrap_or(0);
+        if cur_asker >= max_per_asker {
+            return false;
+        }
+        let cur_lane = self.active_by_lane.get(lane).copied().unwrap_or(0);
+        let non_lane_active = (self.total_active - cur_lane).max(0);
+        let max_final_window = non_lane_active
+            .saturating_add(non_lane_promotable.max(0))
+            .saturating_add(cur_lane)
+            .saturating_add(1)
+            .min(max_after_batch)
+            .min(self.window_cap);
+        // Only apply percentage window-share deferral once the active offer pool reaches >= 20 tasks so small dev/test suites open immediately.
+        if max_final_window >= 20 && (((cur_lane + 1) as f64) / (max_final_window as f64)) > max_share {
+            return false;
+        }
+        true
+    }
+
+    pub fn can_accept_task(
+        &self,
+        task_id: &str,
+        non_trusted_promotable: i64,
+        non_community_promotable: i64,
+        max_after_batch: i64,
+    ) -> bool {
+        let Some(meta) = self.backlog_by_task.get(task_id) else {
+            return true;
+        };
+        let non_lane_promotable = if meta.lane == LANE_TRUSTED {
+            non_trusted_promotable
+        } else {
+            non_community_promotable
+        };
+        self.can_accept_lane_and_asker(&meta.lane, &meta.asker_hmac, non_lane_promotable, max_after_batch)
+    }
+
+    pub fn record_accepted_task(&mut self, task_id: &str) {
+        self.total_active += 1;
+        if let Some(meta) = self.backlog_by_task.get(task_id) {
+            *self.active_by_asker.entry(meta.asker_hmac.clone()).or_default() += 1;
+            *self.active_by_lane.entry(meta.lane.clone()).or_default() += 1;
+        }
+    }
+}
+
+fn should_defer_to_backlog(ctx: &Ctx, _pol: &IntakePolicy, lane: &str, asker_hmac: &str) -> Res<bool> {
+    let state = IntakeWindowState::load(ctx)?;
+    let max_after = state.total_active().saturating_add(1);
+    Ok(!state.can_accept_lane_and_asker(lane, asker_hmac, 0, max_after))
+}
+
+/// True when `task_id` is an approved `question_intake` task waiting in `backlog = 1` whose asker or lane is still at cap (#265599).
+pub fn is_task_deferred_by_intake_caps(ctx: &Ctx, task_id: &str) -> Res<bool> {
+    let has_intake = ctx.db.exists(
+        "SELECT 1 FROM question_intake WHERE published_task_id = ? AND state = 'approved'",
+        [task_id],
+    )?;
+    if !has_intake {
+        return Ok(false);
+    }
+    let state = IntakeWindowState::load(ctx)?;
+    let max_after = state.total_active().saturating_add(1);
+    Ok(!state.can_accept_task(task_id, 0, 0, max_after))
 }
 
 /// 1-click single or batch maintainer decision (`POST /api/v1/admin/questions/intake/review` & `question-intake-review` control).
@@ -1634,6 +2013,12 @@ fn review_one_intake(ctx: &Ctx, maintainer: i64, id: &str, d: &Value, request_id
     let pol = intake_policy(ctx);
 
     let Some(row) = ctx.db.get::<IntakeRow>("SELECT * FROM question_intake WHERE id = ?", [id])? else {
+        if id.starts_with("ASK-") && ctx.db.exists("SELECT 1 FROM question_reviews WHERE question = ?", [id])? {
+            if action == "hold_sensitive" {
+                return invalid("hold_sensitive applies only to quarantined QIN-* items; approve or decline legacy queued ASK-* item");
+            }
+            return crate::questions::review_legacy_queued_question(ctx, maintainer, id, d, request_id);
+        }
         return invalid("id: unknown question_intake ID");
     };
     if row.state != "pending" && row.state != "held" {

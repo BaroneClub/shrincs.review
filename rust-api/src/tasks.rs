@@ -1368,6 +1368,8 @@ pub struct SynthSpec {
     pub scope_by_maintainer: bool,
     /// True when a newly synthesized task must bypass backlog deferral and enter the active window immediately.
     pub unwindowed: bool,
+    /// True when a newly synthesized task must enter the backlog even if the active window currently has room (#265600).
+    pub force_backlog: bool,
     /// Extra fields for the `task.synthesize` audit entry, for tasks a rebuild restores from it (question sourcing, ADR 0040).
     pub audit: Object,
     /// Campaign and bounded follow-up lineage metadata.
@@ -1384,7 +1386,7 @@ impl Default for SynthSpec {
         SynthSpec {
             restore: None, immediate: false, kind: String::new(), subject: String::new(), round: 1, title: String::new(), slots: 0.0, badge_slots: 0.0,
             min_tier: String::new(), track: String::new(), authors: vec![], severity: None, targets: vec![], baseline: String::new(), pins: None, scope: None,
-            deliverable: None, priority: None, scope_by_maintainer: true, unwindowed: false, audit: Object::new(), campaign: None, parent_task: None, follow_up_depth: 0,
+            deliverable: None, priority: None, scope_by_maintainer: true, unwindowed: false, force_backlog: false, audit: Object::new(), campaign: None, parent_task: None, follow_up_depth: 0,
             max_follow_up_depth: None, follow_up_min: None, follow_up_max: None,
         }
     }
@@ -1465,8 +1467,10 @@ fn insert_synthetic(ctx: &Ctx, spec: &SynthSpec, request_id: &str, actor: &str) 
     };
     let (kind, subject, round) = (&spec.kind, &spec.subject, spec.round);
     let scope = spec.scope.clone().unwrap_or_else(|| format!("Assigned {kind} of {subject} (review round {round}). Follow protocol/templates/{kind}.md."));
-    // Active task window (ADR 0041): a generated question enters the backlog when the active set is full.
-    let backlog = place_new_task(ctx, &Windowable { kind, synthetic: true, subject: Some(subject), slots: spec.slots, unwindowed: spec.unwindowed, campaign: spec.campaign.as_deref() })?;
+    // Active task window (ADR 0041): a generated question enters the backlog when forced (e.g. per-asker/lane cap, #265600)
+    // or when the active set is full. During a rebuild (`suppressed`), `replay_placement` sets `backlog` from the audit entry.
+    let backlog = (!ctx.db.suppressed.get() && spec.force_backlog)
+        || place_new_task(ctx, &Windowable { kind, synthetic: true, subject: Some(subject), slots: spec.slots, unwindowed: spec.unwindowed, campaign: spec.campaign.as_deref() })?;
     let deliverable = spec.deliverable.as_deref().unwrap_or(if kind == "finding-review" { "One review file: findings/<FND>/reviews/<REV>.md" } else { "One review file: reviews/<REV>.md" });
     let imported_at = iso(now);
     let raw_pins = spec.pins.as_deref().unwrap_or_default();

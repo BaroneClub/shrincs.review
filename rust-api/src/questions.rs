@@ -63,7 +63,7 @@ fn closed(state: Option<&str>) -> bool {
 }
 
 /// Title and question of a stored body, "title\n\nquestion" (the title is one line).
-fn split(body: &str) -> (&str, &str) {
+pub(crate) fn split(body: &str) -> (&str, &str) {
     body.split_once("\n\n").unwrap_or((body, ""))
 }
 
@@ -751,6 +751,43 @@ pub fn review_questions(ctx: &Ctx, maintainer: i64, body: &Object, request_id: &
         }
     }).collect::<Res<Vec<_>>>()?;
     Ok(json!({ "results": results, "pending": pending_count(ctx)? }))
+}
+
+/// Bridge pre-existing `question_reviews` (`ASK-*`) rows through the quarantine triage console (#265602) so they
+/// keep their exact `question.review` (`REVIEW_OP`) public audit entries for `rebuild_from_audit` (REQ-614).
+pub(crate) fn review_legacy_queued_question(ctx: &Ctx, maintainer: i64, id: &str, d: &Value, request_id: &str) -> Res<Value> {
+    let raw_action = d.get("decision").and_then(Value::as_str).unwrap_or("");
+    let normalized_action = match raw_action {
+        "approve" | "approve_suggested" => "approve",
+        "decline" | "reject" => "reject",
+        _ => return invalid("decision: approve | approve_suggested | decline"),
+    };
+    let mut mapped = d.clone();
+    if let Some(obj) = mapped.as_object_mut() {
+        obj.insert("decision".into(), normalized_action.into());
+        if normalized_action == "reject" {
+            let mapped_reason = match obj.get("reason").and_then(Value::as_str) {
+                Some("redirection-or-unbounded") => Some("off-topic"),
+                Some("sensitive-upstream-hold") => Some("not-sensible"),
+                other => other,
+            };
+            if let Some(r) = mapped_reason {
+                obj.insert("reason".into(), r.into());
+            }
+        }
+    }
+    let mut out = review_one(ctx, maintainer, id, &mapped, request_id)?;
+    if let Some(obj) = out.as_object_mut() {
+        if raw_action == "decline" && obj.get("decision").and_then(Value::as_str) == Some("rejected") {
+            obj.insert("decision".into(), "declined".into());
+        }
+        let approved = normalized_action == "approve";
+        if approved {
+            obj.insert("ask_id".into(), id.into());
+        }
+        obj.insert("public".into(), approved.into());
+    }
+    Ok(out)
 }
 
 fn review_one(ctx: &Ctx, maintainer: i64, id: &str, d: &Value, request_id: &str) -> Res<Value> {

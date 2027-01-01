@@ -279,3 +279,338 @@ fn end_to_end_whitelisted_ask_studio_privacy_quarantine_anonymous_and_token_scop
     assert_eq!(ver_body["standing"]["whitelisted"], true);
     assert_eq!(ver_body["standing"]["source"], "bitcoin-contributor-verified");
 }
+
+#[test]
+fn issues_265599_265600_265602_window_refill_caps_audit_rebuild_and_legacy_queue_bridge() {
+    let dir = Temp::new();
+    let root = dir.join("repo");
+    copy(&fixture(), &root);
+    fs::write(
+        root.join("governance/bitcoin-contributors.yaml"),
+        "bitcoin_contributors:\n  - { id: 10217, login: \"Sjors\", repos: [\"bitcoin/bitcoin\"] }\n",
+    )
+    .unwrap();
+
+    let api = Api::on(&root);
+    let maintainer = api.browser(MAINTAINER);
+
+    // ---- #265602: Seed a pre-existing pending `question_reviews` row (`ASK-000012`) as on live prod before quarantine ----
+    let legacy_asker_id: i64 = 555_012;
+    let legacy_asker = api.browser_ask(legacy_asker_id);
+    {
+        let ctx = api.env.app.ctx(Db::hold(&api.env.db));
+        ctx.db
+            .run(
+                "INSERT INTO implementer_entries (id, kind, subject, author, version, body, link, at)
+                 VALUES ('ASK-000012', 'question', 'general', ?, 1, 'Legacy queued counter boundary question\n\nDoes state serialization verify leaf counter bounds before commit?', 'SPC-state', '2026-12-14T10:00:00Z')",
+                [legacy_asker_id],
+            )
+            .unwrap();
+        ctx.db
+            .run(
+                "INSERT INTO question_reviews (question, decision, queued_at) VALUES ('ASK-000012', 'pending', '2026-12-14T10:00:00Z')",
+                [],
+            )
+            .unwrap();
+        shrincs_api::audit::append_audit(
+            &ctx,
+            shrincs_api::audit::AuditInput {
+                at: "2026-12-14T10:00:00Z".into(),
+                actor: format!("u{legacy_asker_id}"),
+                op: "question.ask",
+                object: "ASK-000012".into(),
+                new_state: Some("general".into()),
+                request_id: "seed-ask-12".into(),
+                data: json!({
+                    "kind": "question",
+                    "subject": "general",
+                    "author": legacy_asker_id,
+                    "version": 1,
+                    "body": "Legacy queued counter boundary question\n\nDoes state serialization verify leaf counter bounds before commit?",
+                    "link": "SPC-state",
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        shrincs_api::audit::append_audit(
+            &ctx,
+            shrincs_api::audit::AuditInput {
+                at: "2026-12-14T10:00:00Z".into(),
+                actor: format!("u{legacy_asker_id}"),
+                op: "question.queue",
+                object: "ASK-000012".into(),
+                new_state: Some("pending".into()),
+                request_id: "seed-queue-12".into(),
+                data: json!({ "tier": "T0" }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        shrincs_api::tasks::bump_counter(&ctx, "ASK", 12).unwrap();
+    }
+
+    // Public queue counts include `ASK-000012` without leaking pending text, `/me/questions` shows it to its asker,
+    // and `/admin/questions/intake` lists it for 1-click maintainer triage.
+    let (_, q_before) = api.get(&Who::Nobody, "/api/v1/questions/queue");
+    assert_eq!(q_before["counts"]["pending"], 1, "{q_before}");
+    assert_eq!(q_before["counts"]["pending_community"], 1, "{q_before}");
+    assert_eq!(q_before["pending"].as_array().unwrap().len(), 0);
+
+    let (_, legacy_my) = api.get(&legacy_asker, "/api/v1/me/questions");
+    assert_eq!(legacy_my["questions"].as_array().unwrap().len(), 1, "{legacy_my}");
+    assert_eq!(legacy_my["questions"][0]["id"], "ASK-000012");
+    assert_eq!(legacy_my["questions"][0]["state"], "pending");
+
+    let (adm_code, adm_legacy) = api.get(&maintainer, "/api/v1/admin/questions/intake?state=pending");
+    assert_eq!(adm_code, 200, "{adm_legacy}");
+    assert!(adm_legacy["items"].as_array().unwrap().iter().any(|x| x["id"] == "ASK-000012"), "{adm_legacy}");
+
+    // Maintainer approves `ASK-000012` right through `/api/v1/admin/questions/intake/review`.
+    let (leg_rev_code, leg_rev) = api.ask(
+        &maintainer,
+        "POST",
+        "/api/v1/admin/questions/intake/review",
+        json!({ "decisions": [{ "id": "ASK-000012", "decision": "approve" }] }),
+    );
+    assert_eq!(leg_rev_code, 200, "{leg_rev}");
+    assert_eq!(leg_rev["results"][0]["decision"], "approved", "{leg_rev}");
+    assert_eq!(leg_rev["counts"]["pending"], 0, "{leg_rev}");
+    assert_eq!(leg_rev["counts"]["approved"], 1, "{leg_rev}");
+    let legacy_task_id = leg_rev["results"][0]["task"].as_str().unwrap().to_owned();
+    assert!(!legacy_task_id.is_empty());
+    api.env.clock.fetch_add(16_000, std::sync::atomic::Ordering::SeqCst);
+    let (_, q_after_leg) = api.get(&Who::Nobody, "/api/v1/questions/queue");
+    assert_eq!(q_after_leg["counts"]["pending"], 0, "{q_after_leg}");
+    assert_eq!(q_after_leg["counts"]["approved"], 1, "{q_after_leg}");
+
+    // ---- #265599 & #265600: Submit & approve 8 distinct questions from one Priority Lane 1 asker (`max = 6`) ----
+    let core_dev = api.browser_ask(10217);
+    let distinct_topics = [
+        ("Merkle hypertree layer transition index bounds", "How does hypertree verification bound the layer index transition across subtree roots?"),
+        ("FORS tree authentication path sibling offset math", "Where does FORS authentication path hashing validate sibling node index offsets against tree height?"),
+        ("WOTS+ chain iteration counter upper bound check", "How does WOTS+ chain hashing prevent step counts from exceeding Winternitz parameter w minus one?"),
+        ("Tweakable hash ADRS type field zeroing discipline", "Does address structure ADRS type mutation zero all trailing keypair and chain words on every transition?"),
+        ("Randomized message digest bit slicing extraction", "How does message digest extraction partition FORS leaf bits versus hypertree index bits without overlap?"),
+        ("Public seed domain separation padding length", "Where does SHA-256 tweakable compression pad the public seed to a full 64-byte block before hashing?"),
+        ("Secret PRF key derivation buffer clearing semantics", "Does secret-seed PRF evaluation wipe stack intermediates when deriving per-signature randomness?"),
+        ("Signature byte length dispatch table validation", "How does signature parser dispatch reject trailing bytes beyond the exact parameter-set byte length?"),
+    ];
+    let questions_payload: Vec<_> = distinct_topics
+        .iter()
+        .map(|(title, question)| {
+            json!({
+                "title": title,
+                "question": question,
+                "targets": ["SPC-state"],
+            })
+        })
+        .collect();
+    let (sub_code, sub_res) = api.ask(
+        &core_dev,
+        "POST",
+        "/api/v1/questions/batch",
+        json!({ "questions": questions_payload }),
+    );
+    assert_eq!(sub_code, 200, "{sub_res}");
+    let intake_ids: Vec<String> = sub_res["submitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(intake_ids.len(), 8);
+
+    let decisions: Vec<_> = intake_ids.iter().map(|id| json!({ "id": id, "decision": "approve" })).collect();
+    let (app_code, app_res) = api.ask(
+        &maintainer,
+        "POST",
+        "/api/v1/admin/questions/intake/review",
+        json!({ "decisions": decisions }),
+    );
+    assert_eq!(app_code, 200, "{app_res}");
+    let results = app_res["results"].as_array().unwrap();
+    assert_eq!(results.len(), 8);
+
+    let mut active_tasks = Vec::new();
+    let mut deferred_tasks = Vec::new();
+    for r in results {
+        assert_eq!(r["decision"], "approved", "{r}");
+        let tid = r["task"].as_str().unwrap().to_owned();
+        if r["deferred_to_backlog"] == true {
+            deferred_tasks.push(tid);
+        } else {
+            active_tasks.push(tid);
+        }
+    }
+    assert_eq!(active_tasks.len(), 6, "first 6 approved tasks must open active: {results:?}");
+    assert_eq!(deferred_tasks.len(), 2, "tasks 7 and 8 must defer to backlog: {results:?}");
+
+    // Verify DB backlog flags AND `task.synthesize` audit entries (#265600).
+    for tid in &active_tasks {
+        let b: i64 = Db::hold(&api.env.db).get("SELECT backlog FROM tasks WHERE id = ?", [tid]).unwrap().unwrap();
+        assert_eq!(b, 0, "active task {tid} must have backlog = 0");
+    }
+    for tid in &deferred_tasks {
+        let b: i64 = Db::hold(&api.env.db).get("SELECT backlog FROM tasks WHERE id = ?", [tid]).unwrap().unwrap();
+        assert_eq!(b, 1, "deferred task {tid} must have backlog = 1");
+    }
+
+    // Run `refill_window` explicitly with `force = true` while `on_offer < refill_below` (#265599):
+    // none of the asker's 2 deferred tasks may promote while all 6 active tasks remain unanswered!
+    {
+        let ctx = api.env.app.ctx(Db::hold(&api.env.db));
+        let win_res = shrincs_api::window::refill_window(&ctx, "test-refill-at-cap", true).unwrap();
+        assert!(win_res.ran);
+        for tid in &deferred_tasks {
+            assert!(!win_res.promoted.contains(tid), "refill_window must not promote capped asker task {tid}: {win_res:?}");
+            let b: i64 = ctx.db.get("SELECT backlog FROM tasks WHERE id = ?", [tid]).unwrap().unwrap();
+            assert_eq!(b, 1, "deferred task {tid} must remain in backlog after refill_window");
+        }
+    }
+
+    // Targeted `claim-by-id` after pick delay must also refuse to bypass per-asker cap while all 6 remain active!
+    api.env.clock.fetch_add(3 * 3600 * 1000, std::sync::atomic::Ordering::SeqCst);
+    let worker = api.sign_in(4242);
+    assert_eq!(api.ask(&worker, "PUT", "/api/v1/me/profile", profile()).0, 200);
+    let (claim_capped_code, claim_capped_err) = api.ask(&worker, "POST", "/api/v1/leases/claim", claim(&deferred_tasks[0]));
+    assert_eq!(claim_capped_code, 409, "{claim_capped_err}");
+    assert!(
+        claim_capped_err["reason"].as_str().unwrap_or("").contains("backlog"),
+        "expected backlog refusal on capped deferred intake task, got: {claim_capped_err}"
+    );
+
+    // ---- #265600: REQ-614 `rebuild_from_audit` into a fresh DB must preserve `backlog = 1` on deferred tasks
+    // and `decision = 'approved'` on `ASK-000012`! ----
+    {
+        let entries = all_audit(&Db::hold(&api.env.db)).unwrap();
+        let fresh = open_db(None).unwrap();
+        let fresh_ctx = api.env.app.ctx(Db::hold(&fresh));
+        rebuild_from_audit(&fresh_ctx, &entries).unwrap();
+        for tid in &active_tasks {
+            let b: i64 = fresh_ctx.db.get("SELECT backlog FROM tasks WHERE id = ?", [tid]).unwrap().unwrap();
+            assert_eq!(b, 0, "REQ-614 rebuild must preserve backlog = 0 on active task {tid}");
+        }
+        for tid in &deferred_tasks {
+            let b: i64 = fresh_ctx.db.get("SELECT backlog FROM tasks WHERE id = ?", [tid]).unwrap().unwrap();
+            assert_eq!(b, 1, "REQ-614 rebuild must preserve backlog = 1 on deferred task {tid}");
+        }
+        let rebuilt_legacy_dec: String = fresh_ctx
+            .db
+            .get("SELECT decision FROM question_reviews WHERE question = 'ASK-000012'", [])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebuilt_legacy_dec, "approved");
+    }
+
+    // ---- Auto-promotion once 1 of the 6 active tasks completes (#265599) ----
+    {
+        let ctx = api.env.app.ctx(Db::hold(&api.env.db));
+        ctx.db
+            .run("UPDATE tasks SET base_state = 'done' WHERE id = ?", [&active_tasks[0]])
+            .unwrap();
+        let win_res = shrincs_api::window::refill_window(&ctx, "test-refill-after-one-done", true).unwrap();
+        assert_eq!(
+            win_res.promoted.len(),
+            1,
+            "completing 1 of 6 active tasks must let refill_window promote exactly 1 deferred task: {win_res:?}"
+        );
+        assert_eq!(win_res.promoted[0], deferred_tasks[0]);
+        let b0: i64 = ctx.db.get("SELECT backlog FROM tasks WHERE id = ?", [&deferred_tasks[0]]).unwrap().unwrap();
+        let b1: i64 = ctx.db.get("SELECT backlog FROM tasks WHERE id = ?", [&deferred_tasks[1]]).unwrap().unwrap();
+        assert_eq!(b0, 0, "first deferred task should now be promoted");
+        assert_eq!(b1, 1, "second deferred task must remain deferred at 6 active tasks");
+    }
+}
+
+#[test]
+fn issue_265599_window_refill_enforces_lane_window_share_and_still_promotes_other_backlog_tasks() {
+    let dir = Temp::new();
+    let root = dir.join("repo");
+    copy(&fixture(), &root);
+    let api = Api::on(&root);
+    let maintainer = api.browser(MAINTAINER);
+
+    // Seed 20 open active (`backlog = 0`) repo `lead-research` tasks + 5 low-priority (`priority = 40`) repo `backlog = 1` tasks,
+    // so the active pool is >= 20 tasks (25 after refilling the 5 repo tasks), where `community_max_window_share = 0.05` allows at most 1 community task (`1 / 25 = 0.04 <= 0.05`, `2 / 26 = 0.0769 > 0.05`).
+    {
+        let ctx = api.env.app.ctx(Db::hold(&api.env.db));
+        for i in 1..=20 {
+            ctx.db
+                .run(
+                    "INSERT INTO tasks (id, kind, title, scope, targets, baseline, pins, skill_track, min_tier, tools, slots, badge_slots, priority, points_basis, deliverable, base_state, synthetic, available_at, imported_at, backlog)
+                     VALUES (?, 'lead-research', ?, 'scope', '[\"SPC-state\"]', 'R1', '[]', 'general', 'T1', '[]', 1, 0, 45, 'by-outcome', 'd', 'open', 0, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z', 0)",
+                    rusqlite::params![format!("TASK-9100{i:02}"), format!("Active seeded research question number {i}")],
+                )
+                .unwrap();
+        }
+        let backlog_titles = [
+            "Hypertree signature subtree root verification path",
+            "FORS Merkle authentication leaf hashing bounds",
+            "Winternitz chain step counter overflow check",
+            "Tweakable SHA-256 block compression padding",
+            "Randomized message digest bit extraction layout",
+        ];
+        for (idx, title) in backlog_titles.iter().enumerate() {
+            let i = idx + 1;
+            ctx.db
+                .run(
+                    "INSERT INTO tasks (id, kind, title, scope, targets, baseline, pins, skill_track, min_tier, tools, slots, badge_slots, priority, points_basis, deliverable, base_state, synthetic, available_at, imported_at, backlog)
+                     VALUES (?, 'lead-research', ?, 'scope', '[\"SPC-state\"]', 'R1', '[]', 'general', 'T1', '[]', 1, 0, 40, 'by-outcome', 'd', 'open', 0, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z', 1)",
+                    rusqlite::params![format!("TASK-9200{i:02}"), title],
+                )
+                .unwrap();
+        }
+    }
+
+    // Submit 1 community question each from 3 different unapproved community users (priority 70 > repo backlog priority 40).
+    let comm_topics = [
+        (801_001_i64, "Community question alpha on tree height validation", "How does tree parameter decoding reject unsupported hypertree heights?"),
+        (801_002_i64, "Community question beta on leaf index serialization", "Where does leaf index serialization enforce big-endian byte ordering?"),
+        (801_003_i64, "Community question gamma on checksum nibble bounds", "How does Winternitz checksum computation bound base-w nibble accumulation?"),
+    ];
+    let mut qin_ids = Vec::new();
+    for (uid, title, question) in comm_topics {
+        let u = api.browser_ask(uid);
+        let (code, res) = api.ask(
+            &u,
+            "POST",
+            "/api/v1/questions",
+            json!({ "title": title, "question": question, "targets": ["SPC-state"] }),
+        );
+        assert_eq!(code, 200, "{res}");
+        qin_ids.push(res["intake_id"].as_str().unwrap().to_owned());
+    }
+
+    let decisions: Vec<_> = qin_ids.iter().map(|id| json!({ "id": id, "decision": "approve" })).collect();
+    let (rev_code, rev_res) = api.ask(
+        &maintainer,
+        "POST",
+        "/api/v1/admin/questions/intake/review",
+        json!({ "decisions": decisions }),
+    );
+    assert_eq!(rev_code, 200, "{rev_res}");
+    let res_arr = rev_res["results"].as_array().unwrap();
+    assert_eq!(res_arr[0]["deferred_to_backlog"], false, "{rev_res}");
+    assert_eq!(res_arr[1]["deferred_to_backlog"], true, "{rev_res}");
+    assert_eq!(res_arr[2]["deferred_to_backlog"], true, "{rev_res}");
+    let deferred_comm_1 = res_arr[1]["task"].as_str().unwrap().to_owned();
+    let deferred_comm_2 = res_arr[2]["task"].as_str().unwrap().to_owned();
+
+    // Run `refill_window`: all 5 lower-priority repo backlog tasks (`TASK-920001..05`) MUST promote,
+    // while `deferred_comm_1` and `deferred_comm_2` MUST stay in `backlog = 1` under the 5% community window-share cap!
+    {
+        let ctx = api.env.app.ctx(Db::hold(&api.env.db));
+        let win_res = shrincs_api::window::refill_window(&ctx, "test-lane-share-refill", true).unwrap();
+        assert_eq!(win_res.promoted.len(), 5, "{win_res:?}");
+        for i in 1..=5 {
+            assert!(win_res.promoted.contains(&format!("TASK-9200{i:02}")), "{win_res:?}");
+        }
+        assert!(!win_res.promoted.contains(&deferred_comm_1));
+        assert!(!win_res.promoted.contains(&deferred_comm_2));
+        let b1: i64 = ctx.db.get("SELECT backlog FROM tasks WHERE id = ?", [&deferred_comm_1]).unwrap().unwrap();
+        let b2: i64 = ctx.db.get("SELECT backlog FROM tasks WHERE id = ?", [&deferred_comm_2]).unwrap().unwrap();
+        assert_eq!(b1, 1);
+        assert_eq!(b2, 1);
+    }
+}

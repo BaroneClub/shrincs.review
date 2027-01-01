@@ -2526,7 +2526,7 @@ fn promote_backlog_on_claim_if_needed(ctx: &Ctx, t: &TaskRow, claimer: i64, now:
     if !is_backlogged(ctx, t) {
         return Ok(());
     }
-    if !allow_backlog_claim(ctx) {
+    if !allow_backlog_claim(ctx) || crate::question_intake::is_task_deferred_by_intake_caps(ctx, &t.id)? {
         return fail(Category::TaskNotOpen, BACKLOG_REFUSAL);
     }
     ctx.db.run("UPDATE tasks SET backlog = 0 WHERE id = ? AND backlog = 1", [&t.id])?;
