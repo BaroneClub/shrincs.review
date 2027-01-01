@@ -526,13 +526,43 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
     }
   });
 
+  it("can retry a failed handoff and deduplicates a retry after queue acceptance", async () => {
+    const secret = "local-test";
+    const rawBody = JSON.stringify({ action: "opened", repository: { full_name: "shrincsnet/demo" },
+      sender: { id: 1, login: "alice" }, issue: { number: 7 } });
+    const request = { rawBody, headers: { "x-github-event": "issues",
+      "x-hub-signature-256": "sha256=" + createHmac("sha256", secret).update(rawBody).digest("hex") } };
+    const accepted: string[] = [];
+    const recorded = new Set<string>();
+    let failSend = true, failMarker = true;
+    const deliver = () => handleMirrorWebhook(request, { webhookSecret: secret, allowedRepos: ["shrincsnet/demo"] }, {
+      seenDelivery: async (id) => recorded.has(id),
+      enqueue: async (msg) => {
+        if (failSend) throw new Error("queue unavailable");
+        accepted.push(msg.delivery_id);
+      },
+      markDelivered: async (id) => {
+        if (failMarker) throw new Error("marker unavailable");
+        recorded.add(id);
+      },
+    });
+    await expect(deliver()).rejects.toThrow("queue unavailable");
+    expect(recorded.size).toBe(0);
+    failSend = false;
+    await expect(deliver()).rejects.toThrow("marker unavailable");
+    failMarker = false;
+    await deliver();
+    expect(JSON.parse((await deliver()).body).duplicate).toBe(true);
+    expect(accepted).toHaveLength(2);
+    expect(accepted[0]).toBe(accepted[1]);
+  });
+
   it("mirror-webhook main enforces pre-secret size cap, non-object JSON rejection, DynamoDB dedup, and bad-signature logging", async () => {
     const secret = "mirror-main-secret";
     const secrets = new StaticSecrets({ "arn:mirror-secret": secret });
     const queue = new MemoryQueue();
     const seen = new Set<string>();
     const putCalls: Array<{ table: string; pk: string; sk: string; expires_at: number; notExists?: string[] }> = [];
-    const deleteCalls: Array<{ table: string; pk: string; sk: string }> = [];
     const logs: Array<{ msg: string; fields?: Record<string, unknown> }> = [];
     let failNextQueueSend = false;
     const origSend = queue.send.bind(queue);
@@ -555,6 +585,7 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
         secrets,
         queue,
         table: {
+          get: async (_table, key) => seen.has(String(key.pk)) ? key : undefined,
           put: async (tableName, item, cond) => {
             const pk = String(item.pk);
             putCalls.push({
@@ -567,11 +598,6 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
             if (seen.has(pk)) return false;
             seen.add(pk);
             return true;
-          },
-          delete: async (tableName, key) => {
-            const pk = String(key.pk);
-            deleteCalls.push({ table: tableName, pk, sk: String(key.sk) });
-            seen.delete(pk);
           },
         },
         now: () => new Date("2026-12-19T00:00:00Z"),
@@ -620,7 +646,7 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
     expect(badSig.statusCode).toBe(401);
     expect(logs.at(-1)).toEqual({ msg: "mirror-webhook.handled", fields: { statusCode: 401, outcome: "bad-signature" } });
 
-    // 4. Transient SQS send failure rolls back dedup#<sha256> so GitHub's retry is NOT permanently dropped (plat-17)!
+    // 4. Transient SQS send failure never writes dedup#<sha256> before queue acceptance so GitHub's retry is NOT dropped (plat-17)!
     expect(DEDUP_TTL_SECONDS).toBe(365 * 24 * 60 * 60);
     failNextQueueSend = true;
     await expect(
@@ -631,7 +657,7 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
       }),
     ).rejects.toThrow("SQS transient failure");
     const expectedHash = createHash("sha256").update(payload, "utf8").digest("hex");
-    expect(deleteCalls).toEqual([{ table: "shrincs-review-mirror-state", pk: `dedup#${expectedHash}`, sk: "v1" }]);
+    expect(putCalls).toEqual([]);
     expect(queue.json("https://sqs.us-east-1.amazonaws.com/123/feedback")).toHaveLength(0);
 
     // 5. Subsequent retry succeeds and inserts dedup#<sha256> with 365-day TTL; replay with forged X-GitHub-Delivery is deduplicated!
@@ -646,7 +672,7 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
     expect(putCalls[0]).toEqual({
       table: "shrincs-review-mirror-state",
       pk: `dedup#${expectedHash}`,
-      sk: "v1",
+      sk: "delivered-v2",
       expires_at: Math.floor(Date.parse("2026-12-19T00:00:00Z") / 1000) + 365 * 24 * 60 * 60,
       notExists: ["pk"],
     });

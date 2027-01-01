@@ -154,6 +154,16 @@ pub struct Settings {
     pub sqlite_readers: Option<usize>,
 }
 
+fn workload_keys(env: &Env, metadata: Option<Base>) -> Result<KeySource, String> {
+    if let Some(path) = env.get("SHRINCS_CREDENTIAL_FILE").filter(|v| !v.is_empty()) {
+        return Ok(KeySource::WorkloadFile(PathBuf::from(path)));
+    }
+    Ok(match metadata {
+        Some(metadata) => KeySource::Instance { metadata, cached: Default::default() },
+        None => KeySource::Fixed(Arc::new(Keys { id: required(env, "AWS_ACCESS_KEY_ID")?, secret: required(env, "AWS_SECRET_ACCESS_KEY")?, session: env.get("AWS_SESSION_TOKEN").filter(|s| !s.is_empty()).cloned() })),
+    })
+}
+
 fn outside(env: &Env) -> Result<Outside, String> {
     let real = env.get("ALLOW_REAL_CLIENTS").is_some_and(|v| v == "1");
     let base = |name: &str, plain: bool| env.get(name).filter(|v| !v.is_empty()).map(|v| Base::parse(name, v, real, plain)).transpose();
@@ -165,10 +175,7 @@ fn outside(env: &Env) -> Result<Outside, String> {
     let metadata = base("AWS_METADATA_BASE", true)?;
     let ssr_metadata = metadata.clone();
     let lambda = lambda.map(|base| {
-        let keys = match metadata {
-            Some(metadata) => KeySource::Instance { metadata, cached: Default::default() },
-            None => KeySource::Fixed(Arc::new(Keys { id: required(env, "AWS_ACCESS_KEY_ID")?, secret: required(env, "AWS_SECRET_ACCESS_KEY")?, session: env.get("AWS_SESSION_TOKEN").filter(|s| !s.is_empty()).cloned() })),
-        };
+        let keys = workload_keys(env, metadata)?;
         Ok::<_, String>(LambdaSettings { base, region: required(env, "AWS_REGION")?, keys })
     }).transpose()?;
     let proxy: HashMap<String, String> = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"].iter().filter_map(|n| Some(((*n).to_owned(), env.get(*n)?.clone()))).collect();
@@ -205,10 +212,7 @@ fn ssr_assets_source(env: &Env, metadata: Option<Base>) -> Result<Option<SsrAsse
     if !region.split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())) {
         return Err("invalid environment variable AWS_REGION".into());
     }
-    let keys = match metadata {
-        Some(metadata) => KeySource::Instance { metadata, cached: Default::default() },
-        None => KeySource::Fixed(Arc::new(Keys { id: required(env, "AWS_ACCESS_KEY_ID")?, secret: required(env, "AWS_SECRET_ACCESS_KEY")?, session: env.get("AWS_SESSION_TOKEN").filter(|s| !s.is_empty()).cloned() })),
-    };
+    let keys = workload_keys(env, metadata)?;
     let base = Base::parse("SITE_BUCKET", &format!("https://{bucket}.s3.{region}.amazonaws.com"), true, false)?;
     Ok(Some(SsrAssetsSource::Bucket(S3Object { base, key: SSR_ASSETS_KEY.into(), region, keys })))
 }

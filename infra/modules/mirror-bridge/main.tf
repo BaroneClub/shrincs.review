@@ -352,8 +352,11 @@ resource "aws_iam_role_policy" "mirror_webhook_access" {
       {
         Sid      = "WebhookDedup"
         Effect   = "Allow"
-        Action   = ["dynamodb:PutItem"]
+        Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]
         Resource = aws_dynamodb_table.mirror_state.arn
+        Condition = {
+          "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["dedup#*"] }
+        }
       },
       {
         Sid      = "Logs"

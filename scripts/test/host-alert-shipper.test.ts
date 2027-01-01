@@ -37,7 +37,7 @@ describe("shrincs-alert-shipper.service", () => {
 
   it("has a user of its own that reads the journal, and keeps trying", () => {
     expect(line("DynamicUser")).toEqual(["yes"]);
-    expect(line("SupplementaryGroups")).toEqual(["systemd-journal"]);
+    expect(line("SupplementaryGroups")).toEqual(["systemd-journal shrincs-logs"]);
     expect(line("StateDirectory")).toEqual(["shrincs-alert-shipper"]);
     expect(line("User")).toEqual([]);
     expect(line("ReadWritePaths")).toEqual([]);

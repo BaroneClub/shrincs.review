@@ -2,20 +2,26 @@
 # s3://<BACKUP_BUCKET>/backups/web-snapshots/YYYY/MM/DD/ with a 30-day Governance Object Lock (03 §2.3 G).
 # Triggered by shrincs-snapshot.timer; runs app/hostctl.js with the shipped Bun binary.
 [Unit]
+Requires=shrincs-metadata-guard.service
+After=shrincs-metadata-guard.service shrincs-workload-credentials.service
+Wants=shrincs-workload-credentials.service
 Description=shrincs.review Task API database snapshot
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-User=shrincs
-Group=shrincs
+User=shrincs-maint
+Group=shrincs-maint
+SupplementaryGroups=shrincs-db
 WorkingDirectory=/var/lib/shrincs
 Environment=CONTENT_ROOT=/opt/shrincs/current/content
-Environment=DB_PATH=/var/lib/shrincs/api.sqlite
+Environment=SNAPSHOT_TMP_DIR=/var/lib/shrincs-maint/tmp
+Environment=DB_PATH=/var/lib/shrincs/db/api.sqlite
+Environment=SHRINCS_CREDENTIAL_FILE=/run/shrincs-roles/maintenance.json
 EnvironmentFile=/etc/shrincs/api.env
-ExecStart=/usr/bin/flock /var/lib/shrincs/.maint.lock /opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js snapshot
-ExecStopPost=-/usr/bin/find /var/lib/shrincs/tmp -maxdepth 1 -type f -name "snapshot-*.sqlite*" -delete
+ExecStart=/usr/bin/flock /var/lib/shrincs-maint/.maint.lock /opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js snapshot
+ExecStopPost=-/usr/bin/find /var/lib/shrincs-maint/tmp -maxdepth 1 -type f -name "snapshot-*.sqlite*" -delete
 # 900 s killed most runs on 2026-12-24 (38 of 96 uploaded, none for 110 min on 12-25): an 820 MB zstd snapshot at idle
 # priority on the loaded host took 13.9 min. A run past 15 min skips the next timer tick instead of overlapping, since systemd
 # merges a timer's start into the oneshot's running start job. The release readiness wait (host-probes.ts) follows this value.
@@ -35,6 +41,8 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+StateDirectory=shrincs-maint
+StateDirectoryMode=0700
 ReadWritePaths=/var/lib/shrincs
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

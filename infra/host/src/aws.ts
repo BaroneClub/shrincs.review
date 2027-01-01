@@ -1,6 +1,7 @@
 // Minimal AWS clients for the API host: instance-role credentials (IMDSv2), S3 PutObject (via the S3 gateway
 // endpoint, no proxy) and Secrets Manager GetSecretValue (through HTTPS_PROXY, the egress allow-list proxy).
 // I/O goes through a `Fetch` port so the logic is testable with fakes.
+import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { sign, type Credentials } from "./sigv4.ts";
 
@@ -37,6 +38,13 @@ const IMDS = "http://169.254.169.254";
 
 /** Static credentials from the environment, else the instance role via IMDSv2 (never proxied). */
 export async function getCredentials(f: Fetch, env: Record<string, string | undefined>): Promise<Credentials & { expiration?: string }> {
+  if (env.SHRINCS_CREDENTIAL_FILE) {
+    const c = JSON.parse(readFileSync(env.SHRINCS_CREDENTIAL_FILE, "utf8"));
+    if (!c.AccessKeyId || !c.SecretAccessKey || !c.SessionToken || !(Date.parse(c.Expiration) > Date.now())) {
+      throw new Error("missing or expired workload credentials");
+    }
+    return { accessKeyId: c.AccessKeyId, secretAccessKey: c.SecretAccessKey, sessionToken: c.SessionToken, expiration: c.Expiration };
+  }
   if (env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY) {
     return { accessKeyId: env.AWS_ACCESS_KEY_ID, secretAccessKey: env.AWS_SECRET_ACCESS_KEY, sessionToken: env.AWS_SESSION_TOKEN || undefined };
   }

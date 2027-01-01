@@ -50,7 +50,7 @@ variable "alert_email" {
 }
 
 variable "backups_bucket_arn" {
-  description = "Optional ARN of the web-host backups S3 bucket to include in CloudTrail S3 data events (null/empty = management events only)."
+  description = "ARN of the production backups bucket when using a custom name prefix. Defaults to the standard production bucket for this account."
   type        = string
   default     = null
 }

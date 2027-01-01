@@ -3,7 +3,7 @@
 This is phase 0 (03 §5). It is applied first, by hand, from the admin box in an MFA-backed Identity Center session. It starts with local state; after the first apply, migrate that state into the bucket (see `versions.tf`).
 
 - **State bucket**: versioned, SSE-KMS with key rotation, public access blocked, TLS-only. Locking uses an S3 lock file (`use_lockfile = true` in `envs/prod/backend.tf`).
-- **CloudTrail**: a multi-region management-events trail with log-file validation, writing to a bucket under **COMPLIANCE**-mode Object Lock (90 days).
+- **CloudTrail**: a multi-region trail covering management events and backup-bucket object data events with log-file validation, writing to a bucket under **COMPLIANCE**-mode Object Lock (90 days).
 - **Account defaults**: EBS encryption by default; IMDS defaults of IMDSv2 required and hop limit 1; account-level S3 public access block.
 - **Budget**: the account budget, $3,000 a month, with email alerts on actual spend at $500, $1,000, $2,000 and $3,000 to `ops+alerts@shrincs.review`. Alerts only: no Budgets action is attached here, so nothing about the website reacts to spend (ADR 5080).
 - **`shrincs-review-ec2-phase1`**: a read-only policy that is created here but **not attached**. The owner attaches it and detaches the admin policy.

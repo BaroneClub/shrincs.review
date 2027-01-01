@@ -247,7 +247,7 @@ export async function snapshot(
   const bucket = req(env, "BACKUP_BUCKET");
   const lockDays = Number(env.SNAPSHOT_LOCK_DAYS ?? 30);
   if (!Number.isInteger(lockDays) || lockDays < 1) throw new Error("SNAPSHOT_LOCK_DAYS must be a positive integer");
-  const tmpDir = join(dirname(dbPath), "tmp");
+  const tmpDir = env.SNAPSHOT_TMP_DIR ?? join(dirname(dbPath), "tmp");
   cleanSnapshotTmp(tmpDir);
   const compressed = await makeSnapshotFile(dbPath, join(tmpDir, `snapshot-${now.getTime()}.sqlite`));
   const key = snapshotKey(now);
@@ -435,6 +435,24 @@ export async function exportAndUpload(
   return { uploaded: todo.length, manifest: `s3://${bucket}/data/api-manifest.json`, gc };
 }
 
+/** Keep business data and audit history while invalidating credentials from an offline recovery point. */
+export function invalidateRestoredAuth(path: string): void {
+  if (!existsSync(path)) throw new Error("restored database is missing");
+  const db = new DatabaseSync(path);
+  try {
+    // Fold any WAL into the main file before the restored database is published by hard link.
+    const mode = db.prepare("PRAGMA journal_mode = DELETE").get();
+    if (mode?.journal_mode !== "delete") throw new Error("recovery requires exclusive access to the restored database");
+    db.exec("BEGIN EXCLUSIVE");
+    db.prepare("UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL").run(new Date().toISOString());
+    db.exec("DELETE FROM device_flows");
+    db.exec("DELETE FROM meta WHERE key GLOB 'oauth-state:*'");
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+}
+
 // ---- CLI -----------------------------------------------------------------------------------------------
 
 export async function main(argv: string[], env: Env = process.env): Promise<void> {
@@ -449,6 +467,10 @@ export async function main(argv: string[], env: Env = process.env): Promise<void
       console.log(`wrote ${names.length} secrets (${names.join(", ")}) to ${out}`);
       return;
     }
+    case "invalidate-restored-auth":
+      if (rest.length !== 1) throw new Error("invalidate-restored-auth requires an offline database path");
+      invalidateRestoredAuth(rest[0]!);
+      return;
     case "snapshot":
       console.log(`snapshot uploaded to ${await snapshot(env, f, new Date(), { streamUpload: true })}`);
       return;
@@ -459,7 +481,7 @@ export async function main(argv: string[], env: Env = process.env): Promise<void
       return;
     }
     default:
-      throw new Error("usage: hostctl fetch-secrets [--out <path>] | snapshot | export");
+      throw new Error("usage: hostctl fetch-secrets [--out <path>] | snapshot | export | invalidate-restored-auth <offline-db>");
   }
 }
 

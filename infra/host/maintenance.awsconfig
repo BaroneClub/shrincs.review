@@ -1,0 +1,2 @@
+[default]
+credential_process = /usr/bin/cat /run/shrincs-roles/maintenance.json

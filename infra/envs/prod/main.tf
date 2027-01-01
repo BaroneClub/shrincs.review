@@ -119,7 +119,7 @@ module "egress_proxy" {
   orchestrator_sessions    = var.enable_orchestrator && var.orchestrator_session_secret_arn != null
   train_client_cidr        = var.enable_merge_train ? module.network.train_subnet_cidr : null # ADR 5098; null leaves squid.conf unchanged
   # broker-reporter (always) and broker-webhost (pre-launch) are invoked through the Lambda API endpoint (ADR 5002).
-  api_extra_domains = ["lambda.${var.region}.amazonaws.com"]
+  api_extra_domains = ["lambda.${var.region}.amazonaws.com", "sts.${var.region}.amazonaws.com"]
   ami_id            = local.ubuntu_ami
   apt_packages      = var.proxy_apt_packages
   boot_dependencies = [module.network.public_default_route_id]

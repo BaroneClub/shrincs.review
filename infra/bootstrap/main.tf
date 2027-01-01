@@ -149,10 +149,11 @@ resource "aws_s3_bucket_public_access_block" "trail" {
 }
 
 locals {
-  state_bucket_name = coalesce(var.state_bucket_name, "shrincs-review-tofu-state-${var.account_id}")
-  trail_bucket_name = coalesce(var.trail_bucket_name, "shrincs-review-cloudtrail-${var.account_id}")
-  trail_name        = "shrincs-review-management"
-  trail_arn         = "arn:aws:cloudtrail:${var.region}:${var.account_id}:trail/${local.trail_name}"
+  state_bucket_name  = coalesce(var.state_bucket_name, "shrincs-review-tofu-state-${var.account_id}")
+  trail_bucket_name  = coalesce(var.trail_bucket_name, "shrincs-review-cloudtrail-${var.account_id}")
+  backups_bucket_arn = coalesce(var.backups_bucket_arn, "arn:aws:s3:::shrincs-review-backups-${var.account_id}")
+  trail_name         = "shrincs-review-management"
+  trail_arn          = "arn:aws:cloudtrail:${var.region}:${var.account_id}:trail/${local.trail_name}"
 }
 
 resource "aws_s3_bucket_policy" "trail" {
@@ -207,36 +208,28 @@ resource "aws_cloudtrail" "management" {
   include_global_service_events = true
   enable_log_file_validation    = true
 
-  # Optional S3 object-level data events for the backups bucket (SEC-24). When enabled, an explicit
-  # management selector must accompany the data selector because advanced_event_selector replaces the
-  # implicit default management-event selector.
-  dynamic "advanced_event_selector" {
-    for_each = var.backups_bucket_arn == null || var.backups_bucket_arn == "" ? [] : [1]
-    content {
-      name = "Management events"
-      field_selector {
-        field  = "eventCategory"
-        equals = ["Management"]
-      }
+  # Explicit management coverage is required when advanced selectors are present.
+  advanced_event_selector {
+    name = "Management events"
+    field_selector {
+      field  = "eventCategory"
+      equals = ["Management"]
     }
   }
 
-  dynamic "advanced_event_selector" {
-    for_each = var.backups_bucket_arn == null || var.backups_bucket_arn == "" ? [] : [var.backups_bucket_arn]
-    content {
-      name = "Backups bucket S3 data events"
-      field_selector {
-        field  = "eventCategory"
-        equals = ["Data"]
-      }
-      field_selector {
-        field  = "resources.type"
-        equals = ["AWS::S3::Object"]
-      }
-      field_selector {
-        field       = "resources.ARN"
-        starts_with = ["${advanced_event_selector.value}/"]
-      }
+  advanced_event_selector {
+    name = "Backups bucket S3 data events"
+    field_selector {
+      field  = "eventCategory"
+      equals = ["Data"]
+    }
+    field_selector {
+      field  = "resources.type"
+      equals = ["AWS::S3::Object"]
+    }
+    field_selector {
+      field       = "resources.ARN"
+      starts_with = ["${local.backups_bucket_arn}/"]
     }
   }
 

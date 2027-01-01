@@ -2,6 +2,9 @@
 # Listens on 0.0.0.0:${API_PORT} (default 8080) inside the private subnet; CloudFront reaches it through a
 # VPC origin. Secrets are fetched at start from Secrets Manager into tmpfs (/run/shrincs), never written to disk.
 [Unit]
+Requires=shrincs-metadata-guard.service
+After=shrincs-metadata-guard.service shrincs-workload-credentials.service
+Wants=shrincs-workload-credentials.service
 Description=shrincs.review Task API
 Documentation=file:///opt/shrincs/current/host/README.md
 Wants=network-online.target litestream.service
@@ -13,6 +16,7 @@ StartLimitIntervalSec=0
 Type=simple
 User=shrincs
 Group=shrincs
+SupplementaryGroups=shrincs-db
 WorkingDirectory=/var/lib/shrincs
 # Defaults; /etc/shrincs/api.env overrides them (EnvironmentFile wins over Environment).
 Environment=API_PORT=8080
@@ -26,7 +30,7 @@ Environment=RELEASE_FILE=/opt/shrincs/current/release.json
 Environment=CONTENT_STATE_DIR=/var/lib/shrincs/content
 Environment=CONTENT_SYNC_INTERVAL_SECONDS=150
 Environment=CONTENT_SYNC_MIN_GAP_SECONDS=300
-Environment=DB_PATH=/var/lib/shrincs/api.sqlite
+Environment=DB_PATH=/var/lib/shrincs/db/api.sqlite
 # Litestream owns WAL checkpointing on the API host (#67445, #101240); disabling SQLite's inline 1000-page
 # autocheckpoint avoids WAL_CKPT_LOCK contention with Litestream while holding the API writer mutex.
 Environment=SQLITE_WAL_AUTOCHECKPOINT=0
@@ -36,8 +40,8 @@ Environment=ALLOW_REAL_CLIENTS=1
 Environment=GITHUB_WEB_BASE=https://github.com
 Environment=GITHUB_API_BASE=https://api.github.com
 Environment=GITHUB_DOWNLOAD_BASE=https://codeload.github.com
-# The role of the instance. Without it the program asks for fixed AWS keys.
-Environment=AWS_METADATA_BASE=http://169.254.169.254
+# Root rotates the API role session in tmpfs.
+Environment=SHRINCS_CREDENTIAL_FILE=/run/shrincs-roles/api.json
 EnvironmentFile=/etc/shrincs/api.env
 # Written by ExecStartPre. Marked optional because systemd also reads it before ExecStartPre runs; the API
 # itself refuses to start when a required secret is missing.
@@ -61,7 +65,7 @@ TimeoutStartSec=300
 MemoryMax=48G
 TasksMax=512
 LimitNOFILE=65536
-UMask=0077
+UMask=0027
 
 # Hardening
 NoNewPrivileges=yes

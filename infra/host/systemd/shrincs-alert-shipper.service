@@ -3,6 +3,9 @@
 # five-minute heartbeat to the CloudWatch log group of the host, through the egress proxy (host/README.md).
 # It does not run from /opt/shrincs/current: `shrincs-release back` to a release without it leaves it running.
 [Unit]
+Requires=shrincs-metadata-guard.service
+After=shrincs-metadata-guard.service shrincs-workload-credentials.service
+Wants=shrincs-workload-credentials.service
 Description=Ship sanitized API host ALERT markers and a heartbeat from journald to CloudWatch Logs
 Wants=network-online.target
 After=network-online.target
@@ -13,7 +16,7 @@ StartLimitIntervalSec=0
 Type=simple
 # A user of its own: it reads the journal and nothing of the API, and the API's user cannot stop it or change its cursor.
 DynamicUser=yes
-SupplementaryGroups=systemd-journal
+SupplementaryGroups=systemd-journal shrincs-logs
 StateDirectory=shrincs-alert-shipper
 # The log group of modules/web-host under the default name prefix. Another prefix: set ALERT_LOG_GROUP in api.env
 # (EnvironmentFile wins over Environment). AWS_REGION and the proxy come from api.env.

@@ -38,7 +38,7 @@ path = "load/import_time.rs"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "io-util", "sync", "time", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "io-util", "fs", "sync", "time", "process"] }
 # The accept loop of the server: header, idle and connection limits that `axum::serve` does not have.
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-graceful", "service"] }

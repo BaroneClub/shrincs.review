@@ -88,20 +88,23 @@ locals {
   # Exactly the /etc/shrincs/api.env contract of infra/host/README.md: non-secret KEY=VALUE lines only.
   # The secret names themselves never appear as keys (install.sh refuses them); SECRET_ARNS carries ARNs.
   api_env_map = {
-    API_PORT          = tostring(var.api_port)
-    SITE_ORIGIN       = "https://${local.canonical}"
-    API_BASE          = "https://${local.canonical}/api/v1"
-    CONTENT_REPO      = var.content_repo
-    PLATFORM_REPO     = var.platform_repo
-    AWS_REGION        = var.region
-    HTTPS_PROXY       = var.proxy_url
-    NO_PROXY          = local.no_proxy
-    BACKUP_BUCKET     = aws_s3_bucket.backups.bucket
-    SITE_BUCKET       = aws_s3_bucket.site.bucket
-    SECRET_ARNS       = join(",", [for k in local.secret_arn_order : "${k}=${local.secret_arns[k]}"])
-    DB_PATH           = "/var/lib/shrincs/api.sqlite"
-    GITHUB_CLIENT_ID  = var.github_login_client_id
-    JOB_QUOTA_PER_DAY = tostring(var.job_quota_per_day)
+    API_PORT             = tostring(var.api_port)
+    SITE_ORIGIN          = "https://${local.canonical}"
+    API_BASE             = "https://${local.canonical}/api/v1"
+    CONTENT_REPO         = var.content_repo
+    PLATFORM_REPO        = var.platform_repo
+    API_ROLE_ARN         = aws_iam_role.api.arn
+    MAINTENANCE_ROLE_ARN = aws_iam_role.maintenance.arn
+    LOGS_ROLE_ARN        = aws_iam_role.logs.arn
+    AWS_REGION           = var.region
+    HTTPS_PROXY          = var.proxy_url
+    NO_PROXY             = local.no_proxy
+    BACKUP_BUCKET        = aws_s3_bucket.backups.bucket
+    SITE_BUCKET          = aws_s3_bucket.site.bucket
+    SECRET_ARNS          = join(",", [for k in local.secret_arn_order : "${k}=${local.secret_arns[k]}"])
+    DB_PATH              = "/var/lib/shrincs/db/api.sqlite"
+    GITHUB_CLIENT_ID     = var.github_login_client_id
+    JOB_QUOTA_PER_DAY    = tostring(var.job_quota_per_day)
     # Bug reports file through broker-reporter (issues: write); ISSUE_FILER set to 0 turns it off.
     BROKER_REPORTER_FUNCTION_NAME = var.broker_reporter_function_name
     CONTENT_SYNC_MIN_GAP_SECONDS  = "300"
@@ -124,6 +127,7 @@ locals {
     "proxy:http://ports.ubuntu.com/ubuntu-ports/dists/noble-security/InRelease",
     "proxy:https://secretsmanager.${var.region}.amazonaws.com/",
     "proxy:https://ssm.${var.region}.amazonaws.com/",
+    "proxy:https://sts.${var.region}.amazonaws.com/",
     "direct:https://${aws_s3_bucket.artifacts.bucket}.s3.${var.region}.amazonaws.com/",
   ]
   boot_conf = join("", concat(
@@ -786,7 +790,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-ip-reputation"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -805,7 +809,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-bad-inputs"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -853,7 +857,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-common"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -909,7 +913,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-generic-lfi-body"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -975,7 +979,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-xss-rfi-body"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -1011,7 +1015,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-rate-auth"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -1047,7 +1051,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-rate-api"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -1083,7 +1087,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-rate-internal"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -1119,7 +1123,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-rate-findings"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -1156,7 +1160,7 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-rate-node"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -1177,14 +1181,14 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-rate-default"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
   visibility_config {
     cloudwatch_metrics_enabled = true
     metric_name                = "${var.name_prefix}-site-waf"
-    sampled_requests_enabled   = true
+    sampled_requests_enabled   = false
   }
 
   tags = { "shrincs:role" = "web" }
@@ -1617,15 +1621,41 @@ data "aws_iam_policy_document" "ec2_assume" {
   }
 }
 
+# Only root obtains the machine credentials. STS issues distinct sessions to each workload.
+resource "aws_iam_role" "machine" {
+  name               = "${var.name_prefix}-api-machine"
+  assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
+}
+
+data "aws_iam_policy_document" "workload_trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = [aws_iam_role.machine.arn]
+    }
+  }
+}
+
 resource "aws_iam_role" "api" {
   name               = "${var.name_prefix}-api-host"
-  assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
+  assume_role_policy = data.aws_iam_policy_document.workload_trust.json
   tags               = { "shrincs:role" = "web" }
+}
+
+resource "aws_iam_role" "maintenance" {
+  name               = "${var.name_prefix}-api-maintenance"
+  assume_role_policy = data.aws_iam_policy_document.workload_trust.json
+}
+
+resource "aws_iam_role" "logs" {
+  name               = "${var.name_prefix}-api-logs"
+  assume_role_policy = data.aws_iam_policy_document.workload_trust.json
 }
 
 resource "aws_iam_role_policy" "api_ssm" {
   name   = "ssm-agent"
-  role   = aws_iam_role.api.id
+  role   = aws_iam_role.machine.id
   policy = data.aws_iam_policy_document.ssm_agent.json
 }
 
@@ -1667,17 +1697,27 @@ data "aws_iam_policy_document" "ssm_agent" {
 }
 
 
-data "aws_iam_policy_document" "api" {
+data "aws_iam_policy_document" "logs" {
   statement {
     sid       = "Logs"
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"]
     resources = ["${aws_cloudwatch_log_group.api.arn}:*"]
   }
+}
+
+data "aws_iam_policy_document" "machine" {
   statement {
     sid       = "ReadOwnRelease"
     actions   = ["s3:GetObject"]
     resources = ["${aws_s3_bucket.artifacts.arn}/releases/api-host/*"]
   }
+  statement {
+    actions   = ["sts:AssumeRole"]
+    resources = [aws_iam_role.api.arn, aws_iam_role.maintenance.arn, aws_iam_role.logs.arn]
+  }
+}
+
+data "aws_iam_policy_document" "maintenance" {
   # Litestream (infra/host/README.md): read, write and delete its own WAL generations.
   statement {
     sid       = "LitestreamWal"
@@ -1728,6 +1768,16 @@ data "aws_iam_policy_document" "api" {
       values   = ["data/api/"]
     }
   }
+  # Keep the API host's `data/api/*.json` wildcards out of the merge-train's status prefix.
+  statement {
+    sid       = "DenyMergeTrainStatusOverwrite"
+    effect    = "Deny"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.site.arn}/data/api/merge-train/*"]
+  }
+}
+
+data "aws_iam_policy_document" "api" {
   # The stylesheet manifest of /node/ pages (ADR 0050; rust-api/src/node_ssr.rs), read every 60 s through the S3 gateway
   # endpoint. The egress proxy does not let the API host reach the site's own name, so it cannot read the manifest there.
   # One public object, read only.
@@ -1735,13 +1785,6 @@ data "aws_iam_policy_document" "api" {
     sid       = "SsrAssetsRead"
     actions   = ["s3:GetObject"]
     resources = ["${aws_s3_bucket.site.arn}/site/data/ssr-assets.json"]
-  }
-  # Keep the API host's `data/api/*.json` wildcards out of the merge-train's status prefix.
-  statement {
-    sid       = "DenyMergeTrainStatusOverwrite"
-    effect    = "Deny"
-    actions   = ["s3:PutObject", "s3:DeleteObject"]
-    resources = ["${aws_s3_bucket.site.arn}/data/api/merge-train/*"]
   }
   statement {
     sid       = "OwnSecrets"
@@ -1772,9 +1815,27 @@ resource "aws_iam_role_policy" "api" {
   policy = data.aws_iam_policy_document.api.json
 }
 
+resource "aws_iam_role_policy" "machine" {
+  name   = "machine"
+  role   = aws_iam_role.machine.id
+  policy = data.aws_iam_policy_document.machine.json
+}
+
+resource "aws_iam_role_policy" "maintenance" {
+  name   = "maintenance"
+  role   = aws_iam_role.maintenance.id
+  policy = data.aws_iam_policy_document.maintenance.json
+}
+
+resource "aws_iam_role_policy" "logs" {
+  name   = "logs"
+  role   = aws_iam_role.logs.id
+  policy = data.aws_iam_policy_document.logs.json
+}
+
 resource "aws_iam_instance_profile" "api" {
   name = "${var.name_prefix}-api-host"
-  role = aws_iam_role.api.name
+  role = aws_iam_role.machine.name
 }
 
 resource "aws_instance" "api" {
@@ -1797,6 +1858,7 @@ resource "aws_instance" "api" {
 
   metadata_options {
     http_endpoint               = "enabled"
+    http_protocol_ipv6          = "disabled"
     http_tokens                 = "required"
     http_put_response_hop_limit = 1
   }
@@ -1822,6 +1884,9 @@ resource "aws_instance" "api" {
     aws_vpc_security_group_egress_rule.api_dns,
     aws_iam_role_policy.api,
     aws_iam_role_policy.api_ssm,
+    aws_iam_role_policy.machine,
+    aws_iam_role_policy.maintenance,
+    aws_iam_role_policy.logs,
   ]
 
   tags        = { Name = "${var.name_prefix}-api-host", "shrincs:role" = "web", "shrincs:backup" = "daily" }

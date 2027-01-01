@@ -37,25 +37,33 @@ const services = Object.keys(units).filter((n) => n.endsWith(".service"));
 const HARDENING: Record<string, string> = {
   NoNewPrivileges: "yes", ProtectSystem: "strict", ProtectHome: "yes", PrivateTmp: "yes", PrivateDevices: "yes", ReadWritePaths: "/var/lib/shrincs",
   CapabilityBoundingSet: "", RestrictSUIDSGID: "yes", LockPersonality: "yes", ProtectKernelTunables: "yes", ProtectKernelModules: "yes", ProtectControlGroups: "yes",
-  SystemCallArchitectures: "native", User: "shrincs",
+  SystemCallArchitectures: "native",
 };
 
 describe("systemd units", () => {
   it("has the expected set", () => {
-    expect(Object.keys(units)).toEqual(["litestream.service", "shrincs-alert-shipper.service", "shrincs-api.service", "shrincs-export.service", "shrincs-export.timer", "shrincs-snapshot.service", "shrincs-snapshot.timer"]);
+    expect(Object.keys(units)).toEqual(["litestream.service", "shrincs-alert-shipper.service", "shrincs-api.service", "shrincs-export.service", "shrincs-export.timer", "shrincs-metadata-guard.service", "shrincs-snapshot.service", "shrincs-snapshot.timer", "shrincs-workload-credentials.service", "shrincs-workload-credentials.timer"]);
   });
 
   // shrincs-alert-shipper.service is not part of the API: a user of its own, no data dir, a program beside the release (host-alert-shipper.test.ts).
-  it.each(services.filter((n) => n !== "shrincs-alert-shipper.service"))("%s is hardened and only writes the data dir", (name) => {
+  it.each(services.filter((n) => ["litestream.service", "shrincs-api.service", "shrincs-snapshot.service", "shrincs-export.service"].includes(n)))("%s is hardened and only writes the data dir", (name) => {
     const s = units[name]!.unit.Service!;
     for (const [k, v] of Object.entries(HARDENING)) expect(s[k], `${name} ${k}`).toEqual([v]);
+    expect(s.User).toEqual([name === "shrincs-api.service" ? "shrincs" : "shrincs-maint"]);
+    expect(units[name]!.unit.Unit!.Requires).toContain("shrincs-metadata-guard.service");
     expect(s.MemoryMax?.[0]).toMatch(/^\d+[MG]$/);
     expect(s.EnvironmentFile).toContain("/etc/shrincs/api.env");
     for (const e of s.ExecStart ?? []) {
       expect(e).toMatch(
-        /^(\/usr\/bin\/env LAMBDA_BASE=https:\/\/lambda\.\$\{AWS_REGION\}\.amazonaws\.com |\/usr\/bin\/flock \/var\/lib\/shrincs\/\.maint\.lock )?\/opt\/shrincs\/current\/bin\/(bun \/opt\/shrincs\/current\/app\/hostctl\.js|shrincs-api$|litestream-writer replicate )/,
+        /^(\/usr\/bin\/env LAMBDA_BASE=https:\/\/lambda\.\$\{AWS_REGION\}\.amazonaws\.com |\/usr\/bin\/flock \/var\/lib\/shrincs-maint\/\.maint\.lock )?\/opt\/shrincs\/current\/bin\/(bun \/opt\/shrincs\/current\/app\/hostctl\.js|shrincs-api$|litestream-writer replicate )/,
       );
     }
+  });
+
+  it("metadata guard checks before inserting its OUTPUT rule so restarts are idempotent", () => {
+    const guard = units["shrincs-metadata-guard.service"]!.unit.Service!;
+    expect(guard.ExecStart?.[0]).toContain("iptables -w -C OUTPUT -d 169.254.169.254/32 -m owner ! --uid-owner 0 -j REJECT");
+    expect(guard.ExecStart?.[0]).toContain("|| /usr/sbin/iptables -w -I OUTPUT 1 -d 169.254.169.254/32 -m owner ! --uid-owner 0 -j REJECT");
   });
 
   it("long-running services restart; the API fetches secrets into tmpfs before start", () => {
@@ -73,7 +81,7 @@ describe("systemd units", () => {
     const api = units["shrincs-api.service"]!.unit.Service!;
     const set = Object.fromEntries(api.Environment!.map((e) => e.split(/=(.*)/s)));
     expect(set).toMatchObject({
-      ALLOW_REAL_CLIENTS: "1", GITHUB_WEB_BASE: "https://github.com", GITHUB_API_BASE: "https://api.github.com", GITHUB_DOWNLOAD_BASE: "https://codeload.github.com", AWS_METADATA_BASE: "http://169.254.169.254",
+      ALLOW_REAL_CLIENTS: "1", GITHUB_WEB_BASE: "https://github.com", GITHUB_API_BASE: "https://api.github.com", GITHUB_DOWNLOAD_BASE: "https://codeload.github.com", SHRINCS_CREDENTIAL_FILE: "/run/shrincs-roles/api.json",
     });
     expect(api.UnsetEnvironment).toEqual(["FIXED_NOW"]);
     const read = [...readFileSync(join(hostDir, "../../rust-api/src/api_config.rs"), "utf8").matchAll(/base\("([A-Z_]+)"/g)].map((m) => m[1]!);
@@ -126,15 +134,15 @@ describe("systemd units", () => {
     expect(units["shrincs-export.service"]!.unit.Service!.MemoryMax).toEqual(["8G"]);
     expect(units["shrincs-export.service"]!.unit.Service!.TimeoutStartSec).toEqual(["600"]);
     expect(units["shrincs-snapshot.service"]!.unit.Service!.ExecStopPost).toEqual([
-      '-/usr/bin/find /var/lib/shrincs/tmp -maxdepth 1 -type f -name "snapshot-*.sqlite*" -delete',
+      '-/usr/bin/find /var/lib/shrincs-maint/tmp -maxdepth 1 -type f -name "snapshot-*.sqlite*" -delete',
     ]);
   });
 
-  it("snapshot and export services serialize via /var/lib/shrincs/.maint.lock and yield CPU and disk I/O to the API and Litestream", () => {
+  it("snapshot and export services serialize via /var/lib/shrincs-maint/.maint.lock and yield CPU and disk I/O to the API and Litestream", () => {
     for (const n of ["shrincs-snapshot.service", "shrincs-export.service"]) {
       const s = units[n]!.unit.Service!;
       expect(s.ExecStart?.[0], `${n} flock`).toMatch(
-        /^\/usr\/bin\/flock \/var\/lib\/shrincs\/\.maint\.lock \/opt\/shrincs\/current\/bin\/bun \/opt\/shrincs\/current\/app\/hostctl\.js (snapshot|export)$/,
+        /^\/usr\/bin\/flock \/var\/lib\/shrincs-maint\/\.maint\.lock \/opt\/shrincs\/current\/bin\/bun \/opt\/shrincs\/current\/app\/hostctl\.js (snapshot|export)$/,
       );
       expect(s.Nice, n).toEqual(["19"]);
       expect(s.IOSchedulingClass, n).toEqual(["idle"]);

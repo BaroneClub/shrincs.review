@@ -140,7 +140,7 @@ describe("API host: private, no public ingress, reached only through a CloudFron
     const m = /api_env_map\s*=\s*\{([\s\S]*?)\n\s{2}\}/.exec(code(web));
     expect(m).not.toBeNull();
     const keys = (m?.[1] ?? "").split("\n").filter((x) => x.includes("=")).map((l) => l.split("=")[0]?.trim() ?? "");
-    const REQUIRED = ["API_PORT", "SITE_ORIGIN", "CONTENT_REPO", "PLATFORM_REPO", "AWS_REGION", "HTTPS_PROXY", "NO_PROXY", "BACKUP_BUCKET", "SITE_BUCKET", "SECRET_ARNS", "DB_PATH", "GITHUB_CLIENT_ID"];
+    const REQUIRED = ["API_PORT", "SITE_ORIGIN", "CONTENT_REPO", "PLATFORM_REPO", "AWS_REGION", "HTTPS_PROXY", "NO_PROXY", "BACKUP_BUCKET", "SITE_BUCKET", "SECRET_ARNS", "DB_PATH", "GITHUB_CLIENT_ID", "API_ROLE_ARN", "MAINTENANCE_ROLE_ARN", "LOGS_ROLE_ARN"];
     const OPTIONAL = ["API_BASE", "CONTENT_ROOT", "PROTOCOL_VERSION", "MINISIGN_PUBKEY", "JOB_QUOTA_PER_DAY", "SNAPSHOT_LOCK_DAYS", "AWS_S3_US_EAST_1_REGIONAL_ENDPOINT", "CONTENT_STATE_DIR", "CONTENT_SYNC", "CONTENT_SYNC_INTERVAL_SECONDS", "CONTENT_SYNC_MIN_GAP_SECONDS", "SHRINCS_CONTENT_SYNC_MAX_ENTRIES", "SHRINCS_CONTENT_SYNC_MAX_BYTES", "BROKER_REPORTER_FUNCTION_NAME", "ISSUE_FILER"];
     for (const k of REQUIRED) expect(keys, k).toContain(k);
     for (const k of keys) expect([...REQUIRED, ...OPTIONAL], k).toContain(k);
@@ -156,7 +156,7 @@ describe("API host: private, no public ingress, reached only through a CloudFron
   });
 
   it("host role: Litestream WAL, locked snapshots, and the data/api export plus its manifest", () => {
-    const p = /data "aws_iam_policy_document" "api" \{([\s\S]*?)\n\}/.exec(code(web))?.[1] ?? "";
+    const p = /data "aws_iam_policy_document" "maintenance" \{([\s\S]*?)\n\}/.exec(code(web))?.[1] ?? "";
     expect(p).toMatch(/"s3:GetObject", "s3:PutObject", "s3:DeleteObject"\]\s*\n\s*resources\s*=\s*\["\$\{aws_s3_bucket\.backups\.arn\}\/backups\/web-wal\/\*"\]/);
     expect(p).toMatch(/"s3:PutObject", "s3:PutObjectRetention"\]\s*\n\s*resources\s*=\s*\["\$\{aws_s3_bucket\.backups\.arn\}\/backups\/web-snapshots\/\*"\]/);
     expect(p).toContain("${aws_s3_bucket.site.arn}/data/api-manifest.json");
@@ -164,7 +164,7 @@ describe("API host: private, no public ingress, reached only through a CloudFron
   });
 
   it("host role: export GC deletes and lists only data/api/, never the manifest or the train's status", () => {
-    const p = /data "aws_iam_policy_document" "api" \{([\s\S]*?)\n\}/.exec(code(web))?.[1] ?? "";
+    const p = /data "aws_iam_policy_document" "maintenance" \{([\s\S]*?)\n\}/.exec(code(web))?.[1] ?? "";
     expect(p).toMatch(/sid\s*=\s*"ApiDataExportGc"\s*\n\s*actions\s*=\s*\["s3:DeleteObject"\]\s*\n\s*resources\s*=\s*\["\$\{aws_s3_bucket\.site\.arn\}\/data\/api\/\*\.json"\]/);
     expect(p).toMatch(/sid\s*=\s*"ApiDataExportList"\s*\n\s*actions\s*=\s*\["s3:ListBucket"\]\s*\n\s*resources\s*=\s*\[aws_s3_bucket\.site\.arn\]\s*\n\s*condition \{\s*test\s*=\s*"StringEquals"\s*variable\s*=\s*"s3:prefix"\s*values\s*=\s*\["data\/api\/"\]/);
     expect(p).toMatch(/sid\s*=\s*"DenyMergeTrainStatusOverwrite"\s*\n\s*effect\s*=\s*"Deny"\s*\n\s*actions\s*=\s*\["s3:PutObject", "s3:DeleteObject"\]/);
@@ -328,7 +328,7 @@ describe("Lambdas (shared contract)", () => {
     const b = code("modules/github-app-broker/main.tf");
     expect(b).toMatch(/\n\s+reporter\s+= \{ enabled = true, app = "bot", caller = var\.callers\.reporter, mode = "reporter", permissions = \{\} \}/);
     expect(code("envs/prod/main.tf")).toMatch(/\n\s+reporter\s+= module\.web_host\.role_arn\n/);
-    expect(code("envs/prod/main.tf")).toMatch(/api_extra_domains = \["lambda\.\$\{var\.region\}\.amazonaws\.com"\]/);
+    expect(code("envs/prod/main.tf")).toMatch(/api_extra_domains = \["lambda\.\$\{var\.region\}\.amazonaws\.com", "sts\.\$\{var\.region\}\.amazonaws\.com"\]/);
     const w = code("modules/web-host/main.tf");
     expect(w).toMatch(/sid\s+= "BrokerReporter"\s+actions\s+= \["lambda:InvokeFunction"\]\s+resources = \[local\.broker_reporter_arn\]/);
     expect(w).not.toMatch(/BrokerPulls|BROKER_PULLS_FUNCTION_NAME/);

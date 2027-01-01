@@ -262,7 +262,12 @@ describe("cloud-init and install.sh wiring", () => {
     expect(webCi).not.toMatch(/curl -s -o \/dev\/null[^\n]*-x/);
     expect(webCi).toMatch(/bootcmd:[\s\S]*shrincs-wait-egress", "--proxy", proxy_url\], egress_targets\)/);
     expect(webCi).toMatch(/runcmd:\n\s+- \[\/usr\/local\/sbin\/shrincs-first-boot, /);
-    for (const t of ["proxy:http://ports.ubuntu.com/ubuntu-ports/dists/noble-updates/InRelease", "proxy:https://secretsmanager.${var.region}.amazonaws.com/", "direct:https://${aws_s3_bucket.artifacts.bucket}.s3.${var.region}.amazonaws.com/"]) expect(webMain).toContain(t);
+    for (const t of [
+      "proxy:http://ports.ubuntu.com/ubuntu-ports/dists/noble-updates/InRelease",
+      "proxy:https://secretsmanager.${var.region}.amazonaws.com/",
+      "proxy:https://sts.${var.region}.amazonaws.com/",
+      "direct:https://${aws_s3_bucket.artifacts.bucket}.s3.${var.region}.amazonaws.com/",
+    ]) expect(webMain).toContain(t);
     expect(webMain).toMatch(/user_data_base64 = base64gzip\(local\.user_data\)/);
     expect(webMain).toMatch(/ignore_changes = \[ami, user_data, user_data_base64\]/);
   });
@@ -280,9 +285,13 @@ describe("cloud-init and install.sh wiring", () => {
     expect(ci).toContain("/usr/local/sbin/shrincs-check-no-ssh");
   });
 
-  it("install.sh starts Litestream and the timers before the API, and a failed API start is not fatal", () => {
+  it("install.sh starts Litestream and the timers before the API, retries initial workload credentials, and a failed API start is not fatal", () => {
+    const creds = install.indexOf("if systemctl start shrincs-workload-credentials.service; then creds_ok=1; break; fi");
+    const restore = install.indexOf('"$DEST/bin/litestream" restore');
     const timers = install.indexOf("systemctl start shrincs-snapshot.timer shrincs-export.timer");
     const api = install.indexOf("systemctl restart shrincs-api.service");
+    expect(creds).toBeGreaterThan(0);
+    expect(restore).toBeGreaterThan(creds);
     expect(timers).toBeGreaterThan(0);
     expect(api).toBeGreaterThan(timers);
     expect(install).toMatch(/systemctl restart shrincs-api\.service \|\| log /);
@@ -293,40 +302,22 @@ describe("cloud-init and install.sh wiring", () => {
 describe("install.sh symlink handling", () => {
   const installSrc = readFileSync(join(repoRoot, "infra/host/install.sh"), "utf8");
 
-  it("rejects symlinked data paths before install -d or chown and creates subdirs unprivileged", () => {
-    const dataCheck = installSrc.indexOf('if [ -L "$DATA_DIR" ]; then die "$DATA_DIR must not be a symlink"; fi');
-    const dataInstall = installSrc.indexOf('install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR"');
-    const subInstall = installSrc.indexOf('runuser -u "$SVC_USER" -g "$SVC_USER" -- mkdir -p -m 0750 "$d"');
-    expect(dataCheck).toBeGreaterThan(0);
-    expect(dataInstall).toBeGreaterThan(dataCheck);
-    expect(subInstall).toBeGreaterThan(dataInstall);
-    const preData = installSrc.slice(dataCheck, dataInstall);
-    expect(preData).toContain('[ -e "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ]');
-    const preSub = installSrc.slice(dataInstall, subInstall);
-    expect(preSub).toContain('for d in "$DATA_DIR/export" "$DATA_DIR/tmp"; do');
-    expect(preSub).toContain('if [ -L "$d" ]; then die "$d must not be a symlink"; fi');
-    expect(preSub).toContain('[ -e "$d" ] && [ ! -d "$d" ]');
-    expect(installSrc).not.toContain(
-      'install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR" "$DATA_DIR/export" "$DATA_DIR/tmp"',
-    );
-    expect(installSrc).not.toContain(
-      'install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$d"',
-    );
+  it("checks data directories before assigning ownership", () => {
+    const parent = installSrc.indexOf('install -d -o root -g root -m 0755 "$DATA_DIR"');
+    expect(parent).toBeGreaterThan(installSrc.indexOf('if [ -L "$DATA_DIR" ]'));
+    const child = installSrc.indexOf('install -d -o root -g shrincs-db -m 2770 "$DATA_DIR/db"');
+    expect(child).toBeGreaterThan(installSrc.indexOf('[ ! -L "$d" ] || die'));
+    expect(installSrc).toContain('install -d -o "$SVC_USER" -g shrincs-db -m 2750 "$DATA_DIR/content"');
   });
 
-  it("rejects a symlinked DB_PATH before restore or chown, and chowns without following links", () => {
-    const dbCheck = 'if [ -L "${CFG[DB_PATH]}" ]; then die "${CFG[DB_PATH]} must not be a symlink"; fi';
-    const beforeRestore = installSrc.indexOf(
-      'if [ ! -e "${CFG[DB_PATH]}" ] && [ "${SHRINCS_SKIP_RESTORE:-0}" != 1 ]; then',
-    );
+  it("publishes the staged restore only after auth reset as the maintenance user", () => {
     const restore = installSrc.indexOf('"$DEST/bin/litestream" restore');
-    const chown = installSrc.indexOf('chown -h "$SVC_USER":"$SVC_USER" "${CFG[DB_PATH]}"');
-    expect(beforeRestore).toBeGreaterThan(0);
-    expect(installSrc.indexOf(dbCheck)).toBeGreaterThan(0);
-    expect(installSrc.indexOf(dbCheck)).toBeLessThan(beforeRestore);
-    expect(restore).toBeGreaterThan(beforeRestore);
-    expect(chown).toBeGreaterThan(restore);
-    expect(installSrc.slice(restore, chown)).toContain(dbCheck);
-    expect(installSrc).not.toMatch(/chown "\$SVC_USER":"\$SVC_USER" "\$\{CFG\[DB_PATH\]\}"/);
+    const reset = installSrc.indexOf('invalidate-restored-auth "$restore_db"');
+    const publish = installSrc.indexOf('ln -T -- "$restore_db"');
+    expect(installSrc.indexOf('orphaned SQLite sidecar')).toBeLessThan(restore);
+    expect(restore).toBeGreaterThan(installSrc.indexOf('if [ -L "${CFG[DB_PATH]}" ]'));
+    expect(reset).toBeGreaterThan(restore);
+    expect(publish).toBeGreaterThan(reset);
+    expect(installSrc).toContain('runuser -u shrincs-maint -- ln -T');
   });
 });

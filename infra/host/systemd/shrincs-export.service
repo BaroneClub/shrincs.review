@@ -2,20 +2,25 @@
 # API's own program (bin/shrincs-api ctl export) and uploaded to s3://<SITE_BUCKET>/data/ (03 §2.3 A Data export; REQ-612, REQ-1303).
 # Triggered by shrincs-export.timer; runs app/hostctl.js with the shipped Bun binary.
 [Unit]
+Requires=shrincs-metadata-guard.service
+After=shrincs-metadata-guard.service shrincs-workload-credentials.service
+Wants=shrincs-workload-credentials.service
 Description=shrincs.review Task API data export
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-User=shrincs
-Group=shrincs
+User=shrincs-maint
+Group=shrincs-maint
+SupplementaryGroups=shrincs-db
 WorkingDirectory=/var/lib/shrincs
 Environment=CONTENT_ROOT=/opt/shrincs/current/content
-Environment=DB_PATH=/var/lib/shrincs/api.sqlite
-Environment=EXPORT_DIR=/var/lib/shrincs/export
+Environment=DB_PATH=/var/lib/shrincs/db/api.sqlite
+Environment=EXPORT_DIR=/var/lib/shrincs-maint/export
+Environment=SHRINCS_CREDENTIAL_FILE=/run/shrincs-roles/maintenance.json
 EnvironmentFile=/etc/shrincs/api.env
-ExecStart=/usr/bin/flock /var/lib/shrincs/.maint.lock /opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js export
+ExecStart=/usr/bin/flock /var/lib/shrincs-maint/.maint.lock /opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js export
 TimeoutStartSec=600
 MemoryMax=8G
 TasksMax=256
@@ -32,6 +37,8 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+StateDirectory=shrincs-maint
+StateDirectoryMode=0700
 ReadWritePaths=/var/lib/shrincs
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

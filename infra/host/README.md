@@ -51,7 +51,7 @@ directory without `src/`), `release.json`, `SHA256SUMS`.
     /tmp/api-host-<version>/host/install.sh            # add --no-start to stage without (re)starting
 
 `install.sh` is idempotent. It verifies `SHA256SUMS`, validates `/etc/shrincs/api.env`, creates the system user
-`shrincs` and `/var/lib/shrincs` (0750; SQLite in WAL mode, `export/`, `tmp/`), copies the release to
+the service users and a shared SQLite directory at `/var/lib/shrincs/db`, copies the release to
 `/opt/shrincs/releases/<version>`, renders `/etc/shrincs/litestream.yml`, installs and enables the units, switches
 `/opt/shrincs/current` atomically, restarts, waits for `http://127.0.0.1:$API_PORT/healthz`, and keeps the release before and the
 three newest others. Before it changes anything, it runs `shrincs-api ctl check` of the new release on the host.
@@ -69,7 +69,7 @@ that fails goes back to the release before by itself. By hand: `sudo shrincs-rel
 | `shrincs-alert-shipper.service` | follows the journal and sends the six fixed `ALERT` markers and a heartbeat every five minutes to CloudWatch Logs, through the proxy ([below](#api-worker-and-shutdown-alarms)). It runs `/usr/local/sbin/shrincs-alert-shipper`, which `install.sh` copies out of the release, as a user of its own that can read the journal (`DynamicUser`); `MemoryMax=128M`, `Restart=always` |
 
 Uploads from the host: `app/hostctl.js` is a small Bun program with a hand-written SigV4 signer (tested against the
-AWS published vectors) and `fetch`; credentials come from the instance role over IMDSv2. No AWS CLI or SDK is
+AWS published vectors) and `fetch`; credentials come from per-workload STS sessions rotated in tmpfs. No AWS CLI or SDK is
 needed on the host. S3 goes direct through the gateway endpoint; Secrets Manager goes through `HTTPS_PROXY`.
 
 ## `/etc/shrincs/api.env` contract (cloud-init must write exactly this)
@@ -84,6 +84,7 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 | `API_BASE` | no | Public API base (default `$SITE_ORIGIN/api/v1` in the export; the API falls back to `config/project.json`) — set it |
 | `CONTENT_REPO` | yes | `shrincsnet/shrincs.review` (ADR 0001; configuration) |
 | `PLATFORM_REPO` | yes | `shrincsnet/shrincs.review` |
+| `API_ROLE_ARN`, `MAINTENANCE_ROLE_ARN`, `LOGS_ROLE_ARN` | yes | IAM workload roles rendered by the web-host module. |
 | `AWS_REGION` | yes | e.g. `us-east-1` |
 | `HTTPS_PROXY` | yes | Egress proxy, `http://<proxy private IP>:<port>` |
 | `NO_PROXY` | yes | Must contain `169.254.169.254` and `.s3.<region>.amazonaws.com` (+ `s3.<region>.amazonaws.com`, `s3.amazonaws.com`, `.s3.amazonaws.com`, `localhost`, `127.0.0.1`) so S3 never goes through the proxy |
@@ -91,7 +92,7 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 | `BACKUP_BUCKET` | yes | Backups bucket name (Litestream WAL + snapshots) |
 | `SITE_BUCKET` | yes | Site bucket name (data export under `data/`) |
 | `SECRET_ARNS` | yes | `NAME=arn,NAME=arn,...`; must cover `GITHUB_CLIENT_SECRET`, `INTERNAL_HMAC_KEY`, `ADDRESS_HASH_KEY`, `BOT_REQUEST_KEY`; may add `GITHUB_APP_READ_TOKEN`. Each secret's `SecretString` is the bare value (charset `[A-Za-z0-9+/=._~:@-]`) |
-| `DB_PATH` | yes | `/var/lib/shrincs/api.sqlite` (must be `/var/lib/shrincs/<name>.sqlite`) |
+| `DB_PATH` | yes | `/var/lib/shrincs/db/api.sqlite` (must be `/var/lib/shrincs/db/<name>.sqlite`) |
 | `SQLITE_WAL_AUTOCHECKPOINT` | no | Pages of WAL before SQLite auto-checkpoints; `shrincs-api.service` defaults to `0` so Litestream owns WAL checkpointing |
 | `GITHUB_CLIENT_ID` | yes | `shrincs-review-login` client ID (not secret) |
 | `CONTENT_ROOT` | no | Default `/opt/shrincs/current/content` (the content snapshot in the release) |
@@ -103,13 +104,21 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 | `RELEASE_VERSION`, `RELEASE_FILE` | no | Release shown in bug reports; the unit sets `RELEASE_FILE=/opt/shrincs/current/release.json` |
 | `PROTOCOL_VERSION`, `MINISIGN_PUBKEY`, `JOB_QUOTA_PER_DAY` (5), `SNAPSHOT_LOCK_DAYS` (30), `SECRETS_FETCH_ATTEMPTS` (8; backoff 2, 4, 8, 16, 30 s ...) | no | Overrides |
 
-## IAM and network the host role needs (for the HCL owner)
+## Workload access
 
-- `secretsmanager:GetSecretValue` on exactly the ARNs in `SECRET_ARNS` (+ `kms:Decrypt` via Secrets Manager if a CMK is used), reached through the proxy: allow-list `secretsmanager.<region>.amazonaws.com`.
-- S3 `PutObject` (+ `PutObjectRetention`) on `backups/web-snapshots/*`; Litestream also needs `GetObject`, `DeleteObject` on `backups/web-wal/*` and `ListBucket` with prefix `backups/web-wal/`.
-- S3 `PutObject` on `data/api/*` **and** `data/api-manifest.json` in the site bucket (the manifest sits next to `data/content-manifest.json`, 03 §2.3 A), plus `DeleteObject` on `data/api/*.json` and `ListBucket` with prefix `data/api/` for the export GC (never `data/api/merge-train/*`).
-- Ingress: `API_PORT`/tcp from the CloudFront VPC origin only. Egress: the proxy port, the S3 prefix list, IMDS.
-- cloud-init: fetch the tarball and `.sha256` (e.g. from the backups/releases bucket via the gateway endpoint), `sha256sum -c`, write `api.env`, run `install.sh`.
+Root retrieves EC2 credentials through IMDSv2. The boot guard limits metadata to UID 0 and the web-host
+module disables the IPv6 metadata endpoint. The machine role runs SSM, downloads releases and assumes the
+three configured roles through regional STS on the egress proxy. A systemd timer refreshes one-hour sessions
+every ten minutes and atomically publishes each file under /run/shrincs-roles, readable by its workload group.
+
+| Identity | AWS access | Host access |
+| --- | --- | --- |
+| API, `shrincs` | Configured secrets and brokers, read-only stylesheet manifest | SQLite, writable synced content, private API secret environment |
+| Maintenance, `shrincs-maint` | WAL, locked snapshots, export upload and garbage collection | Shared SQLite directory, private snapshot and export scratch under /var/lib/shrincs-maint, read access to synced content |
+| Log shipper, dynamic user in `shrincs-logs` | This host's CloudWatch log group | Journal and its own cursor |
+
+The SQLite group intentionally has write access for WAL checkpointing and export audit updates. Handle the first
+cutover and rollback using the [identity migration runbook](../docs/runbooks/restore.md#single-host-identity-migration).
 
 ## Operations
 
@@ -120,7 +129,7 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 ### API worker and shutdown alarms
 
 `shrincs-api.service` writes to the systemd journal. The stock host provisions `/<name_prefix>/api-host` and grants the
-instance role log writes. `shrincs-alert-shipper.service` runs `/usr/local/sbin/shrincs-alert-shipper`
+log role writes. `shrincs-alert-shipper.service` runs `/usr/local/sbin/shrincs-alert-shipper`
 (`host/shrincs-alert-shipper.py`), follows `_SYSTEMD_UNIT=shrincs-api.service` across restarts and ships only the six
 sanitized markers watched by CloudWatch metric filters to that group through the egress proxy, keeping all error
 details local: `ALERT api-worker-failed`, `ALERT api-shutdown-failed`, `ALERT content-sync-failed`,
@@ -149,7 +158,7 @@ delivers nothing. Three things show that it delivers:
   newest ones. Delivery works when the last line is the accepted one and the heartbeat alarm is OK. No line: nothing
   was delivered since the host booted. A `send attempt N failed: ...` line last: delivery stopped, and that line names
   the cause (`403` from the proxy: its allow-list lacks `logs.<region>.amazonaws.com`; `AccessDeniedException`: the
-  instance role; `ResourceNotFoundException`: the log group). A marker is given up after five attempts.
+  log role; `ResourceNotFoundException`: the log group). A marker is given up after five attempts.
 
 The log group is `/shrincs-review/api-host` unless `ALERT_LOG_GROUP` in `api.env` names another. `shrincs-release back`
 to a release that has no shipper leaves the shipper running: the program is not part of `/opt/shrincs/current`, and the

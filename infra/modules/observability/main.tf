@@ -545,6 +545,7 @@ resource "aws_cloudwatch_event_target" "access_analyzer_findings" {
 # including plural GetParameters (`names`), GetParameterHistory, DeleteParameters, and recursive
 # GetParametersByPath from ancestor paths ("/", "/shrincs", "/shrincs/") (SEC-14).
 resource "aws_cloudwatch_event_rule" "protocol_signing_access" {
+  state       = "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"
   name        = "${var.name_prefix}-protocol-signing-access"
   description = "Any SSM GetParameter*/PutParameter/DeleteParameter* call touching /shrincs/protocol-signing/* or ancestor paths"
   event_pattern = jsonencode({

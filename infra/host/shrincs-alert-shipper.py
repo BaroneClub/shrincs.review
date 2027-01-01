@@ -9,7 +9,7 @@
 #   it, journald stores it, the follower below reads it back, and only then is it sent. So a heartbeat in CloudWatch
 #   shows that the journal can be read, that the loop runs, and that the instance role, the proxy and the log group
 #   accept events. The alarm on a missing heartbeat is infra/modules/observability/api-shipper-heartbeat.tf.
-# Python standard library only; the credentials are the instance role's, from IMDSv2.
+# Python standard library only; the root refresher supplies the short-lived log role session.
 import datetime, hashlib, hmac, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.request
 
 REGION = os.environ["AWS_REGION"]
@@ -21,10 +21,8 @@ HEARTBEAT_SECONDS = 300
 RETRY_SECONDS_MAX = 30
 API_UNIT = "shrincs-api.service"
 OWN_UNIT = "shrincs-alert-shipper.service"
-IMDS = "http://169.254.169.254"
 HOST = f"logs.{REGION}.amazonaws.com"
 ENDPOINT = f"https://{HOST}/"
-DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class AwsError(Exception):
@@ -37,28 +35,10 @@ def say(text):
     print(f"shrincs-alert-shipper: {text}", file=sys.stderr, flush=True)
 
 
-def imds_get(path, token):
-    req = urllib.request.Request(f"{IMDS}{path}", headers={"x-aws-ec2-metadata-token": token})
-    with DIRECT.open(req, timeout=5) as r:
-        return r.read().decode("utf-8").strip()
-
-
-def imds_token():
-    req = urllib.request.Request(
-        f"{IMDS}/latest/api/token",
-        method="PUT",
-        headers={"x-aws-ec2-metadata-token-ttl-seconds": "300"},
-    )
-    with DIRECT.open(req, timeout=5) as r:
-        return r.read().decode("utf-8").strip()
-
-
 def get_creds_and_id():
-    tok = imds_token()
-    iid = imds_get("/latest/meta-data/instance-id", tok)
-    role = imds_get("/latest/meta-data/iam/security-credentials/", tok).splitlines()[0].strip()
-    creds = json.loads(imds_get(f"/latest/meta-data/iam/security-credentials/{role}", tok))
-    return iid, creds["AccessKeyId"], creds["SecretAccessKey"], creds["Token"]
+    with open("/run/shrincs-roles/logs.json", encoding="utf-8") as f:
+        creds = json.load(f)
+    return creds["InstanceId"], creds["AccessKeyId"], creds["SecretAccessKey"], creds["SessionToken"]
 
 
 def sign_key(secret, datestamp, region, service):

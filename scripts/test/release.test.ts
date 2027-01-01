@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { sha256Hex } from "../package/util.ts";
 import { deployRelease, type ReleaseSession } from "../release/deploy-release.ts";
-import { apiAuditProbe, backupJobsProbe, backupJobsWaitSeconds } from "../release/host-probes.ts";
+import { apiAuditProbe, backupJobsProbe, backupJobsWaitSeconds, hostProbe } from "../release/host-probes.ts";
 import { archiveFileManifest, releaseRemote, verifyReplication, verifySnapshot } from "../release/live-release.ts";
 import { releaseReceipt, withReleaseWorkspace } from "../release/operator-session.ts";
 import { runReleaseProcess } from "../release/release-process.ts";
@@ -146,6 +146,9 @@ test("archive evidence is bound to the file list for the selected host version",
   expect(spawnSync("tar", ["-czf", path, dir], { cwd: work }).status).toBe(0);
   expect(archiveFileManifest(path, "api-host", target.version)).toBe(sha256Hex(Buffer.from("file list\n")));
   expect(() => archiveFileManifest(path, "merge-train", target.version)).toThrow(/SHA256SUMS/);
+  const apiProbe = hostProbe("api-host", target.version, "0".repeat(64));
+  expect(apiProbe).toContain("if grep -q '  host/workload-credentials.py$' SHA256SUMS; then");
+  expect(apiProbe).toContain("for unit in shrincs-metadata-guard shrincs-workload-credentials.timer; do systemctl is-active --quiet \"$unit\"; done");
 });
 
 test("cold audit retries only a timeout or empty reply on the same API process", () => {

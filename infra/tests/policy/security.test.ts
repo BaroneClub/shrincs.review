@@ -73,11 +73,37 @@ describe("S3 buckets block public access and enforce TLS", () => {
   }
 });
 
+describe("host identities and backup audit coverage", () => {
+  const web = tf.find((f) => f.path === "modules/web-host/main.tf")!.code;
+  const policy = (name: string) => web.split('data "aws_iam_policy_document" "' + name + '" {')[1]!.split("\n}")[0]!;
+
+  it("separates service authority from maintenance, logging and the machine profile", () => {
+    expect(policy("api")).toContain("secretsmanager:GetSecretValue");
+    expect(policy("api")).not.toMatch(/sts:AssumeRole|s3:PutObject|s3:DeleteObject/);
+    expect(policy("maintenance")).toContain("s3:PutObjectRetention");
+    expect(policy("maintenance")).not.toMatch(/sts:AssumeRole|lambda:InvokeFunction|secretsmanager:/);
+    expect(policy("logs")).not.toMatch(/sts:|s3:|lambda:|secretsmanager:/);
+    expect(policy("workload_trust")).toMatch(/identifiers\s*= \[aws_iam_role\.machine\.arn\]/);
+    expect(resources(web, "aws_iam_instance_profile").find((r) => r.name === "api")?.body).toContain("aws_iam_role.machine.name");
+  });
+
+  it("requires management and backup object events on the bootstrap trail", () => {
+    const boot = tf.find((f) => f.path === "bootstrap/main.tf")!.code;
+    const trail = resources(boot, "aws_cloudtrail").find((r) => r.name === "management")!.body;
+    expect(trail).not.toMatch(/dynamic "advanced_event_selector"/);
+    for (const value of ['["Management"]', '["Data"]', '["AWS::S3::Object"]', '["${local.backups_bucket_arn}/"]']) {
+      expect(trail).toContain(value);
+    }
+  });
+});
+
 describe("edge WAFv2 and security EventBridge feeds", () => {
   it("site CloudFront distribution wires a CLOUDFRONT WAFv2 WebACL with auth and api rate limits", () => {
     const web = tf.find((t) => t.path === "modules/web-host/main.tf")?.code ?? "";
     const waf = resources(web, "aws_wafv2_web_acl").find((r) => r.name === "site");
     expect(waf).toBeDefined();
+    expect(waf?.body).not.toMatch(/sampled_requests_enabled\s*=\s*true/);
+    expect(waf?.body).toMatch(/cloudwatch_metrics_enabled\s*=\s*true/);
     expect(waf?.body).toMatch(/scope\s*=\s*"CLOUDFRONT"/);
     expect(waf?.body).toMatch(/AWSManagedRulesCommonRuleSet/);
     expect(waf?.body).toMatch(/SizeRestrictions_BODY/);
@@ -104,6 +130,7 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     }
     expect(obs).toMatch(/\/shrincs\/protocol-signing\//);
     const proto = resources(obs, "aws_cloudwatch_event_rule").find((b) => b.name === "protocol_signing_access")?.body ?? "";
+    expect(proto).toMatch(/state\s*=\s*"ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"/);
     expect(proto).toContain('"GetParameterHistory"');
     expect(proto).toContain('"DeleteParameters"');
     expect(proto).toMatch(/\bnames\s*=\s*\[\{\s*prefix\s*=\s*"\/shrincs\/protocol-signing\/"\s*\}\]/);
@@ -208,8 +235,8 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     expect(read(join(INFRA, "host/systemd/shrincs-api.service"))).toMatch(/^ExecStartPost=\/bin\/rm -f \/run\/shrincs\/api-secrets\.env$/m);
     const install = read(join(INFRA, "host/install.sh"));
     expect(install).toContain('runuser -u "$SVC_USER"');
-    expect(install).toContain('runuser -u "$SVC_USER" -g "$SVC_USER" -- mkdir -p -m 0750 "$d"');
-    expect(install).toContain('chmod 0600 "${CFG[DB_PATH]}"');
+    expect(install).toContain('runuser -u shrincs-maint -- ln -T -- "$restore_db"');
+    expect(install).toContain('chmod 0660 "$restore_db"');
     expect(install).toContain('grep -Fvx "$VERSION"');
     // Audit hardening: backups conditional write-once, merge-train prefix deny, control-plane alert rules, and KMS state alias.
     expect(web).toMatch(/Sid\s*=\s*"SnapshotsMustBeConditional"[\s\S]*?"s3:if-none-match"\s*=\s*"\*"/);

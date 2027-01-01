@@ -25,8 +25,8 @@ export interface MirrorWebhookPorts {
   secrets: SecretStore;
   queue: Queue;
   table?: {
+    get(table: string, key: Item): Promise<Item | undefined>;
     put(table: string, item: Item, cond?: Condition): Promise<boolean>;
-    delete?(table: string, key: Item): Promise<void>;
   };
   now?: () => Date;
   logger?: Logger;
@@ -66,25 +66,19 @@ export function makeMirrorWebhookHandler(cfg: MirrorWebhookEnv, ports: MirrorWeb
         },
         ...(dedupTable && ports.table
           ? {
-              seenDelivery: async (hash: string) => {
-                const inserted = await ports.table!.put(
+              seenDelivery: async (hash: string) =>
+                Boolean(await ports.table!.get(dedupTable, { pk: `dedup#${hash}`, sk: "delivered-v2" })),
+              markDelivered: async (hash: string) => {
+                await ports.table!.put(
                   dedupTable,
                   {
                     pk: `dedup#${hash}`,
-                    sk: "v1",
+                    sk: "delivered-v2",
                     expires_at: Math.floor(now().getTime() / 1000) + DEDUP_TTL_SECONDS,
                   },
                   { notExists: ["pk"] },
                 );
-                return !inserted;
               },
-              ...(ports.table.delete
-                ? {
-                    unseeDelivery: async (hash: string) => {
-                      await ports.table!.delete!(dedupTable, { pk: `dedup#${hash}`, sk: "v1" });
-                    },
-                  }
-                : {}),
             }
           : {}),
         now,

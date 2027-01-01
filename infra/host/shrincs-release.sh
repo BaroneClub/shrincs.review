@@ -72,6 +72,7 @@ back() {
   [[ "$to" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [ -x "$PREFIX/releases/$to/host/install.sh" ] || die "release $to is not installed"
   [ "$to" != "$from" ] || die "release $to runs already"
   [ -x "$PREFIX/releases/$to/bin/shrincs-api" ] || die "release $to has no bin/shrincs-api"
+  [ -f "$PREFIX/releases/$to/host/workload-credentials.py" ] || die "this release predates the workload IAM split; use the offline rollback in the restore runbook"
   new=$(migrations "$from"); old=$(migrations "$to")
   if [ -n "$new" ] && [ -n "$old" ] && [ "$((10#$old))" -lt "$((10#$new))" ]; then
     say "WARNING: release $from knows $((10#$new)) database migrations, $to only $((10#$old)). The database stays as it is; migrations are written so that the release before can go on (ADR 5100)."

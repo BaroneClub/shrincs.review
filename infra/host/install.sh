@@ -47,14 +47,14 @@ while IFS= read -r line || [ -n "$line" ]; do
   CFG["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
 done < "$ENV_FILE"
 
-for k in API_PORT SITE_ORIGIN CONTENT_REPO PLATFORM_REPO AWS_REGION HTTPS_PROXY NO_PROXY BACKUP_BUCKET SITE_BUCKET SECRET_ARNS DB_PATH GITHUB_CLIENT_ID; do
+for k in API_PORT SITE_ORIGIN CONTENT_REPO PLATFORM_REPO AWS_REGION HTTPS_PROXY NO_PROXY BACKUP_BUCKET SITE_BUCKET SECRET_ARNS DB_PATH GITHUB_CLIENT_ID API_ROLE_ARN MAINTENANCE_ROLE_ARN LOGS_ROLE_ARN; do
   [ -n "${CFG[$k]:-}" ] || die "$ENV_FILE: $k is required"
 done
 for k in INTERNAL_HMAC_KEY INTERNAL_HMAC_KEY_LLM INTERNAL_HMAC_KEY_MIRROR ADDRESS_HASH_KEY BOT_REQUEST_KEY GITHUB_CLIENT_SECRET; do
   [ -z "${CFG[$k]:-}" ] || die "$ENV_FILE must not contain $k; secrets come from Secrets Manager via SECRET_ARNS"
 done
 [[ "${CFG[API_PORT]}" =~ ^[0-9]{2,5}$ ]] && [ "${CFG[API_PORT]}" -ge 1024 ] && [ "${CFG[API_PORT]}" -le 65535 ] || die "API_PORT must be 1024-65535"
-[[ "${CFG[DB_PATH]}" =~ ^$DATA_DIR/[A-Za-z0-9._-]+\.sqlite$ ]] || die "DB_PATH must be $DATA_DIR/<name>.sqlite"
+[[ "${CFG[DB_PATH]}" =~ ^$DATA_DIR/db/[A-Za-z0-9._-]+\.sqlite$ ]] || die "DB_PATH must be $DATA_DIR/db/<name>.sqlite"
 [[ "${CFG[AWS_REGION]}" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die "AWS_REGION looks wrong"
 for k in BACKUP_BUCKET SITE_BUCKET; do
   [[ "${CFG[$k]}" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || die "$k is not a valid bucket name"
@@ -68,6 +68,14 @@ fi
 [[ "${CFG[NO_PROXY]}" == *"s3.${CFG[AWS_REGION]}.amazonaws.com"* ]] || die "NO_PROXY must contain .s3.${CFG[AWS_REGION]}.amazonaws.com (gateway endpoint)"
 
 # ---- user and directories ------------------------------------------------------------------------------
+if [ -e "$DATA_DIR/${CFG[DB_PATH]##*/}" ]; then
+  die "legacy database present: complete the offline migration in infra/docs/runbooks/restore.md before installing"
+fi
+if ! getent group shrincs-db >/dev/null; then groupadd --system shrincs-db; fi
+if ! getent group shrincs-logs >/dev/null; then groupadd --system shrincs-logs; fi
+if ! getent passwd shrincs-maint >/dev/null; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin shrincs-maint
+fi
 if ! getent passwd "$SVC_USER" >/dev/null; then
   log "creating system user $SVC_USER"
   useradd --system --user-group --home-dir "$DATA_DIR" --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
@@ -75,17 +83,16 @@ fi
 # Require real directories: reject symlinks before creating or traversing them.
 if [ -L "$DATA_DIR" ]; then die "$DATA_DIR must not be a symlink"; fi
 if [ -e "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ]; then die "$DATA_DIR must be a directory"; fi
-if [ ! -e "$DATA_DIR" ]; then
-  install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR"
-fi
-# Create subdirectories inside $DATA_DIR unprivileged as $SVC_USER so root never follows or chowns
-# a symlink planted inside $SVC_USER-writable $DATA_DIR.
-for d in "$DATA_DIR/export" "$DATA_DIR/tmp"; do
-  if [ -L "$d" ]; then die "$d must not be a symlink"; fi
-  if [ -e "$d" ] && [ ! -d "$d" ]; then die "$d must be a directory"; fi
-  runuser -u "$SVC_USER" -g "$SVC_USER" -- mkdir -p -m 0750 "$d"
+# This directory and its parent are root-owned. Only the SQLite subdirectory is shared writable.
+install -d -o root -g root -m 0755 "$DATA_DIR"
+for d in "$DATA_DIR/db" "$DATA_DIR/content"; do
+  [ ! -L "$d" ] || die "$d must not be a symlink"
 done
-install -d -o root -g "$SVC_USER" -m 0750 "$(dirname "$ENV_FILE")"
+install -d -o root -g shrincs-db -m 2770 "$DATA_DIR/db"
+install -d -o "$SVC_USER" -g shrincs-db -m 2750 "$DATA_DIR/content"
+usermod -a -G shrincs-db "$SVC_USER"
+usermod -a -G shrincs-db shrincs-maint
+install -d -o root -g root -m 0751 "$(dirname "$ENV_FILE")"
 chown root:"$SVC_USER" "$ENV_FILE"
 chmod 0640 "$ENV_FILE"
 install -d -o root -g root -m 0755 "$PREFIX" "$PREFIX/releases"
@@ -118,31 +125,65 @@ fi
 LS_CONF="$(dirname "$ENV_FILE")/litestream.yml"
 sed -e "s|@DB_PATH@|${CFG[DB_PATH]}|" -e "s|@BACKUP_BUCKET@|${CFG[BACKUP_BUCKET]}|" -e "s|@AWS_REGION@|${CFG[AWS_REGION]}|" \
   "$DEST/host/litestream.yml.tmpl" > "$LS_CONF.tmp"
-chown root:"$SVC_USER" "$LS_CONF.tmp"
+chown root:shrincs-maint "$LS_CONF.tmp"
 chmod 0640 "$LS_CONF.tmp"
 mv -f "$LS_CONF.tmp" "$LS_CONF"
+
+# Install the guard and obtain both workload sessions before the first unprivileged replica read.
+SBIN_DIR="${SHRINCS_SBIN_DIR:-/usr/local/sbin}"
+install -o root -g root -m 0644 "$DEST/host/maintenance.awsconfig" "$(dirname "$ENV_FILE")/maintenance.awsconfig"
+install -o root -g root -m 0644 "$DEST/host/workload-credentials.py" "$SBIN_DIR/shrincs-workload-credentials.py"
+for u in shrincs-metadata-guard.service shrincs-workload-credentials.service shrincs-workload-credentials.timer; do
+  install -o root -g root -m 0644 "$DEST/host/systemd/$u" "$UNIT_DIR/$u"
+done
+if [ "${SHRINCS_SKIP_SYSTEMCTL:-0}" != 1 ]; then
+  systemctl daemon-reload
+  systemctl enable --now shrincs-metadata-guard.service shrincs-workload-credentials.timer
+  creds_ok=0
+  for attempt in 1 2 3 4 5 6; do
+    if systemctl start shrincs-workload-credentials.service; then creds_ok=1; break; fi
+    log "workload credentials attempt $attempt/6 failed; retrying in 5s"
+    sleep 5
+  done
+  [ "$creds_ok" = 1 ] || die "shrincs-workload-credentials.service failed after 6 attempts"
+fi
 
 # ---- first boot of a replaced host: restore SQLite from the Litestream replica -------------------------
 # A new instance (launch-time replacement, rebuild after loss) starts with an empty data dir. If a replica exists,
 # restore it before the API starts, so the API never creates a fresh database over existing history.
-# UNVERIFIED: flag names follow Litestream 0.3 (`restore -if-db-not-exists -if-replica-exists`).
 if [ -L "${CFG[DB_PATH]}" ]; then die "${CFG[DB_PATH]} must not be a symlink"; fi
+if [ ! -e "${CFG[DB_PATH]}" ]; then
+  for suffix in -wal -shm -journal; do
+    sidecar="${CFG[DB_PATH]}$suffix"
+    [ ! -e "$sidecar" ] && [ ! -L "$sidecar" ] || die "orphaned SQLite sidecar at $sidecar; recover offline"
+  done
+fi
 if [ ! -e "${CFG[DB_PATH]}" ] && [ "${SHRINCS_SKIP_RESTORE:-0}" != 1 ]; then
   log "no database at ${CFG[DB_PATH]}; restoring from s3://${CFG[BACKUP_BUCKET]}/backups/web-wal if a replica exists"
+  # Stage beside the destination. A failed restore or auth reset never publishes a partly recovered DB.
+  restore_dir="$(runuser -u shrincs-maint -- mktemp -d "$DATA_DIR/db/restore.XXXXXXXX")"
+  restore_db="$restore_dir/api.sqlite"
+  trap 'runuser -u shrincs-maint -- rm -rf -- "$restore_dir"' EXIT
   # S3 direct via the gateway endpoint: no proxy variables, regional endpoint, NO_PROXY from api.env.
-  # Run unprivileged under $SVC_USER so restore never executes as root (SEC-26).
-  runuser -u "$SVC_USER" -g "$SVC_USER" -- env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
+  # Run as the maintenance identity so restore never executes as root (SEC-26).
+  runuser -u shrincs-maint -- env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
     AWS_REGION="${CFG[AWS_REGION]}" AWS_S3_US_EAST_1_REGIONAL_ENDPOINT=regional NO_PROXY="${CFG[NO_PROXY]}" no_proxy="${CFG[NO_PROXY]}" \
-    "$DEST/bin/litestream" restore -config "$LS_CONF" -if-db-not-exists -if-replica-exists "${CFG[DB_PATH]}" \
+    AWS_CONFIG_FILE="$(dirname "$ENV_FILE")/maintenance.awsconfig" AWS_SDK_LOAD_CONFIG=1 AWS_EC2_METADATA_DISABLED=true \
+    "$DEST/bin/litestream" restore -config "$LS_CONF" -o "$restore_db" -if-db-not-exists -if-replica-exists "${CFG[DB_PATH]}" \
     || die "litestream restore failed; refusing to start with an empty database (set SHRINCS_SKIP_RESTORE=1 only for a deliberate fresh start)"
-  if [ -L "${CFG[DB_PATH]}" ]; then die "${CFG[DB_PATH]} must not be a symlink"; fi
-  if [ -e "${CFG[DB_PATH]}" ]; then
-    chown -h "$SVC_USER":"$SVC_USER" "${CFG[DB_PATH]}"
-    chmod 0600 "${CFG[DB_PATH]}"
+  if [ -f "$restore_db" ]; then
+    runuser -u shrincs-maint -- "$DEST/bin/bun" "$DEST/app/hostctl.js" invalidate-restored-auth "$restore_db"
+    runuser -u shrincs-maint -- chmod 0660 "$restore_db"
+    runuser -u shrincs-maint -- ln -T -- "$restore_db" "${CFG[DB_PATH]}"
     log "restored ${CFG[DB_PATH]} from the replica"
   else
     log "no replica found: first deployment, the API creates a new database"
   fi
+fi
+
+# SQLite copies its database mode to WAL/SHM. Pre-create a fresh file without truncating a racing writer.
+if [ ! -e "${CFG[DB_PATH]}" ]; then
+  runuser -u "$SVC_USER" -g shrincs-db -- bash -c 'umask 0007; set -C; : > "$1"' _ "${CFG[DB_PATH]}"
 fi
 
 # ---- systemd units -------------------------------------------------------------------------------------

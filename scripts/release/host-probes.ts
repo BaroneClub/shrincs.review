@@ -29,6 +29,9 @@ test "$(readlink /proc/$pid/exe)" = "$(pwd -P)/bin/${api ? "shrincs-api" : "bun"
 `;
   if (api) return probe + `
 for unit in litestream shrincs-snapshot.timer shrincs-export.timer; do systemctl is-active --quiet "$unit"; done
+if grep -q '  host/workload-credentials.py$' SHA256SUMS; then
+  for unit in shrincs-metadata-guard shrincs-workload-credentials.timer; do systemctl is-active --quiet "$unit"; done
+fi
 if grep -q '  bin/litestream-writer$' SHA256SUMS; then
   writer=$(systemctl show -p MainPID --value litestream)
   cmp -s bin/litestream-writer "/proc/$writer/exe"

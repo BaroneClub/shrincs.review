@@ -23,6 +23,6 @@ PREFIX="${SHRINCS_PREFIX:-/opt/shrincs}"
 exec systemd-run --quiet --pipe --wait --collect \
   --uid=shrincs --gid=shrincs \
   -p EnvironmentFile=/etc/shrincs/api.env \
-  -E CONTENT_ROOT="$PREFIX/current/content" -E DB_PATH=/var/lib/shrincs/api.sqlite \
+  -E CONTENT_ROOT="$PREFIX/current/content" -E DB_PATH=/var/lib/shrincs/db/api.sqlite \
   -p WorkingDirectory=/var/lib/shrincs \
   "$PREFIX/current/bin/shrincs-api" ctl "$@"

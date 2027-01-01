@@ -22,6 +22,7 @@ pub struct Keys {
 
 pub enum KeySource {
     Fixed(Arc<Keys>),
+    WorkloadFile(std::path::PathBuf),
     /// The role of the instance, kept until five minutes before it expires.
     Instance { metadata: Base, cached: Mutex<Option<(Arc<Keys>, Ms)>> },
 }
@@ -32,7 +33,17 @@ pub fn system_now() -> Ms {
 
 impl KeySource {
     async fn get(&self, http: &Http) -> Result<Arc<Keys>, ()> {
-        let (metadata, cached) = match self { KeySource::Fixed(k) => return Ok(k.clone()), KeySource::Instance { metadata, cached } => (metadata, cached) };
+        let (metadata, cached) = match self {
+            KeySource::Fixed(k) => return Ok(k.clone()),
+            KeySource::WorkloadFile(path) => {
+                let body = tokio::fs::read(path).await.map_err(drop)?;
+                let c: Value = serde_json::from_slice(&body).map_err(drop)?;
+                let field = |k: &str| c[k].as_str().filter(|v| !v.is_empty()).ok_or(());
+                if js::parse_date(field("Expiration")?).ok_or(())? <= system_now() { return Err(()); }
+                return Ok(Arc::new(Keys { id: field("AccessKeyId")?.into(), secret: field("SecretAccessKey")?.into(), session: Some(field("SessionToken")?.into()) }));
+            }
+            KeySource::Instance { metadata, cached } => (metadata, cached),
+        };
         if let Some((keys, until)) = &*cached.lock() && system_now() < *until {
             return Ok(keys.clone());
         }

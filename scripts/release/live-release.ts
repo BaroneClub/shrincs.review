@@ -176,7 +176,7 @@ export async function connectReleaseAWS(profile: string, account: string, role: 
       : "0";
     requireRelease(/^\d+$/.test(rounds), "Unknown backup readiness result");
     const generation = await remote(instance,
-      "systemctl is-active --quiet litestream\ncat /var/lib/shrincs/.api.sqlite-litestream/generation");
+      "systemctl is-active --quiet litestream\ndb=$(sed -n 's/^DB_PATH=//p' /etc/shrincs/api.env)\ncat \"$(dirname \"$db\")/.$(basename \"$db\")-litestream/generation\"");
     await verifyReplication(bucket, generation, list);
     await verifySnapshot(bucket, list, key => s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }), options));
   }
