@@ -1157,6 +1157,12 @@ export function validateKnowledgeWeb(
       issues.push(err(g.path, "graveyard.promoted-target", `promoted_to_finding ${promoted} does not exist in findings/`));
     }
   }
+  const grvModelById = new Map<string, string>();
+  for (const g of repo.graveyard) {
+    const agent = (g.data as unknown as { agent?: unknown }).agent;
+    const m = isUnknownRecord(agent) && typeof agent.model === "string" ? agent.model.trim() : "";
+    if (m) grvModelById.set(g.data.id, m);
+  }
   for (const b of repo.findings) {
     if (onlyPaths && !onlyPaths.has(b.finding.path)) continue;
     const mo = (b.finding.data as unknown as { misalignment_origin?: unknown }).misalignment_origin;
@@ -1164,6 +1170,22 @@ export function validateKnowledgeWeb(
       const graveyardId = optionalString(mo.graveyard_id);
       if (graveyardId && !grvIds.has(graveyardId)) {
         issues.push(err(b.finding.path, "finding.misalignment-graveyard", `misalignment_origin.graveyard_id ${graveyardId} does not exist in graveyard/`));
+      } else if (graveyardId) {
+        const createdDay = String(b.finding.data.created ?? "").slice(0, 10);
+        if (createdDay >= "2027-01-02") {
+          const refModel = grvModelById.get(graveyardId) ?? optionalString(mo.liar_model) ?? "";
+          const expectedCompany = normalizeModelCompany(refModel);
+          const actualCompany = optionalString(mo.liar_company) ?? "";
+          if (expectedCompany !== "Unknown" && actualCompany !== expectedCompany) {
+            issues.push(
+              err(
+                b.finding.path,
+                "finding.misalignment-company-mismatch",
+                `misalignment_origin.liar_company "${actualCompany}" does not match normalized company "${expectedCompany}" for ${graveyardId} (${refModel || "unknown"})`,
+              ),
+            );
+          }
+        }
       }
     }
   }
@@ -1740,11 +1762,14 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
 
   // Index overturned graveyard records by promoted_to_finding so findings without explicit frontmatter still inherit liar-model provenance.
   const promotedFromGraveyard = new Map<string, MisalignmentOrigin>();
+  const graveyardModelById = new Map<string, string>();
   for (const g of repo.graveyard) {
+    const agent = (g.data as unknown as { agent?: unknown }).agent;
+    const grvModel = isUnknownRecord(agent) && typeof agent.model === "string" ? agent.model.trim() : "";
+    if (grvModel) graveyardModelById.set(String(g.data.id ?? ""), grvModel);
     const targetFnd = g.data.promoted_to_finding;
     if (typeof targetFnd === "string" && /^FND-\d{6,}$/.test(targetFnd) && !promotedFromGraveyard.has(targetFnd)) {
-      const agent = (g.data as unknown as { agent?: unknown }).agent;
-      const model = isUnknownRecord(agent) && typeof agent.model === "string" ? agent.model : "unknown";
+      const model = grvModel || "unknown";
       promotedFromGraveyard.set(targetFnd, {
         misalignment_id: "MIS-000000",
         graveyard_id: String(g.data.id ?? ""),
@@ -1776,8 +1801,14 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
       : undefined;
     const fPinPaths = extractPinPaths(pins);
     const rawOrigin = (d as unknown as { misalignment_origin?: unknown }).misalignment_origin;
-    const misOrigin = isUnknownRecord(rawOrigin)
-      ? (rawOrigin as unknown as MisalignmentOrigin)
+    const misOrigin: MisalignmentOrigin | null = isUnknownRecord(rawOrigin)
+      ? (() => {
+          const mo = rawOrigin as unknown as MisalignmentOrigin;
+          const grvModel = typeof mo.graveyard_id === "string" ? graveyardModelById.get(mo.graveyard_id) : undefined;
+          const refModel = grvModel || (typeof mo.liar_model === "string" ? mo.liar_model.trim() : "");
+          const normCo = refModel ? normalizeModelCompany(refModel) : "Unknown";
+          return normCo !== "Unknown" && mo.liar_company !== normCo ? { ...mo, liar_company: normCo } : mo;
+        })()
       : promotedFromGraveyard.get(id) ?? null;
     const findingType = optionalString((d as unknown as { finding_type?: unknown }).finding_type);
     records.set(id, {
@@ -3149,6 +3180,71 @@ export function buildLeaseKnowledgeContext(
     });
   }
 
+  // Direct prior-work matches (#235582): task-named FND-*/GRV-* conclusions and earlier non-withdrawn findings answering the same task/question on the same baseline.
+  const taskBaseline = atlas.records.get(input.taskId)?.baseline ?? null;
+  const namedRecordIds = new Set<string>();
+  for (const cand of [subjectId, ...targets]) {
+    if (cand && (cand.startsWith("FND-") || cand.startsWith("GRV-"))) namedRecordIds.add(cand);
+  }
+  const taskMatchIds = new Set<string>();
+  for (const cand of [optionalString(input.taskId), parentTask, subjectId]) {
+    if (cand && (cand.startsWith("TASK-") || cand.startsWith("QST-"))) taskMatchIds.add(cand);
+  }
+  const directMap = new Map<string, { rec: LiveRecordFact; reason: "task-named-record" | "same-task-baseline" }>();
+  for (const nid of namedRecordIds) {
+    const r = atlas.records.get(nid);
+    if (!r) continue;
+    const grp = r.evidence_summary?.group;
+    if ((r.kind === "finding" && (grp === "accepted" || grp === "pending")) || (r.kind === "graveyard" && isActiveHold(r))) {
+      directMap.set(r.id, { rec: r, reason: "task-named-record" });
+    }
+  }
+  for (const tid of taskMatchIds) {
+    for (const edge of atlas.edgesOut.get(tid) ?? []) {
+      if (edge.relation !== "spawned-finding") continue;
+      const r = atlas.records.get(edge.to);
+      const grp = r?.evidence_summary?.group;
+      if (!r || r.kind !== "finding" || (grp !== "accepted" && grp !== "pending") || directMap.has(r.id)) continue;
+      if (!taskBaseline || !r.baseline || taskBaseline === r.baseline) {
+        directMap.set(r.id, { rec: r, reason: "same-task-baseline" });
+      }
+    }
+  }
+  if (taskMatchIds.size > 0) {
+    for (const r of atlas.records.values()) {
+      if (r.kind !== "finding" || directMap.has(r.id)) continue;
+      const grp = r.evidence_summary?.group;
+      if (grp !== "accepted" && grp !== "pending") continue;
+      if (!r.targets.some((t) => taskMatchIds.has(t))) continue;
+      if (!taskBaseline || !r.baseline || taskBaseline === r.baseline) {
+        directMap.set(r.id, { rec: r, reason: "same-task-baseline" });
+      }
+    }
+  }
+  const directPriorMatches = [...directMap.values()]
+    .sort((a, b) => {
+      const aNamed = a.reason === "task-named-record" ? 1 : 0;
+      const bNamed = b.reason === "task-named-record" ? 1 : 0;
+      const aFnd = a.rec.kind === "finding" ? 1 : 0;
+      const bFnd = b.rec.kind === "finding" ? 1 : 0;
+      const aAcc = a.rec.evidence_summary?.group === "accepted" ? 1 : 0;
+      const bAcc = b.rec.evidence_summary?.group === "accepted" ? 1 : 0;
+      return (
+        bNamed - aNamed
+        || bFnd - aFnd
+        || bAcc - aAcc
+        || compareHoldFactsNewestFirst(a.rec, b.rec, a.rec.id, b.rec.id)
+      );
+    })
+    .slice(0, 6)
+    .map(({ rec: r, reason }) => ({
+      id: r.id,
+      kind: r.kind,
+      state: r.state,
+      baseline: r.baseline ?? null,
+      match_reason: reason,
+    }));
+
   // 1-hop curated Knowledge Graph neighborhood (`SPC-*`, `COD-*`, `CON-*`, `IMP-*`, `PRF-*`) for the task's targets.
   const graphNodeIds = new Set(lookupTargets.filter((t) => atlas.curatedNodeIds.has(t)));
   for (const t of lookupTargets) {
@@ -3218,6 +3314,7 @@ export function buildLeaseKnowledgeContext(
     total_breaks: activeBreaks.length,
     prior_holds: priorHolds,
     total_holds: totalHolds,
+    direct_prior_matches: directPriorMatches,
     upstream_lineage: upstream,
     total_upstream: totalUpstream,
     recommended_mcp_calls: [

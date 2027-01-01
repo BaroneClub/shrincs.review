@@ -3,7 +3,7 @@
 use crate::{
     app::{CACHE_MS, Lane, Route, cached, plain, public_read}, context::Ctx, http_boundary::{Reply, TaskRequest}, js,
     implementers::{EntryFilter, all_entries, context_index as context_ids, paginate_watch_items, parse_scope, parse_watch_filter, read_index, snapshot_section, subject_view, watch_items, watch_json_items, watch_rss},
-    questions::{how_to_ask, question_view_by_id, question_views_page_filtered, queue_view}, snapshot::follow_up_items_page, util::{Object, Res},
+    questions::{how_to_ask, question_view_by_id, question_views_page_filtered, queue_view}, snapshot::follow_up_items_page_filtered, util::{Object, Res},
 };
 use parking_lot::Mutex;
 use regex::Regex;
@@ -120,20 +120,33 @@ fn refused(reason: &str) -> Res<Reply> {
     Ok(Reply::json(400, &json!({ "error": "invalid-input", "reason": reason })))
 }
 
+/// Optional `id` filter (`LEAD-...`) for GET /api/v1/follow-ups (#272325); absent or empty keeps the full list.
+fn follow_up_id_filter(c: &TaskRequest) -> Result<Option<&str>, String> {
+    let Some(id) = c.query("id").filter(|id| !id.is_empty()) else { return Ok(None) };
+    let rest = id.strip_prefix("LEAD-").unwrap_or("");
+    let ok = !rest.is_empty() && id.len() <= 126 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok { Ok(Some(id)) } else { Err("id: a follow-up ID (LEAD-...)".into()) }
+}
+
 fn follow_ups(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
-    let (page, target) = match follow_up_page(c).and_then(|page| Ok((page, target_filter(c)?))) {
+    let (page, target, id_filter) = match follow_up_page(c)
+        .and_then(|page| Ok((page, target_filter(c)?, follow_up_id_filter(c)?)))
+    {
         Ok(v) => v,
         Err(reason) => return refused(&reason),
     };
     let (offset, limit) = page.unwrap_or((0, FOLLOW_UPS_PAGE_DEFAULT));
     let total = ctx.repo.as_deref().map_or(0, |repo| {
         let all = crate::snapshot::follow_ups(repo);
-        match target {
-            Some(t) => all.0.iter().filter(|l| l.source == t || l.targets.iter().any(|x| x == t)).count(),
-            None => all.0.len(),
-        }
+        all.0
+            .iter()
+            .filter(|l| {
+                id_filter.is_none_or(|want| l.id == want)
+                    && target.is_none_or(|t| l.source == t || l.targets.iter().any(|x| x == t))
+            })
+            .count()
     });
-    let follow_ups = follow_up_items_page(ctx, offset, limit, target);
+    let follow_ups = follow_up_items_page_filtered(ctx, offset, limit, target, id_filter);
     let next = offset.saturating_add(follow_ups.len());
     let next_offset = (next < total).then_some(next);
     let proposals = all_entries(ctx, EntryFilter::Kind("focus"))?.into_iter().map(|e| {

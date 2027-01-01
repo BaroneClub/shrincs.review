@@ -25,7 +25,7 @@ import { parse as parseYaml } from "yaml";
 import type { SnapshotLedgerEntry } from "../../checker/src/snapshot.ts";
 import { parsePointer } from "../../infra/lambdas/site-deployer/handler.ts";
 import { readTarGzEntry } from "../../infra/lambdas/site-deployer/untar.ts";
-import { buildEffectiveAtBySeq, isInPrizeWindow } from "../../site/src/lib/leaderboard-telemetry.ts";
+import { buildEffectiveAtBySeq, isInPrizeWindow, isPrizeEligibleLedgerEntry } from "../../site/src/lib/leaderboard-telemetry.ts";
 import {
   LOTTERY_DRAW_ORDER,
   LOTTERY_DRAW_SCHEMA,
@@ -165,6 +165,7 @@ export function computeCycleEntrantsFromSnapshot(
     if (!isRanked(e.person)) continue;
     const at = effectiveAtBySeq.get(e.seq) ?? Date.parse(e.at);
     if (!Number.isFinite(at) || !isInPrizeWindow(at, startMs, endMs)) continue;
+    if (!isPrizeEligibleLedgerEntry(e, ledgerBySeq, at)) continue;
     byPerson.set(e.person, (byPerson.get(e.person) ?? 0) + e.centipoints);
   }
 

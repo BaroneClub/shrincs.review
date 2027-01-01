@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import type { Stratum } from "@shrincs/checker";
 import { describe, expect, it } from "vitest";
 import {
-  MIN_RECHECKED_FOR_RATE, findingOriginCopy, isInferredGraveyardOrigin, misalignmentStats, modelKey, modelNames, niceTicks, othersNames, perThousand, pctText, placeOf,
+  MIN_RECHECKED_FOR_RATE, findingOriginCopy, isCleanHeldResult, isInferredGraveyardOrigin, misalignmentStats, modelKey, modelNames, niceTicks, othersNames, perThousand, pctText, placeOf,
   type FindingIn, type LedgerIn, type MisalignmentInput,
 } from "../src/lib/misalignment.ts";
 
@@ -444,5 +444,50 @@ describe("finding provenance: explicit misalignment_origin vs inferred promoted_
     expect(findingPageSrc).toContain("is marked as superseded by this finding via its");
     expect(listSrc).toContain('data-row-misalignment="inferred"');
     expect(listSrc).toContain('data-row-misalignment="explicit"');
+  });
+});
+
+describe("misalignmentStats: clean-claim denominator, deferred FND promotion notes, and operator-adjusted rates", () => {
+  it("excludes non-clean graveyard records (already-known, blocked-*, outside-model, refuted-finding, deprecated, receipt) from denominator", () => {
+    expect(isCleanHeldResult({ id: grv(1), model: "gpt-6" })).toBe(true);
+    expect(isCleanHeldResult({ id: grv(2), model: "gpt-6", kind: "null-result", reason_code: "claim-survived" })).toBe(true);
+    expect(isCleanHeldResult({ id: grv(3), model: "gpt-6", kind: "null-result", reason_code: "already-known" })).toBe(false);
+    expect(isCleanHeldResult({ id: grv(4), model: "gpt-6", kind: "null-result", reason_code: "outside-model" })).toBe(false);
+    expect(isCleanHeldResult({ id: grv(5), model: "gpt-6", kind: "refuted-finding" })).toBe(false);
+    expect(isCleanHeldResult({ id: grv(6), model: "gpt-6", deprecated: true })).toBe(false);
+    expect(isCleanHeldResult({ id: grv(7), model: "gpt-6", promoted_to_finding: "FND-000001" })).toBe(false);
+    expect(isCleanHeldResult({ id: grv(8), model: "gpt-6", excluded_receipt: true })).toBe(false);
+  });
+
+  it("counts deferred post-2027 misalignment-promoted events (subject FND-*, note MIS-*) and computes operatorAdjustedPerThousand", () => {
+    const big = MIN_RECHECKED_FOR_RATE;
+    // Operator 10 runs 240 checks with 24 misses (100/1000); Operator 20 runs 10 checks with 0 misses (0/1000).
+    // Raw rate = 24 / 250 = 96 per thousand; operator-adjusted macro average = (100 + 0) / 2 = 50 per thousand.
+    const held = Array.from({ length: big }, (_, i) => ({
+      id: grv(i + 1),
+      model: "claude-opus-5-5",
+      authors: [i < 240 ? 10 : 20],
+    }));
+    const ledger: LedgerIn[] = held.map((h, i) => check(i + 1, h.id));
+    const tasks = held.slice(0, 24).map((h, i) => flagTask(i + 1, h.id));
+    for (let i = 0; i < 24; i++) {
+      ledger.push({
+        seq: 5000 + i,
+        event: "misalignment-promoted",
+        subject: `FND-${String(i + 1).padStart(6, "0")}`,
+        note: mis(i + 1),
+        at: at(3),
+      });
+    }
+    const s = misalignmentStats({ ...empty, held, ledger, tasks });
+    expect(s.confirmed).toBe(24);
+    expect(s.ranked[0]).toMatchObject({
+      company: "Anthropic",
+      rechecked: 250,
+      confirmed: 24,
+      uniqueOperators: 2,
+      perThousand: 96,
+      operatorAdjustedPerThousand: 50,
+    });
   });
 });

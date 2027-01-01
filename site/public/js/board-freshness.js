@@ -182,7 +182,8 @@
 
   const validWorkSplit = (s) =>
     isObj(s) &&
-    [s.total_cp, s.findings_cp, s.reviews_cp, s.nulls_cp, s.other_cp, s.substantive_cp].every(validInt);
+    [s.total_cp, s.findings_cp, s.reviews_cp, s.nulls_cp, s.other_cp, s.substantive_cp].every(validInt) &&
+    (s.mission_cp === undefined || validInt(s.mission_cp));
 
   const validConfirmed = (c) =>
     isObj(c) &&
@@ -304,13 +305,15 @@
     const posF = Math.max(0, s.findings_cp);
     const posR = Math.max(0, s.reviews_cp);
     const posO = Math.max(0, s.other_cp);
+    const posM = Math.max(0, s.mission_cp ?? 0);
     const posN = Math.max(0, s.nulls_cp);
-    const sum = posF + posR + posO + posN;
+    const sum = posF + posR + posO + posM + posN;
     if (sum <= 0) return null;
     const raw = [
       { key: "findings", cp: posF, label: `Findings +${formatPoints(posF)}` },
       { key: "reviews", cp: posR, label: `Reviews & fact-checks +${formatPoints(posR)}` },
       { key: "other", cp: posO, label: `Proofs, vectors, knowledge & breadth +${formatPoints(posO)}` },
+      { key: "nulls", cp: posM, label: `Mission & cross-checks +${formatPoints(posM)}` },
       { key: "nulls", cp: posN, label: `Null results +${formatPoints(posN)}` },
     ].filter((seg) => seg.cp > 0);
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -662,7 +665,7 @@
           const nums = el(
             "span",
             "lb-split-nums mono",
-            `F ${fmtShort(r.split.findings_cp)} · R ${fmtShort(r.split.reviews_cp)} · N ${fmtShort(r.split.nulls_cp)}${r.split.other_cp !== 0 ? ` · O ${fmtShort(r.split.other_cp)}` : ""}`,
+            `F ${fmtShort(r.split.findings_cp)} · R ${fmtShort(r.split.reviews_cp)} · N ${fmtShort(r.split.nulls_cp)}${(r.split.mission_cp ?? 0) !== 0 ? ` · M ${fmtShort(r.split.mission_cp)}` : ""}${r.split.other_cp !== 0 ? ` · O ${fmtShort(r.split.other_cp)}` : ""}`,
           );
           if (svg) splitCell.replaceChildren(svg, nums);
           else splitCell.replaceChildren(nums);

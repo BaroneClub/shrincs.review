@@ -27,7 +27,10 @@ use crate::{
         policy::Policy,
     },
     context::Ctx, db::Args,
-    graveyard_mission::{excluded_misalignment_receipt_graveyard_ids, misalignment_finding_origin_credit, misalignment_origin_bonus_drafts},
+    graveyard_mission::{
+        excluded_misalignment_receipt_graveyard_ids, misalignment_deferred_promoted_drafts,
+        misalignment_finding_origin_credit, misalignment_origin_bonus_drafts,
+    },
     implementers::QUESTION_SUFFIX, js, linked_accounts::linked_accounts,
     ops::{LedgerInput, post_ledger}, tasks::{derive_ctx_without_designations, memoized_reads}, util::{Error, Res, numbers, parse_json},
 };
@@ -190,6 +193,7 @@ pub fn standing_keys(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<HashSet<String>>
         o.shift_remove("null_result_prose_daily_cap");
         o.shift_remove("null_result_verified_multiplier");
         o.shift_remove("breadth_bonus");
+        o.shift_remove("misalignment_origin_guardrail_only_since");
     }
     if let Some(mut b) = breadth {
         b["include_graph_nodes"] = true.into();
@@ -336,6 +340,7 @@ fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<(Ve
     out.extend(follow_up_credit(ctx, &repo.findings, &outcomes, pp)?);
     out.extend(misalignment_origin_bonus_drafts(ctx, repo, pp)?);
     out.extend(misalignment_finding_origin_credit(ctx, repo, &outcomes, pp)?);
+    out.extend(misalignment_deferred_promoted_drafts(ctx, repo, &outcomes, pp)?);
     out.extend(object_points_with_task_kinds(
         repo,
         &dctx,
@@ -1036,7 +1041,7 @@ fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
     for (review, person) in ctx.db.all::<(String, i64)>("SELECT review, person FROM human_confirmations ORDER BY review", [])? {
         hstr(&mut h, &review); hi(&mut h, person);
     }
-    for (scope, value) in ctx.db.all::<(String, String)>("SELECT scope, value FROM controls WHERE scope LIKE 'cluster:%' ORDER BY scope", [])? {
+    for (scope, value) in ctx.db.all::<(String, String)>("SELECT scope, value FROM controls WHERE scope LIKE 'cluster:%' OR scope LIKE 'misalignment_decoy:%' ORDER BY scope", [])? {
         hstr(&mut h, &scope); hstr(&mut h, &value);
     }
     for (reviewer, author) in ctx.db.all::<(i64, i64)>("SELECT DISTINCT reviewer, author FROM review_history WHERE violation = 1 ORDER BY reviewer, author", [])? {

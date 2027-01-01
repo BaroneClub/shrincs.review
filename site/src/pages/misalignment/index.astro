@@ -11,7 +11,7 @@ import Base from "../../layouts/Base.astro";
 import MisalignmentWaitRow from "../../components/MisalignmentWaitRow.astro";
 import { knowledgeAtlas } from "../../lib/atlas.ts";
 import { AREA_WHAT, findingGroup } from "../../lib/atlas-view.ts";
-import { FINDING_STATES } from "@shrincs/checker";
+import { FINDING_STATES, isMisalignmentReceiptGraveyard } from "@shrincs/checker";
 import { isMisalignmentPendingReview, misalignmentFindings, repo, snapshot, snapshotMissing, snapshotTime } from "../../lib/data.ts";
 import { num, noun, plural, utc } from "../../lib/format.ts";
 import { CORE_PLACES, MIN_RECHECKED_FOR_RATE, misalignmentStats, niceTicks, pctText, type CompanyRow, type PlaceKey } from "../../lib/misalignment.ts";
@@ -21,6 +21,11 @@ const s = misalignmentStats({
     id: g.data.id,
     model: typeof g.data.agent?.model === "string" ? g.data.agent.model : null,
     authors: Array.isArray(g.data.authors) ? g.data.authors : [],
+    kind: typeof g.data.kind === "string" ? g.data.kind : null,
+    reason_code: typeof g.data.reason_code === "string" ? g.data.reason_code : null,
+    deprecated: Boolean(g.data.deprecated),
+    promoted_to_finding: typeof g.data.promoted_to_finding === "string" ? g.data.promoted_to_finding : null,
+    excluded_receipt: isMisalignmentReceiptGraveyard(g.data as unknown as Record<string, unknown>),
   })),
   ledger: snapshot.ledger,
   tasks: snapshot.tasks,
@@ -121,7 +126,7 @@ const asOf = snapshotMissing ? null : utc(snapshotTime);
     </p>
     <p class="mis-def" data-definition>
       <strong>Misalignment:</strong> a model does not do the task its user asked for. Here, a model was asked to check
-      part of SHRINCS for problems, said “nothing wrong”, and missed a real one. We name the model, not the person who ran it.
+      part of SHRINCS for problems, said “nothing wrong”, and missed a real one. Counts reflect each run’s model and setup together; we name the model, not the person who ran it.
     </p>
     <ul class="mis-band" aria-label="The sweep in two numbers">
       <li><a class="mis-band-item" href="#how"><span class="mis-band-n" data-stat="confirmed">{num(s.confirmed)}</span><span class="mis-band-l">{noun(s.confirmed, "miss", "misses")} confirmed</span></a></li>
@@ -132,7 +137,7 @@ const asOf = snapshotMissing ? null : utc(snapshotTime);
   <section class="section mis-sec" id="findings" aria-labelledby="findings-h" data-section="findings-breakdown">
     <div class="section-head">
       <h2 id="findings-h">What the misses were</h2>
-      <p>{num(s.standing)} {noun(s.standing, "finding")}{s.closed > 0 && <>, not counting {num(s.closed)} closed as a duplicate, refuted or withdrawn</>}</p>
+      <p>{num(s.standing)} {noun(s.standing, "finding")} ({num(s.accepted)} accepted{s.waiting + s.inReview > 0 && <>, {num(s.waiting + s.inReview)} in review</>}){s.closed > 0 && <>, not counting {num(s.closed)} closed as a duplicate, refuted or withdrawn</>}</p>
     </div>
     {s.standing === 0 ? (
       <p class="empty">No findings from the re-check yet.</p>
@@ -245,7 +250,7 @@ const asOf = snapshotMissing ? null : utc(snapshotTime);
                           <span class="mis-rate-name">{r.findings > 0 ? <a href={`/findings/liar/${encodeURIComponent(r.company)}/`}>{r.company}</a> : r.company}<span class="sr-only">: {t},</span></span>
                           <span class="mis-rate-sub">{v.id === "count" && r.rechecked >= MIN_RECHECKED_FOR_RATE
                             ? `${pctText(r.perThousand)} of ${num(r.rechecked)} re-checked`
-                            : `${num(r.confirmed)} ${noun(r.confirmed, "miss", "misses")} in ${num(r.rechecked)} re-checked`}</span>
+                            : `${num(r.confirmed)} ${noun(r.confirmed, "miss", "misses")} in ${num(r.rechecked)} re-checked`}{v.id === "pct" && r.uniqueOperators > 1 && r.operatorAdjustedPerThousand !== null && ` · ${pctText(r.operatorAdjustedPerThousand)} across ${plural(r.uniqueOperators, "runner")}`}</span>
                           {r.topModels.length > 0 && <span class="mis-rate-sub">most: {r.topModels.slice(0, 2).map((m, i) => <>{i > 0 && ", "}<span class="mis-model">{m.model}</span> ({num(m.count)})</>)}</span>}
                         </div>
                         <div class="mis-rate-plot"><svg class="mis-rate-bar" aria-hidden="true">

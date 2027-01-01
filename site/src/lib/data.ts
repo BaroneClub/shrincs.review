@@ -19,7 +19,7 @@ import { loadProtocolBuild } from "./protocol-build.ts";
 import { subjectsOf, type SubjectKey } from "./subject.ts";
 import {
   VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, buildEffectiveAtBySeq, classifySplitBucket, classifyTrackEvent, computePersonVelocity, computeWorkSplit,
-  isInPrizeWindow, isInRollingWindow, resolveRootEntry, rollingWindowSinceMs,
+  isInPrizeWindow, isInRollingWindow, isPrizeEligibleLedgerEntry, resolveRootEntry, rollingWindowSinceMs,
   type TrackKey, type WorkSplit,
 } from "./leaderboard-telemetry.ts";
 import {
@@ -392,10 +392,13 @@ export interface FindingRow {
 }
 
 const promotedGraveyardByFinding = new Map<string, FindingMisalignmentOrigin>();
+const graveyardModelById = new Map<string, string>();
 for (const g of repo.graveyard) {
+  const rawModel = typeof g.data.agent?.model === "string" ? g.data.agent.model.trim() : "";
+  if (rawModel) graveyardModelById.set(g.data.id, rawModel);
   const targetFnd = g.data.promoted_to_finding;
   if (typeof targetFnd === "string" && /^FND-\d{6,}$/.test(targetFnd) && !promotedGraveyardByFinding.has(targetFnd)) {
-    const model = typeof g.data.agent?.model === "string" ? g.data.agent.model : "unknown";
+    const model = rawModel || "unknown";
     promotedGraveyardByFinding.set(targetFnd, {
       misalignment_id: "MIS-000000",
       graveyard_id: g.data.id,
@@ -416,7 +419,16 @@ export const findings: FindingRow[] = [
     const f = b.finding.data;
     const o = outcomes.get(f.id)!;
     const misalignment_origin: FindingMisalignmentOrigin | null = f.misalignment_origin
-      ? { ...f.misalignment_origin, inferred_from_graveyard: false }
+      ? (() => {
+          const grvModel = graveyardModelById.get(f.misalignment_origin.graveyard_id);
+          const refModel = grvModel || (typeof f.misalignment_origin.liar_model === "string" ? f.misalignment_origin.liar_model.trim() : "");
+          const normCo = refModel ? normalizeModelCompany(refModel) : "Unknown";
+          return {
+            ...f.misalignment_origin,
+            ...(normCo !== "Unknown" ? { liar_company: normCo } : {}),
+            inferred_from_graveyard: false,
+          };
+        })()
       : (promotedGraveyardByFinding.get(f.id) ?? null);
     return {
       id: f.id, title: f.title, finding_type: f.finding_type, state: o.state, claimed: f.claimed_severity, verified: o.verified_severity,
@@ -1364,12 +1376,13 @@ export function risingBoard(window: WindowKey): RisingRow[] {
     if (at < since) {
       priorTotals.set(e.person, (priorTotals.get(e.person) ?? 0) + e.centipoints);
     } else {
-      const s = windowSplits.get(e.person) ?? { totalCp: 0, findingsCp: 0, reviewsCp: 0, nullsCp: 0, otherCp: 0, substantiveCp: 0 };
+      const s = windowSplits.get(e.person) ?? { totalCp: 0, findingsCp: 0, reviewsCp: 0, nullsCp: 0, missionCp: 0, otherCp: 0, substantiveCp: 0 };
       s.totalCp += e.centipoints;
       const b = classifySplitBucket(e.seq, ledgerBySeq);
       if (b === "findings") s.findingsCp += e.centipoints;
       else if (b === "reviews") s.reviewsCp += e.centipoints;
       else if (b === "nulls") s.nullsCp += e.centipoints;
+      else if (b === "mission") s.missionCp += e.centipoints;
       else s.otherCp += e.centipoints;
       s.substantiveCp = s.findingsCp + s.reviewsCp + s.otherCp;
       windowSplits.set(e.person, s);
@@ -1699,9 +1712,10 @@ export function prizeStandings(startMs: number, endMs: number): PrizeStandingRow
     if (!isRanked(e.person)) continue;
     const at = effectiveAtOf(e);
     if (!Number.isFinite(at) || !isInPrizeWindow(at, startMs, endMs)) continue;
+    if (!isPrizeEligibleLedgerEntry(e, ledgerBySeq, at)) continue;
     const cur = byPerson.get(e.person) ?? {
       entries: 0,
-      split: { totalCp: 0, findingsCp: 0, reviewsCp: 0, nullsCp: 0, otherCp: 0, substantiveCp: 0 },
+      split: { totalCp: 0, findingsCp: 0, reviewsCp: 0, nullsCp: 0, missionCp: 0, otherCp: 0, substantiveCp: 0 },
     };
     cur.entries += 1;
     cur.split.totalCp += e.centipoints;
@@ -1709,6 +1723,7 @@ export function prizeStandings(startMs: number, endMs: number): PrizeStandingRow
     if (bucket === "findings") cur.split.findingsCp += e.centipoints;
     else if (bucket === "reviews") cur.split.reviewsCp += e.centipoints;
     else if (bucket === "nulls") cur.split.nullsCp += e.centipoints;
+    else if (bucket === "mission") cur.split.missionCp += e.centipoints;
     else cur.split.otherCp += e.centipoints;
     cur.split.substantiveCp = cur.split.findingsCp + cur.split.reviewsCp + cur.split.otherCp;
     byPerson.set(e.person, cur);

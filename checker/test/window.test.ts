@@ -10,7 +10,7 @@ describe("windowPolicy", () => {
   const policy = loadPolicy(ROOT);
 
   it("reads the shipped block (dispatch-19)", () => {
-    expect(policy.dispatch.version).toBe("dispatch-19");
+    expect(policy.dispatch.version).toBe("dispatch-20");
     expect(windowPolicy(policy)).toEqual({
       enabled: true, size: 1000, refill_below: 500, kinds: ["lead-research"], check_interval_seconds: 15,
       stratum_weights: { "core-protocol": 50, "core-consensus": 22, "core-node": 18, "auxiliary-apps": 10 },

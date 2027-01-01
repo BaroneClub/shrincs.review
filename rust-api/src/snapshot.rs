@@ -5,7 +5,8 @@ use crate::mirror_feedback::mirror_snapshot_data;
 use crate::{
     audit::{AuditRow, audit_tail, verify_chain}, autoreview::{all_designations, replay_auto_review},
     checker::{envelope::{envelope, new_boundary}, loader::read_content, follow_ups::{FollowUpLeads, follow_up_leads, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring_with, protocol_date}, model::{RecordFile, RepoContent}, text::neutralize},
-    context::Ctx, controls::{mode, pauses}, db::{Args, FromRow, bind, number}, graveyard_mission::{MISALIGNMENT_SUFFIX, replay_graveyard_mission_audit, restore_misalignment_task},
+    context::Ctx, controls::{mode, pauses}, db::{Args, FromRow, bind, number},
+    graveyard_mission::{MISALIGNMENT_SUFFIX, MISALIGNMENT_WRITEUP_SUFFIX, replay_graveyard_mission_audit, restore_misalignment_task},
     guardrail::guardrail_stats, implementers::{FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, SECOND_LOOK_SUFFIX, restore_ask_task, restore_focus_synthesis_task, restore_second_look, snapshot_section}, js, leases::{LeaseRow, lease_fields},
     ledger_reads::read_ledger_entries, people::{PersonRow, public_person}, questions::{QUEUE_OP, REVIEW_OP, question_views},
     replenish::{DIGEST_SUFFIX, SOURCING_CLOSE_REASONS, SOURCING_SUFFIX, restore_digest_task, restore_sourcing_task}, research::read_research_board, task_catalog::read_task_summaries,
@@ -320,18 +321,26 @@ pub fn follow_ups(repo: &RepoContent) -> Arc<FollowUpLeads> {
 
 /// The follow-ups enveloped, or only those that `target` carries or that aim at it. `boundary`: None draws one, when there is content.
 pub fn follow_up_items(ctx: &Ctx, boundary: Option<&str>, target: Option<&str>) -> Vec<Value> {
-    project_follow_ups(ctx, boundary, 0, usize::MAX, target)
+    project_follow_ups(ctx, boundary, 0, usize::MAX, target, None)
 }
 
 /// One opt-in page of derived follow-ups: envelopes are built for its rows only.
 pub fn follow_up_items_page(ctx: &Ctx, offset: usize, limit: usize, target: Option<&str>) -> Vec<Value> {
-    project_follow_ups(ctx, None, offset, limit, target)
+    project_follow_ups(ctx, None, offset, limit, target, None)
 }
 
-fn project_follow_ups(ctx: &Ctx, boundary: Option<&str>, offset: usize, limit: usize, target: Option<&str>) -> Vec<Value> {
+/// One opt-in page of derived follow-ups with optional `target` and exact `id` filters (#272325).
+pub fn follow_up_items_page_filtered(ctx: &Ctx, offset: usize, limit: usize, target: Option<&str>, id: Option<&str>) -> Vec<Value> {
+    project_follow_ups(ctx, None, offset, limit, target, id)
+}
+
+fn project_follow_ups(ctx: &Ctx, boundary: Option<&str>, offset: usize, limit: usize, target: Option<&str>, id: Option<&str>) -> Vec<Value> {
     let Some(repo) = &ctx.repo else { return vec![] };
     let all = follow_ups(repo);
-    let leads = all.0.iter().filter(|l| target.is_none_or(|t| l.source == t || l.targets.iter().any(|x| x == t)));
+    let leads = all.0.iter().filter(|l| {
+        id.is_none_or(|want| l.id == want)
+            && target.is_none_or(|t| l.source == t || l.targets.iter().any(|x| x == t))
+    });
     follow_up_views(ctx, leads.skip(offset).take(limit), boundary)
 }
 
@@ -930,7 +939,7 @@ fn replay_entry(ctx: &Ctx, row: &AuditRow) -> Res<bool> {
             if is(DIGEST_SUFFIX) {
                 quietly(ctx, || restore_digest_task(ctx, &e.object, data))?;
             }
-            if is(MISALIGNMENT_SUFFIX) {
+            if is(MISALIGNMENT_SUFFIX) || is(MISALIGNMENT_WRITEUP_SUFFIX) {
                 quietly(ctx, || restore_misalignment_task(ctx, &e.object, data))?;
             }
             if d.truthy("available_at") {

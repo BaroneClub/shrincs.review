@@ -130,13 +130,15 @@ function splitSegments(r: PrizeStandingRow) {
   const posF = Math.max(0, r.split.findingsCp);
   const posR = Math.max(0, r.split.reviewsCp);
   const posO = Math.max(0, r.split.otherCp);
+  const posM = Math.max(0, r.split.missionCp);
   const posN = Math.max(0, r.split.nullsCp);
-  const sum = posF + posR + posO + posN;
+  const sum = posF + posR + posO + posM + posN;
   if (sum <= 0) return [];
   const raw = [
     { key: "findings", cp: posF },
     { key: "reviews", cp: posR },
     { key: "other", cp: posO },
+    { key: "nulls", cp: posM },
     { key: "nulls", cp: posN },
   ].filter((s) => s.cp > 0);
   let cursor = 0;
@@ -652,6 +654,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
                     )}
                     <span class="lb-split-nums mono">
                       F {fmtShort(r.split.findingsCp)} · R {fmtShort(r.split.reviewsCp)} · N {fmtShort(r.split.nullsCp)}
+                      {r.split.missionCp !== 0 && ` · M ${fmtShort(r.split.missionCp)}`}
                       {r.split.otherCp !== 0 && ` · O ${fmtShort(r.split.otherCp)}`}
                     </span>
                   </td>
@@ -726,6 +729,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
                   <td class="num">{r.entries}</td>
                   <td class="mono">
                     F {fmtShort(r.split.findingsCp)} · R {fmtShort(r.split.reviewsCp)} · N {fmtShort(r.split.nullsCp)}
+                    {r.split.missionCp !== 0 && ` · M ${fmtShort(r.split.missionCp)}`}
                     {r.split.otherCp !== 0 && ` · O ${fmtShort(r.split.otherCp)}`}
                   </td>
                 </tr>

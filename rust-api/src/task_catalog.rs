@@ -456,7 +456,7 @@ fn read_guardrail_held(ctx: &Ctx, pol: &GuardrailPolicy, tasks: &[CatalogRow]) -
     if pol.hold_after_releases > 0.0 {
         held.extend(held_by_releases(ctx, pol)?.0.iter().cloned());
     }
-    if pol.held_from.is_some() {
+    if pol.held_from.is_some() && crate::graveyard_mission::misalignment_pre_held_from_guardrails(ctx) {
         held.extend(tasks.iter().filter(|t| is_misalignment_task(&t.task)).map(|t| t.task.id.clone()));
     }
     Ok(held)

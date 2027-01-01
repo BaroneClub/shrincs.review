@@ -137,23 +137,26 @@ describe("mission credits in Overall Other vs Rising Findings / Reviews", () => 
   ];
   const bySeq = new Map(entries.map((e) => [e.seq, e]));
 
-  it("keeps both credits and their reversals under Other in Overall, and mirrors them in Rising", () => {
+  it("keeps both credits and their reversals under Other in Overall, and separates them into dedicated missionCp in Rising", () => {
     const overallTrackOf = (seq: number) => {
       const root = resolveRootEntry(seq, bySeq)!;
       return classifyTrackEvent(root.event, root.subject);
     };
     expect(classifyTrackEvent("misalignment-promoted", "MIS-000001")).toBeNull();
+    expect(classifyTrackEvent("misalignment-promoted", "FND-000001")).toBeNull();
     expect(classifyTrackEvent("graveyard-mission-check", "GRV-000001")).toBeNull();
     for (const seq of [1, 2, 3, 4]) expect(overallTrackOf(seq)).toBeNull();
 
-    expect(classifySplitBucket(1, bySeq)).toBe("findings");
-    expect(classifySplitBucket(3, bySeq)).toBe("findings");
-    expect(classifySplitBucket(2, bySeq)).toBe("reviews");
-    expect(classifySplitBucket(4, bySeq)).toBe("reviews");
+    expect(classifySplitBucket(1, bySeq)).toBe("mission");
+    expect(classifySplitBucket(3, bySeq)).toBe("mission");
+    expect(classifySplitBucket(2, bySeq)).toBe("mission");
+    expect(classifySplitBucket(4, bySeq)).toBe("mission");
 
     const split = computeWorkSplit(entries, bySeq);
-    expect(split.findingsCp).toBe(600);
-    expect(split.reviewsCp).toBe(1900);
+    expect(split.findingsCp).toBe(0);
+    expect(split.reviewsCp).toBe(0);
+    expect(split.missionCp).toBe(2500);
+    expect(split.substantiveCp).toBe(0);
     expect(split.otherCp).toBe(0);
     expect(split.totalCp).toBe(2500);
     expect(classifyTrackEvent("finding-accepted", "FND-000001")).toBe("findings");

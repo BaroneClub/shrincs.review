@@ -13,7 +13,8 @@ use crate::{
     },
     context::Ctx, controls::{clusters, is_paused, mode, paused_scopes}, db::{Args, Db, is_unique_violation, number}, question_match::{QuestionMatchIndex, QuestionScope},
     graveyard_mission::{
-        is_misalignment_task, legacy_misalignment_scope, misalignment_api_verify_only, misalignment_task_instructions,
+        is_misalignment_task, is_misalignment_writeup_task, legacy_misalignment_scope, misalignment_api_verify_only,
+        misalignment_lease_refusal, misalignment_pre_held_from_guardrails, misalignment_task_instructions,
         original_author_overturns, record_misalignment_guardrail_release,
     },
     guardrail::{guardrail_policy, held_by_releases, held_by_releases_among, held_from_agent, is_guardrail_held, settle_guardrail_release},
@@ -1258,7 +1259,13 @@ pub fn ineligible_with_agent(
     // ADR 0033: a follow-up's auto task is for others; the asker (subject_authors) cannot claim it.
     // The same holds for implementer focus symposium tasks (`<IMN>#focus` and `<IMN>#focus-synthesis`, ADR 0025)
     // and for a question put to the swarm (`<ASK>#question`, ADR 0039).
-    if t.synthetic == 1 && (subject.starts_with("LEAD-auto-") || is_focus_symposium_task(t) || subject.ends_with("#question") || is_misalignment_task(t)) {
+    if t.synthetic == 1
+        && (subject.starts_with("LEAD-auto-")
+            || is_focus_symposium_task(t)
+            || subject.ends_with("#question")
+            || is_misalignment_task(t)
+            || is_misalignment_writeup_task(t))
+    {
         if authors.contains(&p.id) {
             return no("independence:own-question");
         }
@@ -1278,6 +1285,9 @@ pub fn ineligible_with_agent(
     }
     // Question sourcing (ADR 0040): one person holds few sourcing leases at once and per day (`dispatch.replenish`).
     if let Some(why) = sourcing_refusal(ctx, p.id, t)? {
+        return no(why);
+    }
+    if let Some(why) = misalignment_lease_refusal(ctx, p.id, t, agent.and_then(Value::as_object))? {
         return no(why);
     }
     let review = is_review_kind(ctx, &t.kind)?;
@@ -1633,7 +1643,7 @@ pub struct Ranked {
 fn guardrail_held_for_tasks(ctx: &Ctx, tasks: &[TaskRow]) -> Res<HashSet<String>> {
     let pol = guardrail_policy(ctx);
     let mut out = HashSet::new();
-    if pol.held_from.is_some() {
+    if pol.held_from.is_some() && misalignment_pre_held_from_guardrails(ctx) {
         for t in tasks {
             if t.synthetic == 1
                 && t.subject.as_deref().is_some_and(|s| s.len() >= 13 && s.as_bytes()[s.len() - 13..].eq_ignore_ascii_case(b"#misalignment"))
@@ -1663,14 +1673,14 @@ pub fn rank_candidates(ctx: &Ctx, p: &PersonRow, cap: &Capability, fams: &[Strin
 fn rank_candidates_with_tasks(
     ctx: &Ctx, p: &PersonRow, cap: &Capability, fams: &[String], guardrail_held: Option<&HashSet<String>>, on_probation: bool, tasks: Vec<TaskRow>,
 ) -> Res<Ranked> {
-    rank_candidates_for_channel(ctx, p, cap, fams, guardrail_held, on_probation, tasks, false)
+    rank_candidates_for_channel(ctx, p, cap, fams, None, guardrail_held, on_probation, tasks, false)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn rank_candidates_for_channel(
-    ctx: &Ctx, p: &PersonRow, cap: &Capability, fams: &[String], guardrail_held: Option<&HashSet<String>>, on_probation: bool, tasks: Vec<TaskRow>, patron_bot: bool,
+    ctx: &Ctx, p: &PersonRow, cap: &Capability, fams: &[String], declared_agent: Option<&Value>, guardrail_held: Option<&HashSet<String>>, on_probation: bool, tasks: Vec<TaskRow>, patron_bot: bool,
 ) -> Res<Ranked> {
-    rank_candidates_in(ctx, p, cap, fams, guardrail_held, on_probation, tasks, patron_bot, true)
+    rank_candidates_in(ctx, p, cap, fams, declared_agent, guardrail_held, on_probation, tasks, patron_bot, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1679,6 +1689,7 @@ fn rank_candidates_in(
     p: &PersonRow,
     cap: &Capability,
     fams: &[String],
+    declared_agent: Option<&Value>,
     guardrail_held: Option<&HashSet<String>>,
     on_probation: bool,
     tasks: Vec<TaskRow>,
@@ -1776,8 +1787,9 @@ fn rank_candidates_in(
             }
         }
         let parsed_agents: Vec<Value> = agents.iter().map(|a| parse_json(Some(a))).collect();
-        let caller_agent = fams.first().map(|f| json!({ "model": f }));
-        if let Some(why) = ineligible_with_agent(ctx, p, &t, cap, on_probation, false, &preload, caller_agent.as_ref(), Some(&parsed_agents))? {
+        let fallback_agent = fams.first().map(|f| json!({ "model": f }));
+        let caller_agent = declared_agent.or(fallback_agent.as_ref());
+        if let Some(why) = ineligible_with_agent(ctx, p, &t, cap, on_probation, false, &preload, caller_agent, Some(&parsed_agents))? {
             exclude(capability_reason_code(&why).unwrap_or(&why));
             continue;
         }
@@ -1849,7 +1861,7 @@ pub fn peek_first_task(ctx: &Ctx, p: &PersonRow) -> Res<Option<TaskRow>> {
         if non_finding_first {
             let first_tasks = dispatchable_tasks_filtered(ctx, Some(&FIRST_TASK_KINDS))?;
             if !first_tasks.is_empty() {
-                let mut first_eligible = rank_candidates_in(ctx, p, &cap, &[], None, on_probation, first_tasks, false, false)?.eligible;
+                let mut first_eligible = rank_candidates_in(ctx, p, &cap, &[], None, None, on_probation, first_tasks, false, false)?.eligible;
                 if !first_eligible.is_empty() {
                     return Ok(Some(first_eligible.swap_remove(0).t));
                 }
@@ -2419,7 +2431,7 @@ pub fn next_task_for_channel(ctx: &Ctx, person: i64, body: &Object, request_id: 
     let tasks = dispatchable_tasks(ctx)?;
     let held: Option<HashSet<String>> = if held_from_agent(ctx, &declared) { Some(guardrail_held_for_tasks(ctx, &tasks)?) } else { None };
     let cap = capability_of(&p, body.get("profile"));
-    let Ranked { mut eligible, reasons, tracks } = rank_candidates_for_channel(ctx, &p, &cap, &declared_families(&declared), held.as_ref(), on_probation, tasks, patron_bot)?;
+    let Ranked { mut eligible, reasons, tracks } = rank_candidates_for_channel(ctx, &p, &cap, &declared_families(&declared), Some(&declared), held.as_ref(), on_probation, tasks, patron_bot)?;
     if eligible.is_empty() {
         // The first of the most common ones.
         let top = reasons.iter().rev().max_by_key(|r| *r.1);

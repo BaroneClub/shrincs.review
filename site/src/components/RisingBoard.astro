@@ -34,13 +34,15 @@ function splitSegments(r: RisingRow) {
   const posF = Math.max(0, r.split.findingsCp);
   const posR = Math.max(0, r.split.reviewsCp);
   const posO = Math.max(0, r.split.otherCp);
+  const posM = Math.max(0, r.split.missionCp);
   const posN = Math.max(0, r.split.nullsCp);
-  const sum = posF + posR + posO + posN;
+  const sum = posF + posR + posO + posM + posN;
   if (sum <= 0) return [];
   const raw = [
     { key: "findings", cp: posF, label: `Findings +${formatPoints(posF)}` },
     { key: "reviews", cp: posR, label: `Reviews & fact-checks +${formatPoints(posR)}` },
     { key: "other", cp: posO, label: `Proofs, vectors, knowledge & breadth +${formatPoints(posO)}` },
+    { key: "nulls", cp: posM, label: `Mission & cross-checks +${formatPoints(posM)}` },
     { key: "nulls", cp: posN, label: `Null results +${formatPoints(posN)}` },
   ].filter((s) => s.cp > 0);
   let cursor = 0;
@@ -152,7 +154,7 @@ const fmtConfirmed = (r: RisingRow) => {
                   </svg>
                 )}
                 <span class="lb-split-nums mono">
-                  F {fmtShort(r.split.findingsCp)} · R {fmtShort(r.split.reviewsCp)} · N {fmtShort(r.split.nullsCp)}{r.split.otherCp !== 0 ? ` · O ${fmtShort(r.split.otherCp)}` : ""}
+                  F {fmtShort(r.split.findingsCp)} · R {fmtShort(r.split.reviewsCp)} · N {fmtShort(r.split.nullsCp)}{r.split.missionCp !== 0 ? ` · M ${fmtShort(r.split.missionCp)}` : ""}{r.split.otherCp !== 0 ? ` · O ${fmtShort(r.split.otherCp)}` : ""}
                 </span>
               </td>
             </tr>

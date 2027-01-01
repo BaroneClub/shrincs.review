@@ -825,6 +825,63 @@ pub struct Answer {
     pub merged_at: Option<String>,
 }
 
+/// Single-answer tasks whose ONLY merged repo answer(s) are promoted-misalignment overturned `GRV-*` records
+/// (under `dispatch-20` `reopen_overturned_questions`) and that have had no newer merged PR since promotion.
+pub(crate) fn overturned_reopened_tasks(ctx: &Ctx) -> Res<HashSet<String>> {
+    let overturned = crate::graveyard_mission::reopened_overturned_graveyard_map(ctx)?;
+    if overturned.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let Some(idx) = answer_index(ctx) else {
+        return Ok(HashSet::new());
+    };
+    let mut has_overturned: HashMap<String, String> = HashMap::new();
+    let mut has_valid: HashSet<String> = HashSet::new();
+    let mut mark = |task: &str, rec: &str| {
+        if let Some(promoted_at) = overturned.get(rec) {
+            let entry = has_overturned.entry(task.to_owned()).or_default();
+            if promoted_at > entry {
+                *entry = promoted_at.clone();
+            }
+        } else {
+            has_valid.insert(task.to_owned());
+        }
+    };
+    for (task, recs) in &idx.by_task {
+        for r in recs {
+            mark(task.as_str(), r.as_str());
+        }
+    }
+    if !idx.by_lease.is_empty() {
+        let ids = js::stringify(&json!(idx.by_lease.keys().collect::<Vec<_>>()));
+        for (lease, task, holder) in ctx.db.all::<(String, String, i64)>("SELECT id, task, holder FROM leases WHERE id IN (SELECT value FROM json_each(?))", [ids])? {
+            for r in idx.by_lease.get(lease.as_str()).into_iter().flatten().filter(|r| idx.lease_record_answers(r, &task, holder)) {
+                mark(&task, r.as_str());
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for (task, promoted_at) in has_overturned {
+        if has_valid.contains(&task) {
+            continue;
+        }
+        let newer_merged = ctx.db.exists(
+            "SELECT 1 AS x FROM (
+               SELECT p.updated_at AS m FROM submissions s JOIN leases l ON l.id = s.lease JOIN prs p ON p.pr = s.pr
+               WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged' AND p.updated_at > ?2
+               UNION ALL
+               SELECT p.updated_at AS m FROM prs p JOIN leases l ON l.id = p.lease
+               WHERE l.task = ?1 AND p.state = 'merged' AND p.updated_at > ?2
+             ) LIMIT 1",
+            params![task, promoted_at],
+        )?;
+        if !newer_merged {
+            out.insert(task);
+        }
+    }
+    Ok(out)
+}
+
 /// The merged deliverables that answer a single-deliverable/question task (ADR 0037 amendment, dispatch-3), or None
 /// when nothing does or the kind is not answerable. A record answers when it is on `main` and its `subject` or `task`
 /// is the task ID or its `lease` is one of the task's leases; a lease of the task whose closing submission, finding
@@ -833,10 +890,18 @@ pub fn answer_of(ctx: &Ctx, id: &str, kind: &str) -> Res<Option<Answer>> {
     if !is_answerable_kind(ctx, kind) {
         return Ok(None);
     }
+    if overturned_reopened_tasks(ctx)?.contains(id) {
+        return Ok(None);
+    }
+    let overturned = crate::graveyard_mission::reopened_overturned_graveyard_map(ctx)?;
     let idx = answer_index(ctx).unwrap_or_default();
-    let mut records: Vec<String> = idx.by_task.get(id).into_iter().flatten().map(|r| r.to_string()).collect();
+    let mut records: Vec<String> = idx.by_task.get(id).into_iter().flatten()
+        .filter(|r| !overturned.contains_key(r.as_str()))
+        .map(|r| r.to_string()).collect();
     for (lease, holder) in ctx.db.all::<(String, i64)>("SELECT id, holder FROM leases WHERE task = ?", [id])? {
-        records.extend(idx.by_lease.get(lease.as_str()).into_iter().flatten().filter(|r| idx.lease_record_answers(r, id, holder)).map(|r| r.to_string()));
+        records.extend(idx.by_lease.get(lease.as_str()).into_iter().flatten()
+            .filter(|r| !overturned.contains_key(r.as_str()) && idx.lease_record_answers(r, id, holder))
+            .map(|r| r.to_string()));
     }
     records.sort_by(|a, b| js::cmp(a, b));
     records.dedup();
@@ -897,6 +962,9 @@ pub fn answered_or_pending_task_ids(ctx: &Ctx) -> Res<AnsweredOrPending> {
 
 /// Whether a record on `main` answers this task: what the first part of `read_answered_or_pending` finds for all.
 pub fn repo_answers(ctx: &Ctx, task: &str) -> Res<bool> {
+    if overturned_reopened_tasks(ctx)?.contains(task) {
+        return Ok(false);
+    }
     let Some(idx) = answer_index(ctx) else { return Ok(false) };
     if idx.by_task.contains_key(task) {
         return Ok(true);
@@ -933,6 +1001,9 @@ pub fn read_answered_or_pending(ctx: &Ctx) -> Res<AnsweredOrPending> {
     for (task, state) in submitted.into_iter().chain(linked) {
         if state == "merged" { answered.insert(task) } else { pending.insert(task) };
     }
+    for reopened in overturned_reopened_tasks(ctx)? {
+        answered.shift_remove(&reopened);
+    }
     Ok(AnsweredOrPending { answered: answered.into(), pending: pending.into() })
 }
 
@@ -948,6 +1019,9 @@ pub fn answered_in_catalog(ctx: &Ctx) -> Res<HashSet<String>> {
                 out.insert(task);
             }
         }
+    }
+    for reopened in overturned_reopened_tasks(ctx)? {
+        out.remove(&reopened);
     }
     Ok(out)
 }
@@ -3078,6 +3152,30 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: Option<&Change>) -> 
         let mut pins = target_pin_ids(repo, target_pins, &repo.baseline_current, &d.targets);
         pins.extend(inherited_pins);
         let pins = normalize_pins_for_baseline(repo, &repo.baseline_current, &pins);
+        // Do not synthesize follow-up tasks asking about module paths explicitly excluded by every assigned pin (#269195).
+        if !pins.is_empty()
+            && let Some(by_pin) = ctx.policy.at(&["dispatch", "excluded_pin_path_prefixes"]).and_then(Value::as_object)
+        {
+            let mut all_covered = true;
+            let mut prefixes: Vec<String> = Vec::new();
+            for p in &pins {
+                let key = crate::checker::locus::strip_pin(p);
+                let Some(arr) = by_pin.get(key).and_then(Value::as_array) else {
+                    all_covered = false;
+                    break;
+                };
+                for v in arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+                    prefixes.push(v.to_lowercase());
+                }
+            }
+            if all_covered && !prefixes.is_empty() {
+                let hay = format!("{}\n{}", d.title, d.question).to_lowercase();
+                if prefixes.iter().any(|pref| hay.contains(pref.as_str())) {
+                    exclude.insert(d.id.to_string());
+                    continue;
+                }
+            }
+        }
         metas.insert(&d.id, FollowUpMeta { campaign, parent, child_depth: parent_depth + 1, max_depth, pins });
     }
 

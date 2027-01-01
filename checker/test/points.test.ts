@@ -237,10 +237,10 @@ describe("finding points (§9.2)", () => {
   });
 });
 
-describe("mission-aligned & adversarial-audit hardened policy (points-10..points-13)", () => {
-  it("the repository policy is points-13: mission-tier multipliers, evidence-tiered null-result daily curve effective 2026-12-27, informational daily cap effective 2026-12-19, symmetric Core refutation downside, 1-tier/2-tier overclaim haircuts, deliverable caps, and sliding 30-day pair cap", () => {
+describe("mission-aligned & adversarial-audit hardened policy (points-10..points-14)", () => {
+  it("the repository policy is points-14: mission-tier multipliers, misalignment verification integrity rules, evidence-tiered null-result daily curve effective 2026-12-27, informational daily cap effective 2026-12-19, symmetric Core refutation downside, 1-tier/2-tier overclaim haircuts, deliverable caps, and sliding 30-day pair cap", () => {
     expect(real).toMatchObject({
-      version: "points-13",
+      version: "points-14",
       informational_finding_daily_cap: 600,
       informational_finding_daily_cap_since: "2026-12-19",
       null_result_daily_curve_since: "2026-12-27",

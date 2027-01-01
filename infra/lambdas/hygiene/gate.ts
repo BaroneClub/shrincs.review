@@ -268,7 +268,7 @@ function supersedesTargets(data: Record<string, unknown>): string {
 }
 
 const FOREIGN_FROZEN_FIELDS = [
-  "kind", "follow_ups", "stratum", "promoted_to_finding", "points_basis", "subject", "task", "lease",
+  "kind", "follow_ups", "stratum", "promoted_to_finding", "misalignment_origin", "points_basis", "subject", "task", "lease",
   "statement_ref", "assumptions", "kernel_type_hash", "system", "model_scope", "origin", "agent",
 ] as const;
 
@@ -538,6 +538,36 @@ function checkRecordOwnershipAndImmutability(
     }
     if (head !== undefined && head !== base) {
       out.push({ path: f.path, rule: "gate.maintainer-only-field", message: "only a maintainer may set promoted_to_finding", level: "error" });
+    }
+  }
+
+  // 2d. `misalignment_origin` attributes a finding to an overturned graveyard record on the misalignment sweep.
+  // Non-maintainers may set or modify it only under an authorized `#misalignment` or `#misalignment-writeup` task lease.
+  const authorizedMisalignmentLease = input.lease.status === "unreachable"
+    || (typeof input.lease.task_subject === "string"
+      && (input.lease.task_subject.endsWith("#misalignment") || input.lease.task_subject.endsWith("#misalignment-writeup")));
+  if (!authorizedMisalignmentLease) {
+    for (const f of input.files) {
+      if (f.status === "removed" || !/^findings\/FND-[^/]+\/finding\.md$/.test(f.path)) continue;
+      const headText = input.contents[f.path];
+      if (headText === undefined) continue;
+      let headOrigin: unknown;
+      let baseOrigin: unknown;
+      try {
+        headOrigin = parseFrontMatter(headText, f.path).data.misalignment_origin;
+        const baseText = input.baseContents?.[f.path];
+        baseOrigin = baseText === undefined ? undefined : parseFrontMatter(baseText, f.path).data.misalignment_origin;
+      } catch {
+        continue;
+      }
+      if (headOrigin !== undefined && JSON.stringify(headOrigin) !== JSON.stringify(baseOrigin)) {
+        out.push({
+          path: f.path,
+          rule: "gate.maintainer-only-field",
+          message: "only a maintainer or an authorized #misalignment-writeup lease may set misalignment_origin",
+          level: "error",
+        });
+      }
     }
   }
 

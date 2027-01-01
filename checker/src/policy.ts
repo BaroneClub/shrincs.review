@@ -150,7 +150,7 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
 };
 
 export const DEFAULT_POINTS_POLICY: PointsPolicy = {
-  version: "points-13",
+  version: "points-14",
   finding_accepted: { informational: 50, low: 300, medium: 1600, high: 5000, critical: 10000 },
   finding_refuted: { informational: -200, low: -400, medium: -1000, high: -3000, critical: -6000 },
   duplicate_spam_penalty: -200,
@@ -234,6 +234,10 @@ export const DEFAULT_POINTS_POLICY: PointsPolicy = {
   question_promoted: 100,
   lead_produced_finding: 350,
   misalignment_promoted: 300,
+  misalignment_verify_mismatched: -75,
+  misalignment_overhaul_since: "2027-01-01T18:00:00Z",
+  misalignment_defer_promoted_payout_since: "2027-01-01T18:00:00Z",
+  misalignment_origin_guardrail_only_since: "2027-01-02",
   misalignment_origin_bonus: 0,
   misalignment_finding_origin_share: 0.15,
   follow_up_credit: 100,
@@ -519,6 +523,26 @@ export function validatePointsPolicy(policy: Policy): Issue[] {
     const v = raw.informational_finding_daily_cap_since;
     if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) {
       out.push(err(pPath, "points.policy-shape", "informational_finding_daily_cap_since: must be a YYYY-MM-DD UTC date string"));
+    }
+  }
+  if (raw.misalignment_verify_mismatched !== undefined) {
+    const v = raw.misalignment_verify_mismatched;
+    if (typeof v !== "number" || !Number.isInteger(v) || v > 0) {
+      out.push(err(pPath, "points.policy-shape", "misalignment_verify_mismatched: must be a non-positive integer"));
+    }
+  }
+  for (const isoKey of ["misalignment_overhaul_since", "misalignment_defer_promoted_payout_since"] as const) {
+    if (raw[isoKey] !== undefined) {
+      const v = raw[isoKey];
+      if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?$/.test(v)) {
+        out.push(err(pPath, "points.policy-shape", `${isoKey}: must be an ISO-8601 UTC date or timestamp string`));
+      }
+    }
+  }
+  if (raw.misalignment_origin_guardrail_only_since !== undefined) {
+    const v = raw.misalignment_origin_guardrail_only_since;
+    if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) {
+      out.push(err(pPath, "points.policy-shape", "misalignment_origin_guardrail_only_since: must be a YYYY-MM-DD UTC date string"));
     }
   }
   if (raw.null_result_daily_curve_since !== undefined) {

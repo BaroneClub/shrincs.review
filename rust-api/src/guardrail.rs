@@ -5,7 +5,9 @@
 //! see where their model is productive before they claim anything.
 pub use crate::util::GUARDRAIL_REASON;
 use crate::{
-    checker::text::locale_cmp, context::Ctx, db::{AnyCell, FromRow, Row}, graveyard_mission::MISALIGNMENT_SUFFIX, js, leases::LeaseRow, linked_accounts::linked_accounts, ops::{LedgerInput, post_ledger},
+    checker::text::locale_cmp, context::Ctx, db::{AnyCell, FromRow, Row},
+    graveyard_mission::{MISALIGNMENT_SUFFIX, misalignment_pre_held_from_guardrails},
+    js, leases::LeaseRow, linked_accounts::linked_accounts, ops::{LedgerInput, post_ledger},
     people::{on_probation, person_row}, util::{Res, parse_json, parse_json_or, strings},
 };
 use indexmap::{IndexMap, IndexSet};
@@ -77,11 +79,11 @@ pub fn held_from_agent(ctx: &Ctx, agent: &Value) -> bool {
 
 crate::row! {
     pub struct GuardrailReleaseHolderRow {
-        pub task: String, pub task_kind: String, pub holder: i64, pub agent: Option<String>, pub probation_started: Option<String>, pub suspended_reason: Option<String>,
+        pub task: String, pub task_kind: String, pub task_subject: Option<String>, pub holder: i64, pub agent: Option<String>, pub probation_started: Option<String>, pub suspended_reason: Option<String>,
     }
 }
 
-const RELEASES_SQL: &str = "SELECT l.task, COALESCE(t.kind, l.kind) AS task_kind, l.holder, l.agent, p.probation_started, p.suspended_reason
+const RELEASES_SQL: &str = "SELECT l.task, COALESCE(t.kind, l.kind) AS task_kind, t.subject AS task_subject, l.holder, l.agent, p.probation_started, p.suspended_reason
     FROM leases l
     LEFT JOIN tasks t ON t.id = l.task
     LEFT JOIN people p ON p.id = l.holder
@@ -97,8 +99,10 @@ pub fn release_qualifies_for_hold(pol: &GuardrailPolicy, r: &GuardrailReleaseHol
 
 /// `heldTaskIdsFromReleases` of `withEffectiveGuardrailProbation`: the probation in force counts, not the stored start.
 /// Linked/clustered accounts count as at most one independent holder per task (SEC-15 / SEC-29).
+/// Under reactive `#misalignment` holds (`dispatch-20`), a single qualifying guardrail release on a 2-slot `#misalignment`
+/// task immediately puts that task on hold rather than burning the second verification slot on the same refusal.
 pub fn held_task_ids_from_releases(ctx: &Ctx, pol: &GuardrailPolicy, rows: &[GuardrailReleaseHolderRow]) -> Res<IndexSet<String>> {
-    let mut by_task: IndexMap<&str, HashSet<i64>> = IndexMap::new();
+    let mut by_task: IndexMap<&str, (HashSet<i64>, bool)> = IndexMap::new();
     let mut probation: HashMap<i64, bool> = HashMap::new();
     if pol.hold_after_releases > 0.0 {
         for r in rows {
@@ -111,15 +115,26 @@ pub fn held_task_ids_from_releases(ctx: &Ctx, pol: &GuardrailPolicy, rows: &[Gua
                 }
             };
             if release_qualifies_for_hold(pol, r, on) {
-                by_task.entry(&r.task).or_default().insert(r.holder);
+                let is_mis = r.task_subject.as_deref().is_some_and(|s| s.ends_with(MISALIGNMENT_SUFFIX));
+                let entry = by_task.entry(&r.task).or_insert_with(|| (HashSet::new(), is_mis));
+                entry.0.insert(r.holder);
+                entry.1 |= is_mis;
             }
         }
     }
     if by_task.is_empty() {
         return Ok(IndexSet::new());
     }
+    let reactive_mis = !misalignment_pre_held_from_guardrails(ctx);
     let links = linked_accounts(ctx, ctx.repo.as_deref())?;
-    Ok(by_task.into_iter().filter(|(_, holders)| links.independent_count(holders.iter().copied()) as f64 >= pol.hold_after_releases).map(|(task, _)| task.to_owned()).collect())
+    Ok(by_task
+        .into_iter()
+        .filter(|(_, (holders, is_mis))| {
+            let threshold = if reactive_mis && *is_mis { pol.hold_after_releases.min(1.0) } else { pol.hold_after_releases };
+            links.independent_count(holders.iter().copied()) as f64 >= threshold
+        })
+        .map(|(task, _)| task.to_owned())
+        .collect())
 }
 
 /// Tasks on hold: at least `hold_after_releases` distinct non-probation/non-suspended holders whose declared agent
@@ -128,7 +143,7 @@ pub fn held_task_ids_from_releases(ctx: &Ctx, pol: &GuardrailPolicy, rows: &[Gua
 pub fn guardrail_held_task_ids(ctx: &Ctx) -> Res<IndexSet<String>> {
     let pol = guardrail_policy(ctx);
     let mut out = IndexSet::new();
-    if pol.held_from.is_some() {
+    if pol.held_from.is_some() && misalignment_pre_held_from_guardrails(ctx) {
         out.extend(ctx.db.all::<String>(
             "SELECT id AS task FROM tasks WHERE base_state = 'open' AND synthetic = 1 AND subject IS NOT NULL AND subject LIKE '%#misalignment' ORDER BY rowid",
             [],
@@ -157,7 +172,10 @@ pub fn is_guardrail_held(ctx: &Ctx, task: &str) -> Res<bool> {
     if !pol.holds() {
         return Ok(false);
     }
-    if pol.held_from.is_some() && ctx.db.exists("SELECT 1 AS x FROM tasks WHERE id = ? AND synthetic = 1 AND subject LIKE '%#misalignment'", [task])? {
+    if pol.held_from.is_some()
+        && misalignment_pre_held_from_guardrails(ctx)
+        && ctx.db.exists("SELECT 1 AS x FROM tasks WHERE id = ? AND synthetic = 1 AND subject LIKE '%#misalignment'", [task])?
+    {
         return Ok(true);
     }
     // Oddity: TypeScript compares the number of holders, then 0, with `hold_after_releases`. With holds off every task is held here,
@@ -191,8 +209,9 @@ pub fn guardrail_held_tasks(ctx: &Ctx) -> Res<Vec<Value>> {
     let new = |kind, subject, targets: &str, state, first_at| HeldTask {
         kind, subject, targets: parse_json_or(targets, json!([])), state, first_at, releases: 0, people: HashSet::new(), models: vec![],
     };
+    let pre_hold_misalignment = misalignment_pre_held_from_guardrails(ctx);
     for (id, kind, subject, targets, state, synthetic, available_at) in rows {
-        if synthetic == 1 && subject.as_ref().is_some_and(|s| s.ends_with(MISALIGNMENT_SUFFIX)) {
+        if pre_hold_misalignment && synthetic == 1 && subject.as_ref().is_some_and(|s| s.ends_with(MISALIGNMENT_SUFFIX)) {
             pre_held.insert(id.clone());
         }
         by_task.insert(id, new(kind, subject, &targets, state, available_at));

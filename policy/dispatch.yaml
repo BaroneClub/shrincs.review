@@ -1,5 +1,5 @@
 # Next-task ordering (REQ-543). Applied in order; ties broken at random among the top candidates (REQ-592).
-version: dispatch-19
+version: dispatch-20
 order:
   - high-critical-review-slots
   - finding-review-slots
@@ -210,6 +210,19 @@ misalignment:
   api_verify_only: true
   require_explicit_verdict: true
   exclude_verification_receipts: true
+  # dispatch-20 go-forward misalignment integrity overhaul (effective from `overhaul_since` onward):
+  overhaul_since: "2027-01-01T18:00:00Z"
+  exclude_non_clean_graveyard: true
+  cross_vendor_diversity: true
+  block_lite_models: true
+  reactive_guardrail_hold: true
+  require_read_receipt: true
+  require_line_citations: true
+  min_verify_hold_seconds: 30
+  max_verifies_per_person_per_day: 20
+  synthesize_writeup_task: true
+  reopen_overturned_questions: true
+  decoy_rate_percent: 10
 # Per-pin excluded non-consensus path prefixes (#146301):
 # New findings pinning these keys under any listed prefix are rejected with `finding.out-of-scope-excluded-path`.
 excluded_pin_path_prefixes:

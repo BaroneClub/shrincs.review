@@ -16,7 +16,9 @@ use crate::{
         model::Stratum,
         window::{WindowCandidate, WindowPolicy, pick_promotions, window_area, window_policy},
     },
-    context::Ctx, db::{Args, Db}, dedup::TitleIndex, graveyard_mission::MISALIGNMENT_SUFFIX, js,
+    context::Ctx, db::{Args, Db}, dedup::TitleIndex,
+    graveyard_mission::{MISALIGNMENT_SUFFIX, MISALIGNMENT_WRITEUP_SUFFIX},
+    js,
     question_intake::{IntakeWindowState, LANE_COMMUNITY, LANE_TRUSTED},
     replenish::SOURCING_SUFFIX, tasks::{AnsweredOrPending, TaskRow, answered_or_pending_task_ids},
     util::{Ms, Res, parse_json, strings},
@@ -57,7 +59,9 @@ pub fn task_window(ctx: &Ctx) -> WindowPolicy {
 /// Whether the window applies to this task: its kind is listed, it has bounded slots and it is not a sourcing,
 /// misalignment, or direct question task. A question-sourcing task (ADR 0040) is the refill itself and must be offered at once.
 pub fn windowed(pol: &WindowPolicy, t: &Windowable) -> bool {
-    let exempt = t.synthetic && t.subject.is_some_and(|s| s.ends_with(SOURCING_SUFFIX) || s.ends_with(MISALIGNMENT_SUFFIX));
+    let exempt = t.synthetic && t.subject.is_some_and(|s| {
+        s.ends_with(SOURCING_SUFFIX) || s.ends_with(MISALIGNMENT_SUFFIX) || s.ends_with(MISALIGNMENT_WRITEUP_SUFFIX)
+    });
     !t.unwindowed && pol.enabled && pol.kinds.iter().any(|k| k == t.kind) && t.slots != 0.0 && !exempt
 }
 
@@ -67,7 +71,7 @@ pub fn is_backlogged(ctx: &Ctx, t: &TaskRow) -> bool {
 }
 
 /// `windowed` as a condition on `t`, without the kind (audited-table-only base for `replay_window`).
-const WINDOWED_SQL: &str = "t.slots > 0 AND (t.synthetic = 0 OR t.subject IS NULL OR (t.subject NOT LIKE '%#sourcing' AND t.subject NOT LIKE '%#misalignment'))";
+const WINDOWED_SQL: &str = "t.slots > 0 AND (t.synthetic = 0 OR t.subject IS NULL OR (t.subject NOT LIKE '%#sourcing' AND t.subject NOT LIKE '%#misalignment' AND t.subject NOT LIKE '%#misalignment-writeup'))";
 
 /// Direct `ASK-*#question` (non-sourcing) and implementer focus/synthesis tasks are always created `unwindowed = true`
 /// and must neither inflate windowed `on_offer` nor be demoted by `trim` (#61383).

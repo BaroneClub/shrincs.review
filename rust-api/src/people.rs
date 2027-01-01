@@ -143,7 +143,7 @@ fn reevaluate_entry(ctx: &Ctx, p: &PersonRow, entry: Object, now: Ms) -> Object 
 }
 
 crate::row! {
-    struct LedgerInputRow { person: i64, seq: i64, event: String, subject: String, centipoints: f64, at: String, reverses: Option<i64> }
+    struct LedgerInputRow { person: i64, seq: i64, event: String, subject: String, centipoints: f64, at: String, reverses: Option<i64>, reversal_reason: Option<String> }
     struct ReviewInputRow { reviewer: i64, author: i64, subject: String, matched: Option<i64>, at: String, violation: i64 }
 }
 
@@ -236,10 +236,23 @@ fn compute_ledger_part(entries: &[LedgerInputRow]) -> (ProjectInputs, Option<Str
         let v = latest_non_reversal.entry(key(e)).or_insert(-1);
         *v = e.seq.max(*v);
     }
+    // Pre-#263397 daily-cap / policy repricings on still-accepted objects and guardrail-amnesty upgrades were
+    // persisted as `event = 'reversal'` before `standing_keys` lifted the `points-13` curve (#219986, #271563).
+    // Treat them identically to `reconcile-adjust`: the accepted outcome still stands, and they never set
+    // `reversal_last_30d` or suppress `auto_climb` earned throughput.
+    let is_standing_policy_adjust = |e: &LedgerInputRow| -> bool {
+        e.event == RECONCILE_ADJUST_EVENT
+            || (e.event == REVERSAL_EVENT
+                && e.reversal_reason.as_deref().is_some_and(|r| {
+                    r.contains(" is still accepted, but policy points ")
+                        || r.contains(" (guardrail amnesty), so ")
+                        || r.starts_with("Outcome stayed accepted but ")
+                }))
+    };
     let mut excluded: FxHashSet<i64> = FxHashSet::default();
     for e in entries {
         let Some(target) = e.reverses else { continue };
-        if e.event == RECONCILE_ADJUST_EVENT {
+        if is_standing_policy_adjust(e) {
             if let Some(orig) = original(e) && latest_non_reversal.get(&key(orig)).is_some_and(|&last| last > e.seq) {
                 excluded.insert(target);
             }
@@ -294,7 +307,7 @@ fn compute_ledger_part(entries: &[LedgerInputRow]) -> (ProjectInputs, Option<Str
     let mut latest_credit: FxHashMap<(&str, &str), i64> = FxHashMap::default();
     let mut latest_reversal: FxHashMap<(&str, &str), i64> = FxHashMap::default();
     for e in entries.iter().filter(|e| !paired.contains(&e.seq)) {
-        if e.event == REVERSAL_EVENT {
+        if e.event == REVERSAL_EVENT && !is_standing_policy_adjust(e) {
             if let Some(o) = original(e).filter(|o| o.centipoints > 0.0) {
                 let v = latest_reversal.entry(key(o)).or_insert(-1);
                 *v = e.seq.max(*v);
@@ -308,7 +321,10 @@ fn compute_ledger_part(entries: &[LedgerInputRow]) -> (ProjectInputs, Option<Str
         let credit = latest_credit.get(&key(o)).copied().unwrap_or(-1);
         credit > r.seq && credit > latest_reversal.get(&key(o)).copied().unwrap_or(-1)
     });
-    let is_credit_reversal = |e: &LedgerInputRow| original(e).map_or(e.centipoints < 0.0, |o| o.centipoints > 0.0 && o.event != PASSIVE_ORIGIN_CREDIT_EVENT);
+    let is_credit_reversal = |e: &LedgerInputRow| {
+        !is_standing_policy_adjust(e)
+            && original(e).map_or(e.centipoints < 0.0, |o| o.centipoints > 0.0 && o.event != PASSIVE_ORIGIN_CREDIT_EVENT)
+    };
     let latest_credit_reversal_at = entries.iter()
         .filter(|e| e.event == REVERSAL_EVENT && !paired.contains(&e.seq) && is_credit_reversal(e) && !restored(e))
         .map(|e| e.at.as_str()).max().map(str::to_owned);
@@ -341,7 +357,7 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
     inputs
 }
 
-const LEDGER_COLUMNS: &str = "SELECT person, seq, event, subject, centipoints, at, reverses FROM ledger";
+const LEDGER_COLUMNS: &str = "SELECT person, seq, event, subject, centipoints, at, reverses, reversal_reason FROM ledger";
 const REVIEW_COLUMNS: &str = "SELECT reviewer, author, subject, matched, at, violation FROM review_history";
 
 fn project_inputs_with_entries(ctx: &Ctx, id: i64, now: Ms) -> Res<(ProjectInputs, Vec<LedgerInputRow>)> {
@@ -513,7 +529,7 @@ pub fn refresh_all_tiers(ctx: &Ctx, request_id: &str) -> Res<usize> {
             ctx.db.each(&format!("{LEDGER_COLUMNS} WHERE person = ? ORDER BY seq"), [id], |row| {
                 entries.push(LedgerInputRow {
                     person: row.get(0)?, seq: row.get(1)?, event: row.text(2)?.into_owned(), subject: row.text(3)?.into_owned(),
-                    centipoints: row.get(4)?, at: row.text(5)?.into_owned(), reverses: row.get(6)?,
+                    centipoints: row.get(4)?, at: row.text(5)?.into_owned(), reverses: row.get(6)?, reversal_reason: row.get(7)?,
                 });
                 Ok(())
             })?;

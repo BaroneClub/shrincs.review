@@ -1,4 +1,9 @@
 # All values in centipoints (1 pt = 100 cp). 01 §9.2.
+# points-14 (2027-01-01):
+# - Go-forward misalignment pipeline integrity rules (`2027-01-01T18:00:00Z` onward): `misalignment_verify_mismatched: -75`
+#   on losing `#misalignment` verification votes, deferred `misalignment_promoted` payout upon accepted non-duplicate
+#   finding write-up (`misalignment_defer_promoted_payout_since: "2027-01-01T18:00:00Z"`), and guardrail-only
+#   concrete-path restriction for `misalignment_finding_origin_share` (`misalignment_origin_guardrail_only_since: "2027-01-02"`).
 # points-13 (2026-12-27):
 # - Replaces the hard 6.00 pts/day null-result cliff (from `null_result_daily_curve_since: "2026-12-27"` onward, keeping
 #   pre-cutoff days untouched at legacy `null_result_daily_cap: 600`) with an evidence-tiered diminishing-returns curve:
@@ -32,7 +37,7 @@
 # overclaims (0.70x on 2+ tiers), scales Core refutation penalties symmetrically by max(1, mission), makes rejected-object
 # refutations strictly zero-sum, excludes curated graph nodes and 0-share co-authors from +45 pt breadth milestones, keys
 # target saturation decay on the most-saturated cited anchor, and sets guardrail_release to 0.
-version: points-13
+version: points-14
 
 # Base finding & review schedules (1.0x reference before mission-tier multipliers on positive awards).
 finding_accepted: { informational: 50, low: 300, medium: 1600, high: 5000, critical: 10000 }
@@ -177,6 +182,10 @@ question_promoted: 100
 lead_produced_finding: 350
 misalignment_promoted: 300
 misalignment_verify_matched: 25
+misalignment_verify_mismatched: -75
+misalignment_overhaul_since: "2027-01-01T18:00:00Z"
+misalignment_defer_promoted_payout_since: "2027-01-01T18:00:00Z"
+misalignment_origin_guardrail_only_since: "2027-01-02"
 misalignment_origin_bonus: 0
 misalignment_finding_origin_share: 0.15
 exclude_meta_graveyard_findings: true

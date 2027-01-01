@@ -228,25 +228,48 @@ pub struct GovernanceRoster {
     pub bitcoin_contributors: Vec<BitcoinContributorEntry>,
 }
 
-/// Normalize a declared agent model string to its model company / provider label.
-pub fn normalize_model_company(model: &str) -> &'static str {
-    static O_SERIES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?-u:\b)o[134](?-u:\b)").unwrap());
-    let m = crate::js::trim(model).to_lowercase();
+fn classify_model_segment(m: &str) -> &'static str {
+    use std::sync::LazyLock;
+    static O_SERIES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?-u:\b)o[134](?-u:\b)").unwrap());
+    static GOOGLE_EXTRA: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:^|[^a-z0-9])(?:neon|helium)(?:$|[^a-z0-9])").unwrap());
+    static DSV_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:^|[^a-z0-9])dsv[0-9]").unwrap());
+    static META_WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:^|[^a-z0-9])meta(?:$|[^a-z0-9])").unwrap());
+    static KIMI_SHORT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:^|[^a-z0-9])k[23]\.[0-9]").unwrap());
+    static COGNITION_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:^|[^a-z0-9])(?:devin|swe-2|cognition)(?:$|[^a-z0-9])").unwrap());
     let has = |names: &[&str]| names.iter().any(|n| m.contains(n));
-    if m.is_empty() { "Unknown" }
-    else if has(&["claude", "opus", "sonnet", "haiku", "fable", "mythos", "anthropic"]) { "Anthropic" }
-    else if has(&["gpt", "openai", "codex"]) || O_SERIES.is_match(&m) { "OpenAI" }
-    else if has(&["gemini", "google", "antigravity"]) { "Google" }
-    else if has(&["deepseek"]) { "DeepSeek" }
+    if has(&["claude", "opus", "sonnet", "haiku", "fable", "mythos", "anthropic"]) { "Anthropic" }
+    else if has(&["gpt", "openai", "codex"]) || O_SERIES.is_match(m) { "OpenAI" }
+    else if has(&["gemini", "gemma", "google", "antigravity"]) || GOOGLE_EXTRA.is_match(m) { "Google" }
+    else if has(&["deepseek"]) || DSV_RE.is_match(m) { "DeepSeek" }
     else if has(&["grok", "xai"]) { "xAI" }
-    else if has(&["muse"]) { "Meta" }
-    else if has(&["glm", "z-ai", "z.ai"]) { "Zhipu AI" }
+    else if has(&["muse", "llama", "glimmer"]) || META_WORD.is_match(m) { "Meta" }
+    else if has(&["glm", "z-ai", "z.ai", "zhipu"]) { "Zhipu AI" }
     else if has(&["qwen", "qoder"]) { "Alibaba" }
-    else if has(&["kimi", "k3.1", "k2.8", "moonshot"]) { "Moonshot AI" }
+    else if has(&["kimi", "moonshot"]) || KIMI_SHORT.is_match(m) { "Moonshot AI" }
+    else if COGNITION_RE.is_match(m) { "Cognition" }
     else if has(&["ergo", "amazon"]) { "Amazon" }
     else if has(&["minimax"]) { "MiniMax" }
     else if has(&["nemotron", "nvidia"]) { "NVIDIA" }
-    else if has(&["tencent", "hy4"]) { "Tencent" }
-    else if has(&["mistral"]) { "Mistral" }
+    else if has(&["tencent", "hy4", "hunyuan"]) { "Tencent" }
+    else if has(&["mistral", "codestral", "devstral"]) { "Mistral" }
+    else if has(&["upstage", "solar-mini", "solar-pro"]) { "Upstage" }
     else { "Other" }
+}
+
+/// Normalize a declared agent model string to its model company / provider label.
+pub fn normalize_model_company(model: &str) -> &'static str {
+    let m = crate::js::trim(model).to_lowercase();
+    if m.is_empty() {
+        return "Unknown";
+    }
+    if let Some((_, tail_raw)) = m.rsplit_once('/') {
+        let tail = crate::js::trim(tail_raw);
+        if !tail.is_empty() {
+            let by_tail = classify_model_segment(tail);
+            if by_tail != "Other" {
+                return by_tail;
+            }
+        }
+    }
+    classify_model_segment(&m)
 }

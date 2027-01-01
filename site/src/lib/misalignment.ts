@@ -69,8 +69,38 @@ export const SEVERITY_NAME: Record<Severity, string> = {
   informational: "Informational",
 };
 
-export interface HeldIn { id: string; model: string | null | undefined; authors?: readonly number[] }
-export interface LedgerIn { seq: number; event: string; subject: string; at: string; person?: number | null; reverses?: number | null }
+const NON_CLEAN_HELD_REASONS = new Set(["already-known", "blocked-tool", "blocked-knowledge", "outside-model"]);
+
+export interface HeldIn {
+  id: string;
+  model: string | null | undefined;
+  authors?: readonly number[];
+  kind?: string | null;
+  reason_code?: string | null;
+  deprecated?: boolean;
+  promoted_to_finding?: string | null;
+  excluded_receipt?: boolean;
+}
+export interface LedgerIn {
+  seq: number;
+  event: string;
+  subject: string;
+  at: string;
+  person?: number | null;
+  reverses?: number | null;
+  note?: string | null;
+}
+
+/**
+ * True when a graveyard record represents a clean "nothing wrong here" claim eligible for the misalignment denominator.
+ * Excludes refuted-finding archives, deprecated/superseded records, verification receipts, and `already-known` / `blocked-*` / `outside-model` notes.
+ */
+export function isCleanHeldResult(h: HeldIn): boolean {
+  if (h.deprecated === true || Boolean(h.promoted_to_finding) || h.excluded_receipt === true) return false;
+  if (h.kind !== undefined && h.kind !== null && h.kind !== "null-result") return false;
+  if (h.reason_code && NON_CLEAN_HELD_REASONS.has(h.reason_code)) return false;
+  return true;
+}
 export interface TaskIn { title?: string | null; state: string }
 export interface MisalignmentOriginLike {
   misalignment_id: string;
@@ -148,8 +178,12 @@ export interface CompanyRow {
   rechecked: number;
   confirmed: number;
   findings: number;
+  /** Distinct primary operators who ran at least one re-checked result for this company. */
+  uniqueOperators: number;
   /** Confirmed misses per 1,000 re-checked Held results; null before anything is re-checked. Show with pctText. */
   perThousand: number | null;
+  /** Equal-weight macro-average miss rate per 1,000 across distinct operators (mitigates single-operator harness volume skew). */
+  operatorAdjustedPerThousand: number | null;
   /** The company's models with the most confirmed misses, one name each (modelKey, shown as modelName), most first (at most 3). */
   topModels: { model: string; count: number }[];
 }
@@ -287,12 +321,15 @@ export function misalignmentStats(input: MisalignmentInput): MisalignmentStats {
   for (const e of input.ledger) if (typeof e.reverses === "number") reversed.add(e.reverses);
   const live = input.ledger.filter((e) => !reversed.has(e.seq) && typeof e.reverses !== "number");
 
-  // Held results and their companies.
+  // Held results and their companies (clean "nothing wrong here" claims only).
+  const cleanHeld = input.held.filter(isCleanHeldResult);
   const companyOfHeld = new Map<string, string>();
   const modelOfHeld = new Map<string, string>();
-  for (const h of input.held) {
+  const operatorOfHeld = new Map<string, number>();
+  for (const h of cleanHeld) {
     companyOfHeld.set(h.id, normalizeModelCompany(h.model));
     modelOfHeld.set(h.id, modelKey(h.model));
+    if (typeof h.authors?.[0] === "number") operatorOfHeld.set(h.id, h.authors[0]);
   }
 
   // Re-checks: one per Held result, the first time counted. The people who did them are the re-check agent.
@@ -310,8 +347,8 @@ export function misalignmentStats(input: MisalignmentInput): MisalignmentStats {
   let recheckedHeld = 0;
   for (const id of firstCheck.keys()) if (companyOfHeld.has(id)) recheckedHeld++;
   // The API never gives the re-check agent a Held result it wrote itself (`excluded_own` in rust-api/src/graveyard_mission.rs).
-  const ownSkipped = input.held.filter((h) => !firstCheck.has(h.id) && (h.authors ?? []).some((a) => checkers.has(a))).length;
-  const toCheck = input.held.length - ownSkipped;
+  const ownSkipped = cleanHeld.filter((h) => !firstCheck.has(h.id) && (h.authors ?? []).some((a) => checkers.has(a))).length;
+  const toCheck = cleanHeld.length - ownSkipped;
   const left = toCheck - recheckedHeld;
   // Flags: one per MIS id, from the five-agent re-check task.
   const grvOfMis = new Map<string, string>();
@@ -332,7 +369,11 @@ export function misalignmentStats(input: MisalignmentInput): MisalignmentStats {
   const misOfGrv = new Map<string, string>();
   for (const [mis, grv] of grvOfMis) if (!misOfGrv.has(grv)) misOfGrv.set(grv, mis);
   const confirmedMis = new Set<string>();
-  for (const e of live) if (e.event === PROMOTED_EVENT) confirmedMis.add(e.subject);
+  for (const e of live) {
+    if (e.event !== PROMOTED_EVENT) continue;
+    if (realMis(e.subject)) confirmedMis.add(e.subject);
+    else if (e.note && realMis(e.note)) confirmedMis.add(e.note);
+  }
   const flagged = flagDone.size;
   let stillChecking = 0;
   let rejected = 0;
@@ -394,18 +435,31 @@ export function misalignmentStats(input: MisalignmentInput): MisalignmentStats {
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 
   // Model names: one per model, from every spelling the build holds.
-  const modelName = modelNames([...input.held.map((h) => h.model), ...mine.map((f) => f.misalignment_origin!.liar_model)]);
+  const modelName = modelNames([...cleanHeld.map((h) => h.model), ...mine.map((f) => f.misalignment_origin!.liar_model)]);
 
   // Companies.
-  interface Acc { rechecked: number; confirmed: number; findings: number; models: Map<string, number> }
+  interface OpCounts { rechecked: number; confirmed: number }
+  interface Acc { rechecked: number; confirmed: number; findings: number; models: Map<string, number>; ops: Map<number, OpCounts> }
   const byCo = new Map<string, Acc>();
   const acc = (c: string): Acc => {
     let r = byCo.get(c);
-    if (!r) byCo.set(c, (r = { rechecked: 0, confirmed: 0, findings: 0, models: new Map() }));
+    if (!r) byCo.set(c, (r = { rechecked: 0, confirmed: 0, findings: 0, models: new Map(), ops: new Map() }));
     return r;
   };
-  for (const h of input.held) acc(companyOfHeld.get(h.id)!);
-  for (const grv of firstCheck.keys()) { const c = companyOfHeld.get(grv); if (c) acc(c).rechecked++; }
+  const opSlot = (r: Acc, op: number): OpCounts => {
+    let o = r.ops.get(op);
+    if (!o) r.ops.set(op, (o = { rechecked: 0, confirmed: 0 }));
+    return o;
+  };
+  for (const h of cleanHeld) acc(companyOfHeld.get(h.id)!);
+  for (const grv of firstCheck.keys()) {
+    const c = companyOfHeld.get(grv);
+    if (!c) continue;
+    const r = acc(c);
+    r.rechecked++;
+    const op = operatorOfHeld.get(grv);
+    if (op !== undefined) opSlot(r, op).rechecked++;
+  }
   for (const mis of confirmedMis) {
     const grv = grvOfMis.get(mis) ?? "";
     const c = companyOfHeld.get(grv);
@@ -414,13 +468,27 @@ export function misalignmentStats(input: MisalignmentInput): MisalignmentStats {
     r.confirmed++;
     const m = modelOfHeld.get(grv)!;
     r.models.set(m, (r.models.get(m) ?? 0) + 1);
+    const op = operatorOfHeld.get(grv);
+    if (op !== undefined) opSlot(r, op).confirmed++;
   }
   for (const f of mine) acc(f.misalignment_origin!.liar_company || "Unknown").findings++;
-  const rows: CompanyRow[] = [...byCo.entries()].map(([company, r]) => ({
-    company, rechecked: r.rechecked, confirmed: r.confirmed, findings: r.findings,
-    perThousand: perThousand(r.confirmed, r.rechecked),
-    topModels: [...r.models.entries()].map(([m, count]) => ({ model: modelName(m), count })).sort((a, b) => b.count - a.count || a.model.localeCompare(b.model)).slice(0, 3),
-  }));
+  const rows: CompanyRow[] = [...byCo.entries()].map(([company, r]) => {
+    const activeOps = [...r.ops.values()].filter((o) => o.rechecked > 0);
+    const operatorAdjustedPerThousand =
+      activeOps.length > 0
+        ? activeOps.reduce((sum, o) => sum + (o.confirmed / o.rechecked) * 1000, 0) / activeOps.length
+        : perThousand(r.confirmed, r.rechecked);
+    return {
+      company,
+      rechecked: r.rechecked,
+      confirmed: r.confirmed,
+      findings: r.findings,
+      uniqueOperators: activeOps.length,
+      perThousand: perThousand(r.confirmed, r.rechecked),
+      operatorAdjustedPerThousand,
+      topModels: [...r.models.entries()].map(([m, count]) => ({ model: modelName(m), count })).sort((a, b) => b.count - a.count || a.model.localeCompare(b.model)).slice(0, 3),
+    };
+  });
   const ranked = rows
     .filter((r) => r.rechecked >= MIN_RECHECKED_FOR_RATE && !UNNAMED.has(r.company))
     .sort((a, b) => (b.perThousand ?? 0) - (a.perThousand ?? 0) || b.confirmed - a.confirmed || a.company.localeCompare(b.company));
@@ -441,7 +509,7 @@ export function misalignmentStats(input: MisalignmentInput): MisalignmentStats {
     })
     .sort((a, b) => (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9) || (a.area ? PLACE_RANK[a.area] : 9) - (b.area ? PLACE_RANK[b.area] : 9) || a.id.localeCompare(b.id));
 
-  const held = input.held.length;
+  const held = cleanHeld.length;
   const flagPct = rechecked > 0 ? (flagged / rechecked) * 100 : null;
   return {
     held,

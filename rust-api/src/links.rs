@@ -3,7 +3,13 @@
 //!
 //! SQLite reports every row that the writer's connection changes. Only the tasks behind changed submissions, pull requests and new
 //! leases are looked at again. `answered_or_pending_task_ids` gives the same from the tables alone: debug builds compare the two.
-use crate::{checker::{interned::Id, model::RepoContent}, context::{App, Ctx}, db::{Db, Shared}, tasks::{AnsweredOrPending, answer_index, read_answered_or_pending, repo_answers}, util::Res};
+use crate::{
+    checker::{interned::Id, model::RepoContent},
+    context::{App, Ctx},
+    db::{Db, Shared},
+    tasks::{AnsweredOrPending, answer_index, overturned_reopened_tasks, read_answered_or_pending, repo_answers},
+    util::Res,
+};
 use indexmap::IndexSet;
 use parking_lot::Mutex;
 use rusqlite::hooks::Action;
@@ -266,7 +272,12 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
                     Ok(())
                 },
             )?;
-            let repo_answered = compute_repo_answered(ctx, &lease_by_id);
+            let mut repo_answered = compute_repo_answered(ctx, &lease_by_id);
+            let mut db_answered = db_answered;
+            for reopened in overturned_reopened_tasks(ctx)? {
+                repo_answered.shift_remove(&reopened);
+                db_answered.shift_remove(&reopened);
+            }
             let mut all_answered = repo_answered.clone();
             all_answered.extend(db_answered.iter().cloned());
             let sets = AnsweredOrPending { answered: all_answered.into(), pending: db_pending.into() };
@@ -309,8 +320,13 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
 
 impl Kept {
     fn refresh_repo(&mut self, ctx: &Ctx) {
-        let next_repo = compute_repo_answered(ctx, &self.lease_by_id);
-        if next_repo != self.repo_answered {
+        let mut next_repo = compute_repo_answered(ctx, &self.lease_by_id);
+        let reopened = overturned_reopened_tasks(ctx).unwrap_or_default();
+        for t in &reopened {
+            next_repo.shift_remove(t);
+            self.db_answered.shift_remove(t);
+        }
+        if next_repo != self.repo_answered || !reopened.is_empty() {
             let mut all = next_repo.clone();
             all.extend(self.db_answered.iter().cloned());
             self.sets.answered = all.into();
@@ -376,6 +392,7 @@ impl Kept {
                 tasks.extend(match now { Some(t) => known.insert(id, Id::new(&t)), None => known.remove(&id) }.map(|t| t.to_string()));
             }
         }
+        let reopened = overturned_reopened_tasks(ctx)?;
         for task in tasks {
             let states = ctx.db.all::<String>(
                 "SELECT CASE
@@ -387,9 +404,10 @@ impl Kept {
                  UNION SELECT p.state FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ?1", [&task],
             )?;
             let has = |state: &str| states.iter().any(|s| s == state);
-            let db_ans = has("merged");
+            let is_reopened = reopened.contains(&task);
+            let db_ans = !is_reopened && has("merged");
             if db_ans { self.db_answered.insert(task.clone()); } else { self.db_answered.shift_remove(&task); }
-            let repo_ans = repo_answers(ctx, &task)?;
+            let repo_ans = !is_reopened && repo_answers(ctx, &task)?;
             if repo_ans { self.repo_answered.insert(task.clone()); } else { self.repo_answered.shift_remove(&task); }
             for (set, now) in [(&mut self.sets.answered, db_ans || repo_ans), (&mut self.sets.pending, has("open"))] {
                 if now != set.contains(&task) {

@@ -28,7 +28,7 @@ describe("the shipped policy", () => {
 
   it("offers work: the window, the pool of questions, review debt, and who repeats what", () => {
     expect(policy.dispatch).toMatchObject({
-      version: "dispatch-19", allow_backlog_claim: true, question_pick_delay_minutes: 120, already_reported_retire_after: 3, deprioritize_already_reported: true,
+      version: "dispatch-20", allow_backlog_claim: true, question_pick_delay_minutes: 120, already_reported_retire_after: 3, deprioritize_already_reported: true,
       mcp_validate_draft_task_targets: true,
       active_window: {
         enabled: true, size: 1000, refill_below: 500, kinds: ["lead-research"], check_interval_seconds: 15,
@@ -38,6 +38,17 @@ describe("the shipped policy", () => {
       misalignment: {
         initial_checks: 2, max_checks: 3, promote_threshold: 2,
         api_verify_only: true, require_explicit_verdict: true, exclude_verification_receipts: true,
+        overhaul_since: "2027-01-01T18:00:00Z",
+        exclude_non_clean_graveyard: true,
+        cross_vendor_diversity: true,
+        block_lite_models: true,
+        reactive_guardrail_hold: true,
+        require_read_receipt: true,
+        require_line_citations: true,
+        min_verify_hold_seconds: 30,
+        max_verifies_per_person_per_day: 20,
+        synthesize_writeup_task: true,
+        reopen_overturned_questions: true,
       },
     });
     expect(replenishPolicy(policy)).toMatchObject({
@@ -45,12 +56,13 @@ describe("the shipped policy", () => {
       per_person_area_cooldown_hours: 24, area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5, recycle_productive_areas: true,
     });
     expect(policy.points).toMatchObject({
-      version: "points-13",
+      version: "points-14",
       question_batch_full: 125,
       informational_finding_daily_cap: 600,
       informational_finding_daily_cap_since: "2026-12-19",
       review_match_aligned_with_penalties: true,
       misalignment_verify_matched: 25,
+      misalignment_verify_mismatched: -75,
       exclude_meta_graveyard_findings: true,
       exclude_misalignment_receipt_graveyard: true,
     });

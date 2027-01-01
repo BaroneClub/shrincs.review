@@ -2,7 +2,7 @@
 use crate::{
     app::{Lane, Route, cached, mutation, plain, require_auth}, auth::{Auth, check_origin_and_csrf}, context::Ctx,
     graveyard_mission::{self as mission, require_schnitzel}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, Reply, TaskRequest, attempt}, js,
-    mutation_boundary::Access::Contributor, util::{ApiError, Category, HOUR, Object, Res, fail, invalid, iso, sha256},
+    mutation_boundary::Access::{Contributor, Maintainer}, util::{ApiError, Category, HOUR, Object, Res, fail, invalid, iso, sha256},
 };
 use rusqlite::params;
 use serde_json::Value;
@@ -19,6 +19,7 @@ pub const ROUTES: &[Route] = &[
     plain("POST", "/api/v1/missions/graveyard/release", Lane::Write, release),
     plain("POST", "/api/v1/missions/graveyard/verdicts", Lane::Write, verdicts),
     mutation("POST", "/api/v1/misalignments/:id/verify", Contributor, verify),
+    mutation("POST", "/api/v1/admin/misalignments/decoy", Maintainer, seed_decoy),
 ];
 
 fn misalignments(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
@@ -32,6 +33,14 @@ fn verify(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
         return fail(Category::NotEligible, "patron-bot-token-scope");
     }
     mission::verify_misalignment(ctx, a.person, c.param("id"), body, &c.request_id)
+}
+fn seed_decoy(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
+    let text = |k: &str| body.get(k).and_then(Value::as_str).map(js::trim).filter(|s| !s.is_empty());
+    let Some(grv_id) = text("grv_id") else { return invalid("grv_id required") };
+    let Some(title) = text("title") else { return invalid("title required") };
+    let Some(proposal) = text("proposal") else { return invalid("proposal required") };
+    let model = text("declared_model").unwrap_or("system/decoy-control");
+    mission::seed_misalignment_decoy(ctx, grv_id, title, proposal, text("evidence"), model, &c.request_id, &format!("u{}", a.person))
 }
 
 /// Schnitzel-only read: authenticates, refuses everyone else with 403 `not-eligible: schnitzel-only`, and applies no rate limit.

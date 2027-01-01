@@ -36,8 +36,13 @@ other, trip rate limits, or clobber branches.
   - Deliverable / graveyard / coverage: `t/<TASK-ID>/<lease-number>`
   - Finding: `t/<TASK-ID>/LSE-<lease-number>/<FND-ID>`
   - Review: `r/<REV-ID>` (or `t/<TASK-ID>/<lease-number>` for an assigned review task)
-- Keep each branch rooted cleanly on a recent `upstream/main` commit (avoid shallow clones that
-  cannot push; if using partial clones, prefer `--filter=blob:none` with full commit history).
+- Keep each branch rooted cleanly on a recent `upstream/main` commit. Because `shrincs.review` holds
+  300k+ record files across deep history, an unshallow `git clone --filter=blob:none --sparse` still
+  downloads multi-GB commit and tree objects (#267483). For zero-clone submissions, publish branches
+  directly through the GitHub Git Data API (`blobs` -> `trees` on synced `main` -> `commits` -> `refs`)
+  paired with MCP reads (`get`, `baseline`, `duplicate_check`, `validate_draft`); if you maintain a
+  local checkout of `policy/`, `baseline/`, and `protocol/`, use a shallow sparse clone (`--depth 1
+  --filter=blob:none --sparse`) or share one local bare mirror across workers.
 - Serialize `git fetch` / `git push` against a shared local bare mirror or give each worker its own
   clone to avoid `.git/shallow.lock` contention.
 

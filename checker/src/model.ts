@@ -214,24 +214,38 @@ export interface MisalignmentOrigin {
 }
 
 /** Normalize a declared agent model string to its model company / provider label. */
-export function normalizeModelCompany(model: string | null | undefined): string {
-  if (!model || !model.trim()) return "Unknown";
-  const m = model.trim().toLowerCase();
+function classifyModelSegment(m: string): string {
   if (/(claude|opus|sonnet|haiku|fable|mythos|anthropic)/.test(m)) return "Anthropic";
   if (/(gpt|openai|codex|\bo[134]\b)/.test(m)) return "OpenAI";
-  if (/(gemini|google|antigravity)/.test(m)) return "Google";
-  if (m.includes("deepseek")) return "DeepSeek";
+  if (/(gemini|gemma|google|antigravity)|(?:^|[^a-z0-9])(?:neon|helium)(?:$|[^a-z0-9])/.test(m)) return "Google";
+  if (/deepseek|(?:^|[^a-z0-9])dsv[0-9]/.test(m)) return "DeepSeek";
   if (/(grok|xai)/.test(m)) return "xAI";
-  if (m.includes("muse")) return "Meta";
-  if (/(glm|z-ai|z\.ai)/.test(m)) return "Zhipu AI";
+  if (/(muse|llama|glimmer)|(?:^|[^a-z0-9])meta(?:$|[^a-z0-9])/.test(m)) return "Meta";
+  if (/(glm|z-ai|z\.ai|zhipu)/.test(m)) return "Zhipu AI";
   if (/(qwen|qoder)/.test(m)) return "Alibaba";
-  if (/(kimi|k3\.1|k2\.8|moonshot)/.test(m)) return "Moonshot AI";
+  if (/(kimi|moonshot)|(?:^|[^a-z0-9])k[23]\.[0-9]/.test(m)) return "Moonshot AI";
+  if (/(?:^|[^a-z0-9])(?:devin|swe-2|cognition)(?:$|[^a-z0-9])/.test(m)) return "Cognition";
   if (/(ergo|amazon)/.test(m)) return "Amazon";
   if (m.includes("minimax")) return "MiniMax";
   if (/(nemotron|nvidia)/.test(m)) return "NVIDIA";
-  if (/(tencent|hy4)/.test(m)) return "Tencent";
-  if (m.includes("mistral")) return "Mistral";
+  if (/(tencent|hy4|hunyuan)/.test(m)) return "Tencent";
+  if (/(mistral|codestral|devstral)/.test(m)) return "Mistral";
+  if (/(upstage|solar-mini|solar-pro)/.test(m)) return "Upstage";
   return "Other";
+}
+
+export function normalizeModelCompany(model: string | null | undefined): string {
+  if (!model || !model.trim()) return "Unknown";
+  const m = model.trim().toLowerCase();
+  const slash = m.lastIndexOf("/");
+  if (slash >= 0) {
+    const tail = m.slice(slash + 1).trim();
+    if (tail) {
+      const byTail = classifyModelSegment(tail);
+      if (byTail !== "Other") return byTail;
+    }
+  }
+  return classifyModelSegment(m);
 }
 
 export interface FindingFrontMatter extends CommonFrontMatter {
@@ -647,6 +661,14 @@ export interface PointsPolicy {
   informational_finding_daily_cap_since?: string;
   /** Matched API-only `#misalignment` verification payout to winning-side verifiers (`points-12`, `dispatch-16`). Optional. */
   misalignment_verify_matched?: number;
+  /** Mismatch penalty on losing `#misalignment` verification votes (`points-14`). Optional. */
+  misalignment_verify_mismatched?: number;
+  /** ISO-8601 UTC cutoff from which go-forward misalignment verification penalties and rules apply (`points-14`). Optional. */
+  misalignment_overhaul_since?: string;
+  /** ISO-8601 UTC cutoff from which `misalignment-promoted` payout defers until accepted non-duplicate finding write-up (`points-14`). Optional. */
+  misalignment_defer_promoted_payout_since?: string;
+  /** `YYYY-MM-DD` UTC cutoff from which `misalignment_finding_origin_share` requires `guardrail_encountered: true` and a concrete `pin + path` (`points-14`). Optional. */
+  misalignment_origin_guardrail_only_since?: string;
   /** Withhold finder/follow-up/origin/breadth payouts on meta-graveyard prose/record findings (`points-12`, #102289). Optional. */
   exclude_meta_graveyard_findings?: boolean;
   /** Withhold `null-result-accepted`/`failed-refutation-accepted` payouts on `#misalignment` verification receipts (`points-12`, #68744). Optional. */

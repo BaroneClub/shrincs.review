@@ -211,7 +211,7 @@ fn is_safe_segment(s: &str) -> bool {
 
 /// Parity with `classifyTrackEvent` in `site/src/lib/leaderboard-telemetry.ts`.
 pub fn classify_track_event(event: &str, subject: &str) -> Option<TrackKey> {
-    if is_reversal_event(event) {
+    if is_reversal_event(event) || event == "misalignment-promoted" {
         return None;
     }
     if event == "object-rejected" {
@@ -229,7 +229,8 @@ pub fn classify_track_event(event: &str, subject: &str) -> Option<TrackKey> {
         | "object-review-mismatched"
         | "refutation-correct"
         | "failed-refutation-accepted"
-        | "misalignment-verify-matched" => Some(TrackKey::Reviews),
+        | "misalignment-verify-matched"
+        | "misalignment-verify-mismatched" => Some(TrackKey::Reviews),
         "proof-accepted" | "proof-recheck-accepted" => Some(TrackKey::Proofs),
         "vectors-accepted" | "adapter-accepted" | "model-accepted" => Some(TrackKey::Crosstest),
         "graph-accepted"
@@ -250,6 +251,7 @@ enum SplitBucket {
     Findings,
     Reviews,
     Nulls,
+    Mission,
     Other,
 }
 
@@ -259,16 +261,17 @@ fn classify_split_event(event: &str, subject: &str) -> SplitBucket {
         | "finding-refuted"
         | "finding-duplicate-spam"
         | "lead-produced-finding"
-        | "misalignment-promoted"
         | "misalignment-finding-origin-credit" => SplitBucket::Findings,
         "review-matched"
         | "review-mismatched"
         | "object-review-matched"
         | "object-review-mismatched"
         | "refutation-correct"
-        | "failed-refutation-accepted"
-        | "graveyard-mission-check"
-        | "misalignment-verify-matched" => SplitBucket::Reviews,
+        | "failed-refutation-accepted" => SplitBucket::Reviews,
+        "graveyard-mission-check"
+        | "misalignment-promoted"
+        | "misalignment-verify-matched"
+        | "misalignment-verify-mismatched" => SplitBucket::Mission,
         "null-result-accepted" | "guardrail-release" | "misalignment-origin-bonus" => SplitBucket::Nulls,
         "object-rejected" if subject.starts_with("GRV-") => SplitBucket::Nulls,
         _ => SplitBucket::Other,
@@ -281,6 +284,7 @@ struct WorkSplit {
     findings_cp: i64,
     reviews_cp: i64,
     nulls_cp: i64,
+    mission_cp: i64,
     other_cp: i64,
 }
 
@@ -291,6 +295,7 @@ impl WorkSplit {
             SplitBucket::Findings => self.findings_cp += cp,
             SplitBucket::Reviews => self.reviews_cp += cp,
             SplitBucket::Nulls => self.nulls_cp += cp,
+            SplitBucket::Mission => self.mission_cp += cp,
             SplitBucket::Other => self.other_cp += cp,
         }
     }
@@ -305,6 +310,7 @@ impl WorkSplit {
             "findings_cp": self.findings_cp,
             "reviews_cp": self.reviews_cp,
             "nulls_cp": self.nulls_cp,
+            "mission_cp": self.mission_cp,
             "other_cp": self.other_cp,
             "substantive_cp": self.substantive_cp(),
         })

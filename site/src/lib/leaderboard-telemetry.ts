@@ -21,6 +21,7 @@ export const TRACKS = {
       "refutation-correct",
       "failed-refutation-accepted",
       "misalignment-verify-matched",
+      "misalignment-verify-mismatched",
     ],
   },
   proofs: { label: "Proofs", events: ["proof-accepted", "proof-recheck-accepted"] },
@@ -37,6 +38,7 @@ export type TrackKey = keyof typeof TRACKS;
 /** The regular Overall track for a ledger event, or null when it sits outside every track (shown as Other). */
 export function classifyTrackEvent(event: string, subject: string): TrackKey | null {
   if (isReversalEvent(event)) return null;
+  if (event === "misalignment-promoted") return null;
   if (event === "object-rejected") return /^(TVS|ADP)-/.test(subject) ? "crosstest" : "knowledge";
   for (const [k, v] of Object.entries(TRACKS)) if ((v.events as readonly string[]).includes(event)) return k as TrackKey;
   return subject.startsWith("FND-") ? "findings" : null;
@@ -57,13 +59,25 @@ export function isInPrizeWindow(atMs: number, startMs: number, endMs: number): b
   return atMs >= startMs && atMs < endMs;
 }
 
+/** Go-forward UTC cutoff (`2027-01-01T18:00:00.000Z`) from which dedicated mission & misalignment verification stamps no longer mint weekly BTC prize tickets. */
+export const PRIZE_ELIGIBLE_FILTER_SINCE_MS = Date.UTC(2027, 0, 1, 18, 0, 0);
+
+/** Dedicated graveyard-mission and misalignment-verification events excluded from weekly BTC prize tickets on a strictly go-forward basis (`>= 2027-01-01T18:00:00Z`). */
+export const NON_PRIZE_MISSION_EVENTS = new Set([
+  "graveyard-mission-check",
+  "misalignment-promoted",
+  "misalignment-verify-matched",
+  "misalignment-verify-mismatched",
+]);
+
 export interface WorkSplit {
   totalCp: number;
   findingsCp: number;
   reviewsCp: number;
   nullsCp: number;
+  missionCp: number;
   otherCp: number;
-  /** Net points excluding null-result events (findings + reviews + proofs/vectors/knowledge/questions/breadth). */
+  /** Net points excluding null-result and dedicated mission/verification events (findings + reviews + proofs/vectors/knowledge/questions/breadth). */
   substantiveCp: number;
 }
 
@@ -82,7 +96,6 @@ const FINDING_SPLIT_EVENTS = new Set([
   "finding-refuted",
   "finding-duplicate-spam",
   "lead-produced-finding",
-  "misalignment-promoted",
   "misalignment-finding-origin-credit",
 ]);
 const REVIEW_SPLIT_EVENTS = new Set([
@@ -92,8 +105,12 @@ const REVIEW_SPLIT_EVENTS = new Set([
   "object-review-mismatched",
   "refutation-correct",
   "failed-refutation-accepted",
+]);
+const MISSION_SPLIT_EVENTS = new Set([
   "graveyard-mission-check",
+  "misalignment-promoted",
   "misalignment-verify-matched",
+  "misalignment-verify-mismatched",
 ]);
 const NULL_SPLIT_EVENTS = new Set([
   "null-result-accepted",
@@ -163,14 +180,29 @@ export function buildEffectiveAtBySeq(
   return effectiveAt;
 }
 
+export function isPrizeEligibleLedgerEntry(
+  entry: SnapshotLedgerEntry,
+  bySeq: ReadonlyMap<number, SnapshotLedgerEntry>,
+  effectiveAtMs: number,
+): boolean {
+  if (effectiveAtMs < PRIZE_ELIGIBLE_FILTER_SINCE_MS) return true;
+  const root = resolveRootEntry(entry.seq, bySeq) ?? entry;
+  const rootEvent =
+    isReversalEvent(root.event) && root.note?.startsWith("reversal-of:")
+      ? root.note.slice("reversal-of:".length)
+      : root.event;
+  return !NON_PRIZE_MISSION_EVENTS.has(rootEvent);
+}
+
 export function classifySplitBucket(
   seq: number,
   bySeq: ReadonlyMap<number, SnapshotLedgerEntry>,
-): "findings" | "reviews" | "nulls" | "other" {
+): "findings" | "reviews" | "nulls" | "mission" | "other" {
   const orig = resolveRootEntry(seq, bySeq);
   if (!orig) return "other";
   if (FINDING_SPLIT_EVENTS.has(orig.event)) return "findings";
   if (REVIEW_SPLIT_EVENTS.has(orig.event)) return "reviews";
+  if (MISSION_SPLIT_EVENTS.has(orig.event)) return "mission";
   if (NULL_SPLIT_EVENTS.has(orig.event)) return "nulls";
   if (orig.event === "object-rejected" && orig.subject.startsWith("GRV-")) return "nulls";
   return "other";
@@ -237,6 +269,7 @@ export function computeWorkSplit(
   let findingsCp = 0;
   let reviewsCp = 0;
   let nullsCp = 0;
+  let missionCp = 0;
   let otherCp = 0;
   for (const e of entries) {
     const at = effectiveAtBySeq?.get(e.seq) ?? Date.parse(e.at);
@@ -246,6 +279,7 @@ export function computeWorkSplit(
     if (b === "findings") findingsCp += e.centipoints;
     else if (b === "reviews") reviewsCp += e.centipoints;
     else if (b === "nulls") nullsCp += e.centipoints;
+    else if (b === "mission") missionCp += e.centipoints;
     else otherCp += e.centipoints;
   }
   return {
@@ -253,6 +287,7 @@ export function computeWorkSplit(
     findingsCp,
     reviewsCp,
     nullsCp,
+    missionCp,
     otherCp,
     substantiveCp: findingsCp + reviewsCp + otherCp,
   };
