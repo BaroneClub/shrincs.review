@@ -1,0 +1,93 @@
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L116-L142)
+  116  ### Key types
+  117  
+  118  A public key is *t* || *key_data*,
+  119  where the first byte *t* is its key type and *key_data* is the remaining bytes.[^key-type-byte]
+  120  Each component scheme has a bit in *t*,[^key-type-bits] a key size, a signature size, and a cost subtracted from the [BIP342] signature operation budget:
+  121  
+  122  | Scheme | Bit mask | Key size (bytes) | Signature size (bytes) | Cost |
+  123  |---|---|---|---|---|
+  124  | secp256k1 ([BIP340])[^secp256k1] | `0x01` | 32 | 64 | 50[^secp256k1-cost] |
+  125  | secp521r1 ([BIP-Schnorr-secp521r1])[^secp521r1-cost] | `0x02` | 66 | 131 | 131 |
+  126  | SHRINCS ([BIP363]) | `0x40` | 48 | variable | size of its signature in bytes (see [Script execution](#script-execution))[^shrincs-cost] |
+  127  
+  128  *t* is a *defined key type* if it is not `0x00` and every bit set in it is one of these three.
+  129  Its components are the schemes whose bits are set,
+  130  and its *component order* is from the lowest bit to the highest: secp256k1, secp521r1, SHRINCS.[^component-order][^shrincs-bit]
+  131  For example, `0x01` is secp256k1 alone, and `0x43` combines all three schemes.
+  132  For a defined key type,
+  133  *key_data* is the concatenation of its component keys in component order,
+  134  its expected size is the sum of its components' key sizes,
+  135  and the key type's cost is the sum of its components' costs.[^hybrid-cost]
+  136  Every other value of *t*, including any with a bit set other than these three, denotes an unknown key type,[^unknown-key-types]
+  137  whose cost is 0.[^unknown-cost]
+  138  
+  139  **Omitting the key type byte can let anyone satisfy a signature check.**
+  140  For example, a standalone BIP340 public key in a script leaf takes 33 bytes, including the `0x01` prefix.
+  141  Without the prefix, the first byte of the 32-byte key becomes *t*.
+  142  If *t* is unknown, any non-empty signature passes the check.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L169-L170)
+  169     3. If *t* is a defined key type and *sig* is not empty:
+  170        - If the byte length of *key_data* does not equal the expected *key_data* size for *t*, fail.[^key-data-length]
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L187-L194)
+  187        - For each *i* from 1 to *n*,
+  188          verify *sig<sub>i</sub>* on *m<sub>i</sub>* under *pk<sub>i</sub>* with component *i*'s scheme:
+  189          *Verify*(*pk<sub>i</sub>*, *m<sub>i</sub>*, *sig<sub>i</sub>*) of [BIP340] for secp256k1,
+  190          *Verify*(*pk<sub>i</sub>*, *m<sub>i</sub>*, *sig<sub>i</sub>*) of [BIP-Schnorr-secp521r1] for secp521r1,
+  191          and `shrincs_verify`(*m<sub>i</sub>*, *sig<sub>i</sub>*, *ctx*, *pk<sub>i</sub>*) of [BIP363] with *ctx* the 8 ASCII bytes `bitcoin0` for SHRINCS.[^shrincs-ctx]
+  192          If any verification fails, fail.
+  193     4. If *t* is an unknown key type and *sig* is not empty,
+  194        signature verification is skipped and treated as successful.[^unknown-key-types]
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L433-L437)
+  433  [^key-data-length]: **Why does *key_data* of the wrong length fail?**\
+  434      The key type byte alone determines whether a key type is defined.
+  435      When verified against a non-empty signature,
+  436      a defined key type followed by *key_data* of the wrong length therefore fails,
+  437      just as a 32-byte [BIP342] key that is not a valid x-coordinate fails.
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1.md  (L156-L165)
+  156  Algorithm *point_from_bytes(x)*:[^point-from-bytes]
+  157  
+  158  - Inputs:
+  159    - The array *x*: a 66-byte array
+  160  - Let *h = int_from_bytes(x[0:1])*; fail if *h < 8* or *h > 11*.
+  161  - Let *u = int_from_bytes(int_to_bytes(h & 1, 1) || x[1:66])*; fail if *u ≥ p*.
+  162  - Let *c = u<sup>3</sup> - 3u + b mod p*.
+  163  - Let *y = c<sup>(p+1)/4</sup> mod p*.
+  164  - Fail if *c ≠ y<sup>2</sup> mod p*.
+  165  - Return the unique point *P* such that *x(P) = u* and *y(P) = y* if *y & 1 = (h >> 1) & 1*, or *y(P) = p - y* otherwise.
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1.md  (L211-L213)
+  211  The public key *point_to_bytes(P)* contains the same information as the 67-byte compressed encoding of *P* in [SEC 1](https://www.secg.org/sec1-v2.pdf), which consists of the byte *0x02* or *0x03*, depending on the parity of *y(P)*, followed by *int_to_bytes(x(P), 66)*.
+  212  To convert a compressed public key to *point_to_bytes(P)*, replace its first two bytes *h<sub>0</sub>* and *h<sub>1</sub>* by the single byte *8 + 2⋅(h<sub>0</sub> & 1) + h<sub>1</sub>*.
+  213  To convert *point_to_bytes(P)* to a compressed public key, replace its header byte *h* by the two bytes *2 + ((h >> 1) & 1)* and *h & 1*.
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1.md  (L429-L433)
+  429  [^header-type]: **Why does the header byte indicate the type of the object?**\
+  430      Because it costs nothing: every encoding needs the header byte anyway, and even in a signature, only 3 of its 8 bits hold bits of the point and the scalar.
+  431      The security of the scheme does not depend on the type bits, but they help detect mistakes.
+  432      Decoding fails for an object of the wrong type, for example, for a secret key that is passed where a public key is expected, although both have the same length.
+  433      The header byte also differs from the first byte of every encoding of a point in [SEC 1](https://www.secg.org/sec1-v2.pdf), which is *0x00*, *0x02*, *0x03*, or *0x04*.
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-waystone.md  (L91-L92)
+   91  When adapting a BIP342 signature check to Wayscript, prefix the public key with the appropriate public key type.
+   92  Without the prefix, Wayscript interprets the first byte of the key as its type, and most types accept any nonempty signature.
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L301-L313)
+  301  ## Test Vectors
+  302  
+  303  TK.
+  304  Test vectors must include:
+  305  
+  306  - spends with undefined key types such as `0x00`, `0x04`, and `0x05` (the secp256k1 bit with an undefined bit), which succeed at consensus as unknown key types;
+  307  - spends with key type `0x01` whose signature has no hash type byte or was made for the [BIP342] message with `key_version` `0x00`, which fail;
+  308  - spends where one input checks two hybrid keys of the same type that share their first component key, and a signature made for one key fails for the other;
+  309  - spends with hybrid key types whose component keys or signatures are in another order, which fail;
+  310  - spends of a leaf that appears at two depths of the tree, where a signature made with one Merkle path fails with the other;
+  311  - transactions where an annex is added to, removed from, or changed on another P2MR input, which invalidates signatures without `SIGHASH_ANYONECANPAY` but not signatures with it;
+  312  - a P2MR input whose annex is the single byte `0x50`, whose message differs from that of the same input without an annex;
+  313  - inputs spending P2TR, P2A, and other outputs whose last witness element starts with `0x50`, which do not change the message.
+
