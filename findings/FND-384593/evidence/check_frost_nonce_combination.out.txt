@@ -1,0 +1,13 @@
+Command: python3 -I check_frost_nonce_combination.py
+
+sum above order: (N-2)G + 5G == 3G: True
+partial 1 verifies: True
+partial 2 verifies: True
+nonce coefficient b: 0x82bbbd7bea301dda6e13f821836735920e0abf73891bf7994d9c3548a47585b5
+challenge e: 0x7b41426d604fa8d63b1e1830219767b3dee0009e999f7da8efe94be848b03cba
+aggregate scalar equals e*threshold_secret: True
+aggregate satisfies sG == G + eQ: False
+sG differs from the required point by -G: True
+threshold secret recovered as s/e: 1
++1 equation-only control (not a remediation): True
+threshold secret recovered after +1 control: 1
