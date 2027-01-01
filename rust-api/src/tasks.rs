@@ -172,6 +172,8 @@ pub(crate) struct AnswerIndex {
     lease_of: FxHashMap<Id, Id>,
     /// Record ID → its explicit `TASK-...` ID (from `task` or `subject`), when one is named.
     task_of: FxHashMap<Id, Id>,
+    /// Record ID → all keys in `by_task` that list this record (exact inverse of `by_task`).
+    tasks_of: FxHashMap<Id, Vec<Id>>,
     /// Record ID → its author GitHub user IDs, used when a record omits the optional `lease` field.
     authors_of: FxHashMap<Id, Box<[i64]>>,
 }
@@ -183,10 +185,17 @@ impl AnswerIndex {
         }
     }
 
+    fn put_task(&mut self, task: &str, id: &str) {
+        if !task.is_empty() {
+            Self::put(&mut self.by_task, task, id);
+            self.tasks_of.entry(id.into()).or_default().push(task.into());
+        }
+    }
+
     fn add(&mut self, r: &RecordFile, task: Option<&str>) {
         let Some(id) = r.str("id") else { return };
         let lease = r.str("lease").unwrap_or("");
-        Self::put(&mut self.by_task, task.unwrap_or(""), id);
+        self.put_task(task.unwrap_or(""), id);
         Self::put(&mut self.by_lease, lease, id);
         if !lease.is_empty() {
             self.lease_of.insert(id.into(), lease.into());
@@ -210,7 +219,7 @@ impl AnswerIndex {
             let foreign = own.is_some() && subject.is_some_and(|s| s.starts_with("TASK-") && Some(s) != own);
             idx.add(g, subject.filter(|_| !foreign));
             if let Some(own) = own {
-                Self::put(&mut idx.by_task, own, g.id());
+                idx.put_task(own, g.id());
                 idx.task_of.insert(g.id().into(), own.into());
             }
         }
@@ -227,7 +236,7 @@ impl AnswerIndex {
         }
         // Each record once, where it was first. Some keys name many thousands, too many to look through at each one.
         let mut seen = FxHashSet::default();
-        for list in idx.by_task.values_mut().chain(idx.by_lease.values_mut()).filter(|l| l.len() > 1) {
+        for list in idx.by_task.values_mut().chain(idx.by_lease.values_mut()).chain(idx.tasks_of.values_mut()).filter(|l| l.len() > 1) {
             seen.clear();
             list.retain(|id| seen.insert(*id));
         }
@@ -825,6 +834,70 @@ pub struct Answer {
     pub merged_at: Option<String>,
 }
 
+fn has_newer_merged_pr_since(ctx: &Ctx, task: &str, promoted_at: &str) -> Res<bool> {
+    ctx.db.exists(
+        "SELECT 1 AS x FROM (
+           SELECT p.updated_at AS m FROM submissions s JOIN leases l ON l.id = s.lease JOIN prs p ON p.pr = s.pr
+           WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged' AND p.updated_at > ?2
+           UNION ALL
+           SELECT p.updated_at AS m FROM prs p JOIN leases l ON l.id = p.lease
+           WHERE l.task = ?1 AND p.state = 'merged' AND p.updated_at > ?2
+         ) LIMIT 1",
+        params![task, promoted_at],
+    )
+}
+
+fn task_repo_answer_records(ctx: &Ctx, idx: &AnswerIndex, task: &str) -> Res<Vec<Id>> {
+    let mut recs: Vec<Id> = idx.by_task.get(task).into_iter().flatten().copied().collect();
+    if !idx.by_lease.is_empty() {
+        for (lease, holder) in ctx.db.all::<(String, i64)>("SELECT id, holder FROM leases WHERE task = ?", [task])? {
+            recs.extend(
+                idx.by_lease
+                    .get(lease.as_str())
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| idx.lease_record_answers(r, task, holder))
+                    .copied(),
+            );
+        }
+    }
+    Ok(recs)
+}
+
+/// O(1) per-task check equivalent to `overturned_reopened_tasks(ctx)?.contains(task)`.
+pub(crate) fn is_overturned_reopened_task(ctx: &Ctx, task: &str) -> Res<bool> {
+    if !crate::graveyard_mission::reopen_overturned_questions_active(ctx) {
+        return Ok(false);
+    }
+    let Some(idx) = answer_index(ctx) else {
+        return Ok(false);
+    };
+    let recs = task_repo_answer_records(ctx, &idx, task)?;
+    if recs.is_empty() {
+        return Ok(false);
+    }
+    let refs: Vec<&str> = recs.iter().copied().map(Id::as_str).collect();
+    let overturned = crate::graveyard_mission::reopened_overturned_graveyard_for(ctx, &refs)?;
+    if overturned.is_empty() {
+        return Ok(false);
+    }
+    let mut latest: Option<&str> = None;
+    for r in &recs {
+        match overturned.get(r.as_str()) {
+            Some(at) => {
+                if latest.is_none_or(|cur| at.as_str() > cur) {
+                    latest = Some(at.as_str());
+                }
+            }
+            None => return Ok(false),
+        }
+    }
+    let Some(promoted_at) = latest else {
+        return Ok(false);
+    };
+    Ok(!has_newer_merged_pr_since(ctx, task, promoted_at)?)
+}
+
 /// Single-answer tasks whose ONLY merged repo answer(s) are promoted-misalignment overturned `GRV-*` records
 /// (under `dispatch-20` `reopen_overturned_questions`) and that have had no newer merged PR since promotion.
 pub(crate) fn overturned_reopened_tasks(ctx: &Ctx) -> Res<HashSet<String>> {
@@ -835,47 +908,95 @@ pub(crate) fn overturned_reopened_tasks(ctx: &Ctx) -> Res<HashSet<String>> {
     let Some(idx) = answer_index(ctx) else {
         return Ok(HashSet::new());
     };
-    let mut has_overturned: HashMap<String, String> = HashMap::new();
-    let mut has_valid: HashSet<String> = HashSet::new();
-    let mut mark = |task: &str, rec: &str| {
-        if let Some(promoted_at) = overturned.get(rec) {
-            let entry = has_overturned.entry(task.to_owned()).or_default();
-            if promoted_at > entry {
-                *entry = promoted_at.clone();
-            }
-        } else {
-            has_valid.insert(task.to_owned());
+    // Start from the overturned GRV-* keys rather than scanning all repo tasks/leases.
+    let mut candidates: HashMap<String, String> = HashMap::new();
+    let note_overturned = |candidates: &mut HashMap<String, String>, task: &str, promoted_at: &str| {
+        let entry = candidates.entry(task.to_owned()).or_default();
+        if promoted_at > entry.as_str() {
+            *entry = promoted_at.to_owned();
         }
     };
-    for (task, recs) in &idx.by_task {
-        for r in recs {
-            mark(task.as_str(), r.as_str());
+    let mut overturned_leases: Vec<&str> = Vec::new();
+    for (grv_id, promoted_at) in &overturned {
+        if let Some(tasks) = idx.tasks_of.get(grv_id.as_str()) {
+            for t in tasks {
+                note_overturned(&mut candidates, t.as_str(), promoted_at);
+            }
+        }
+        if let Some(lease) = idx.lease_of.get(grv_id.as_str()) {
+            overturned_leases.push(lease.as_str());
         }
     }
-    if !idx.by_lease.is_empty() {
-        let ids = js::stringify(&json!(idx.by_lease.keys().collect::<Vec<_>>()));
-        for (lease, task, holder) in ctx.db.all::<(String, String, i64)>("SELECT id, task, holder FROM leases WHERE id IN (SELECT value FROM json_each(?))", [ids])? {
+    if !overturned_leases.is_empty() {
+        overturned_leases.sort_unstable();
+        overturned_leases.dedup();
+        let ids = js::stringify(&json!(overturned_leases));
+        for (lease, task, holder) in ctx.db.all::<(String, String, i64)>(
+            "SELECT id, task, holder FROM leases WHERE id IN (SELECT value FROM json_each(?))",
+            [ids],
+        )? {
             for r in idx.by_lease.get(lease.as_str()).into_iter().flatten().filter(|r| idx.lease_record_answers(r, &task, holder)) {
-                mark(&task, r.as_str());
+                if let Some(promoted_at) = overturned.get(r.as_str()) {
+                    note_overturned(&mut candidates, &task, promoted_at);
+                }
             }
         }
     }
-    let mut out = HashSet::new();
-    for (task, promoted_at) in has_overturned {
-        if has_valid.contains(&task) {
-            continue;
+    // Exclude any candidate task that also has a valid (non-overturned) direct record in `by_task`.
+    candidates.retain(|task, _| {
+        idx.by_task.get(task.as_str()).into_iter().flatten().all(|r| overturned.contains_key(r.as_str()))
+    });
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    // Exclude any candidate task that has a valid (non-overturned) lease-linked record in `by_lease`.
+    if !idx.by_lease.is_empty() {
+        let task_ids = js::stringify(&json!(candidates.keys().collect::<Vec<_>>()));
+        let mut has_valid: HashSet<String> = HashSet::new();
+        for (lease, task, holder) in ctx.db.all::<(String, String, i64)>(
+            "SELECT id, task, holder FROM leases WHERE task IN (SELECT value FROM json_each(?))",
+            [task_ids],
+        )? {
+            if has_valid.contains(&task) {
+                continue;
+            }
+            for r in idx.by_lease.get(lease.as_str()).into_iter().flatten().filter(|r| idx.lease_record_answers(r, &task, holder)) {
+                if !overturned.contains_key(r.as_str()) {
+                    has_valid.insert(task);
+                    break;
+                }
+            }
         }
-        let newer_merged = ctx.db.exists(
-            "SELECT 1 AS x FROM (
-               SELECT p.updated_at AS m FROM submissions s JOIN leases l ON l.id = s.lease JOIN prs p ON p.pr = s.pr
-               WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged' AND p.updated_at > ?2
+        if !has_valid.is_empty() {
+            candidates.retain(|task, _| !has_valid.contains(task));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    // Batched check for any newer merged PR since promotion across all remaining candidates.
+    let task_ids = js::stringify(&json!(candidates.keys().collect::<Vec<_>>()));
+    let latest_merged: HashMap<String, String> = ctx
+        .db
+        .all::<(String, String)>(
+            "SELECT task, MAX(m) FROM (
+               SELECT l.task AS task, p.updated_at AS m
+               FROM submissions s JOIN leases l ON l.id = s.lease JOIN prs p ON p.pr = s.pr
+               WHERE l.task IN (SELECT value FROM json_each(?1))
+                 AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged' AND p.updated_at IS NOT NULL
                UNION ALL
-               SELECT p.updated_at AS m FROM prs p JOIN leases l ON l.id = p.lease
-               WHERE l.task = ?1 AND p.state = 'merged' AND p.updated_at > ?2
-             ) LIMIT 1",
-            params![task, promoted_at],
-        )?;
-        if !newer_merged {
+               SELECT l.task AS task, p.updated_at AS m
+               FROM prs p JOIN leases l ON l.id = p.lease
+               WHERE l.task IN (SELECT value FROM json_each(?1))
+                 AND p.state = 'merged' AND p.updated_at IS NOT NULL
+             ) GROUP BY task",
+            [task_ids],
+        )?
+        .into_iter()
+        .collect();
+    let mut out = HashSet::new();
+    for (task, promoted_at) in candidates {
+        if latest_merged.get(&task).is_none_or(|m| m.as_str() <= promoted_at.as_str()) {
             out.insert(task);
         }
     }
@@ -890,19 +1011,26 @@ pub fn answer_of(ctx: &Ctx, id: &str, kind: &str) -> Res<Option<Answer>> {
     if !is_answerable_kind(ctx, kind) {
         return Ok(None);
     }
-    if overturned_reopened_tasks(ctx)?.contains(id) {
-        return Ok(None);
-    }
-    let overturned = crate::graveyard_mission::reopened_overturned_graveyard_map(ctx)?;
     let idx = answer_index(ctx).unwrap_or_default();
-    let mut records: Vec<String> = idx.by_task.get(id).into_iter().flatten()
-        .filter(|r| !overturned.contains_key(r.as_str()))
-        .map(|r| r.to_string()).collect();
-    for (lease, holder) in ctx.db.all::<(String, i64)>("SELECT id, holder FROM leases WHERE task = ?", [id])? {
-        records.extend(idx.by_lease.get(lease.as_str()).into_iter().flatten()
-            .filter(|r| !overturned.contains_key(r.as_str()) && idx.lease_record_answers(r, id, holder))
-            .map(|r| r.to_string()));
+    let all_recs = task_repo_answer_records(ctx, &idx, id)?;
+    let overturned = if all_recs.is_empty() {
+        HashMap::new()
+    } else {
+        let refs: Vec<&str> = all_recs.iter().copied().map(Id::as_str).collect();
+        crate::graveyard_mission::reopened_overturned_graveyard_for(ctx, &refs)?
+    };
+    if !overturned.is_empty() && all_recs.iter().all(|r| overturned.contains_key(r.as_str())) {
+        if let Some(promoted_at) = overturned.values().max() {
+            if !has_newer_merged_pr_since(ctx, id, promoted_at)? {
+                return Ok(None);
+            }
+        }
     }
+    let mut records: Vec<String> = all_recs
+        .into_iter()
+        .filter(|r| !overturned.contains_key(r.as_str()))
+        .map(|r| r.to_string())
+        .collect();
     records.sort_by(|a, b| js::cmp(a, b));
     records.dedup();
     let mut leases: Vec<String> = records.iter().filter_map(|r| idx.lease_of.get(r.as_str()).map(|l| l.to_string())).collect();
@@ -962,15 +1090,23 @@ pub fn answered_or_pending_task_ids(ctx: &Ctx) -> Res<AnsweredOrPending> {
 
 /// Whether a record on `main` answers this task: what the first part of `read_answered_or_pending` finds for all.
 pub fn repo_answers(ctx: &Ctx, task: &str) -> Res<bool> {
-    if overturned_reopened_tasks(ctx)?.contains(task) {
+    let Some(idx) = answer_index(ctx) else { return Ok(false) };
+    let recs = task_repo_answer_records(ctx, &idx, task)?;
+    if recs.is_empty() {
         return Ok(false);
     }
-    let Some(idx) = answer_index(ctx) else { return Ok(false) };
-    if idx.by_task.contains_key(task) {
+    if !crate::graveyard_mission::reopen_overturned_questions_active(ctx) {
         return Ok(true);
     }
-    let leases = if idx.by_lease.is_empty() { vec![] } else { ctx.db.all::<(String, i64)>("SELECT id, holder FROM leases WHERE task = ?", [task])? };
-    Ok(leases.iter().any(|(lease, holder)| idx.by_lease.get(lease.as_str()).into_iter().flatten().any(|r| idx.lease_record_answers(r, task, *holder))))
+    let refs: Vec<&str> = recs.iter().copied().map(Id::as_str).collect();
+    let overturned = crate::graveyard_mission::reopened_overturned_graveyard_for(ctx, &refs)?;
+    if overturned.is_empty() || recs.iter().any(|r| !overturned.contains_key(r.as_str())) {
+        return Ok(true);
+    }
+    let Some(promoted_at) = overturned.values().max() else {
+        return Ok(true);
+    };
+    has_newer_merged_pr_since(ctx, task, promoted_at)
 }
 
 /// `answered_or_pending_task_ids` from the tables.

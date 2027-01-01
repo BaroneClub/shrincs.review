@@ -88,7 +88,8 @@ install -d -o root -g root -m 0755 "$DATA_DIR"
 for d in "$DATA_DIR/db" "$DATA_DIR/content"; do
   [ ! -L "$d" ] || die "$d must not be a symlink"
 done
-install -d -o root -g shrincs-db -m 2770 "$DATA_DIR/db"
+install -d -o root -g shrincs-db -m 0770 "$DATA_DIR/db"
+chmod g-s "$DATA_DIR/db" # Litestream copies parent dirMode into mkdir(); RestrictSUIDSGID=yes rejects S_ISGID (EPERM)
 install -d -o "$SVC_USER" -g shrincs-db -m 2750 "$DATA_DIR/content"
 usermod -a -G shrincs-db "$SVC_USER"
 usermod -a -G shrincs-db shrincs-maint

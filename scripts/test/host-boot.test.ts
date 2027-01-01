@@ -305,8 +305,10 @@ describe("install.sh symlink handling", () => {
   it("checks data directories before assigning ownership", () => {
     const parent = installSrc.indexOf('install -d -o root -g root -m 0755 "$DATA_DIR"');
     expect(parent).toBeGreaterThan(installSrc.indexOf('if [ -L "$DATA_DIR" ]'));
-    const child = installSrc.indexOf('install -d -o root -g shrincs-db -m 2770 "$DATA_DIR/db"');
+    const child = installSrc.indexOf('install -d -o root -g shrincs-db -m 0770 "$DATA_DIR/db"');
     expect(child).toBeGreaterThan(installSrc.indexOf('[ ! -L "$d" ] || die'));
+    expect(installSrc).toContain('chmod g-s "$DATA_DIR/db"');
+    expect(installSrc).not.toMatch(/2770 "\$DATA_DIR\/db"/);
     expect(installSrc).toContain('install -d -o "$SVC_USER" -g shrincs-db -m 2750 "$DATA_DIR/content"');
   });
 

@@ -7,7 +7,7 @@ use crate::{
     checker::{interned::Id, model::RepoContent},
     context::{App, Ctx},
     db::{Db, Shared},
-    tasks::{AnsweredOrPending, answer_index, overturned_reopened_tasks, read_answered_or_pending, repo_answers},
+    tasks::{AnsweredOrPending, answer_index, is_overturned_reopened_task, overturned_reopened_tasks, read_answered_or_pending, repo_answers},
     util::Res,
 };
 use indexmap::IndexSet;
@@ -392,7 +392,9 @@ impl Kept {
                 tasks.extend(match now { Some(t) => known.insert(id, Id::new(&t)), None => known.remove(&id) }.map(|t| t.to_string()));
             }
         }
-        let reopened = overturned_reopened_tasks(ctx)?;
+        if tasks.is_empty() {
+            return Ok(());
+        }
         for task in tasks {
             let states = ctx.db.all::<String>(
                 "SELECT CASE
@@ -404,7 +406,7 @@ impl Kept {
                  UNION SELECT p.state FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ?1", [&task],
             )?;
             let has = |state: &str| states.iter().any(|s| s == state);
-            let is_reopened = reopened.contains(&task);
+            let is_reopened = is_overturned_reopened_task(ctx, &task)?;
             let db_ans = !is_reopened && has("merged");
             if db_ans { self.db_answered.insert(task.clone()); } else { self.db_answered.shift_remove(&task); }
             let repo_ans = !is_reopened && repo_answers(ctx, &task)?;

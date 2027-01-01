@@ -73,6 +73,8 @@ describe("systemd units", () => {
     expect(api.EnvironmentFile).toEqual(["/etc/shrincs/api.env", "-/run/shrincs/api-secrets.env"]);
     expect(api.RuntimeDirectory).toEqual(["shrincs"]);
     expect(api.RuntimeDirectoryMode).toEqual(["0700"]);
+    expect(api.Group).toEqual(["shrincs-db"]);
+    expect(api.SupplementaryGroups).toEqual(["shrincs"]);
     expect(api.Environment).toContain("HOST=0.0.0.0");
     expect(api.Environment).toContain("API_PORT=8080");
   });

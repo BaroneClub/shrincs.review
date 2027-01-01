@@ -2049,11 +2049,21 @@ pub fn settle_misalignment_repo_deliverables(ctx: &Ctx, repo: &RepoContent, requ
     let pol = misalignment_policy(ctx);
     let links = linked_accounts(ctx, Some(repo))?;
     let mut by_task: HashMap<String, MisalignmentRow> = open.into_iter().map(|m| (m.task_id.clone(), m)).collect();
+    let mut a = Args::default();
+    let verifying_leases: HashMap<String, LeaseRow> = ctx
+        .db
+        .all::<LeaseRow>(
+            &format!("SELECT * FROM leases WHERE task IN {}", a.list(by_task.keys().cloned())),
+            a.params(),
+        )?
+        .into_iter()
+        .map(|l| (l.id.clone(), l))
+        .collect();
     let findings = repo.findings.iter().filter(|b| b.withdrawal.is_none()).map(|b| (&b.finding, b.finding.str("task"), true));
     let graveyard = repo.graveyard.iter().map(|g| (g, g.str("task").or(g.str("subject")), false));
     let mut ambiguous_leases: Vec<(String, String, String)> = vec![];
     for (r, task, is_finding) in findings.chain(graveyard) {
-        let mut lease = match r.str("lease").filter(|l| !l.is_empty()) { Some(l) => lease_row(ctx, l)?, None => None };
+        let mut lease = r.str("lease").filter(|l| !l.is_empty()).and_then(|l| verifying_leases.get(l).cloned());
         let Some(mis) = lease.as_ref().and_then(|l| by_task.get(&l.task)).or_else(|| by_task.get(task.filter(|t| !t.is_empty())?)).filter(|m| m.state == "verifying") else { continue };
         // `lease:` and `task:` are front matter any contributor can write, and the gate only ties the branch lease to
         // the pull request author. So the vote counts only for the record's first author (the gate enforces
@@ -2141,10 +2151,49 @@ pub fn settle_misalignment_repo_deliverables(ctx: &Ctx, repo: &RepoContent, requ
     Ok(())
 }
 
+fn decoy_misalignment_ids(ctx: &Ctx) -> Res<HashSet<String>> {
+    // `:` is ASCII 0x3a and `;` is 0x3b, so this is a pure B-tree range scan on `controls.scope` PRIMARY KEY.
+    let scopes = ctx.db.all::<String>(
+        "SELECT scope FROM controls WHERE scope >= ?1 AND scope < ?2",
+        [DECOY_CONTROL_PREFIX, "misalignment_decoy;"],
+    )?;
+    Ok(scopes.into_iter().filter_map(|s| s.strip_prefix(DECOY_CONTROL_PREFIX).map(str::to_owned)).collect())
+}
+
+pub(crate) fn reopen_overturned_questions_active(ctx: &Ctx) -> bool {
+    let pol = misalignment_policy(ctx);
+    pol.overhaul_active && pol.reopen_overturned_questions
+}
+
+/// Promoted misalignment `grv_id -> promoted_at` map restricted to `grv_ids` (O(1) per record via `misalignments.grv_id` UNIQUE index).
+pub(crate) fn reopened_overturned_graveyard_for(ctx: &Ctx, grv_ids: &[&str]) -> Res<HashMap<String, String>> {
+    if !reopen_overturned_questions_active(ctx) || grv_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let since = ctx.policy.str(&["dispatch", "misalignment", "overhaul_since"]).unwrap_or("");
+    let mut a = Args::default();
+    let list = a.list(grv_ids.iter().map(|s| (*s).to_owned()));
+    let since_param = a.put(since.to_owned());
+    let rows = ctx.db.all::<(String, String, String)>(
+        &format!(
+            "SELECT id, grv_id, COALESCE(promoted_at, decided_at, created_at) AS at
+             FROM misalignments
+             WHERE grv_id IN {list} AND state = 'promoted' AND COALESCE(promoted_at, decided_at, created_at) >= {since_param}"
+        ),
+        a.params(),
+    )?;
+    let mut out = HashMap::new();
+    for (mis_id, grv_id, at) in rows {
+        if !is_misalignment_decoy(ctx, &mis_id)? {
+            out.insert(grv_id, at);
+        }
+    }
+    Ok(out)
+}
+
 /// Promoted misalignment `grv_id -> promoted_at` map whose original question should reopen when `reopen_overturned_questions` is active.
 pub(crate) fn reopened_overturned_graveyard_map(ctx: &Ctx) -> Res<HashMap<String, String>> {
-    let pol = misalignment_policy(ctx);
-    if !(pol.overhaul_active && pol.reopen_overturned_questions) {
+    if !reopen_overturned_questions_active(ctx) {
         return Ok(HashMap::new());
     }
     let since = ctx.policy.str(&["dispatch", "misalignment", "overhaul_since"]).unwrap_or("");
@@ -2152,9 +2201,13 @@ pub(crate) fn reopened_overturned_graveyard_map(ctx: &Ctx) -> Res<HashMap<String
         "SELECT id, grv_id, COALESCE(promoted_at, decided_at, created_at) AS at FROM misalignments WHERE state = 'promoted' AND COALESCE(promoted_at, decided_at, created_at) >= ?",
         [since],
     )?;
-    let mut out = HashMap::new();
+    if rows.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let decoys = decoy_misalignment_ids(ctx)?;
+    let mut out = HashMap::with_capacity(rows.len());
     for (mis_id, grv_id, at) in rows {
-        if !is_misalignment_decoy(ctx, &mis_id)? {
+        if !decoys.contains(&mis_id) {
             out.insert(grv_id, at);
         }
     }
@@ -2166,9 +2219,13 @@ pub(crate) fn reopened_overturned_graveyard_map(ctx: &Ctx) -> Res<HashMap<String
 /// graveyard null-result overturned by 5-agent verification is immediately marked `rejected`.
 pub fn promoted_misalignment_designations(ctx: &Ctx) -> Res<IndexMap<String, Designation>> {
     let rows = ctx.db.all::<(String, String, Option<String>, Option<String>, String)>("SELECT id, grv_id, promoted_at, decided_at, created_at FROM misalignments WHERE state = 'promoted'", [])?;
-    let mut out = IndexMap::new();
+    if rows.is_empty() {
+        return Ok(IndexMap::new());
+    }
+    let decoys = decoy_misalignment_ids(ctx)?;
+    let mut out = IndexMap::with_capacity(rows.len());
     for (id, grv, promoted_at, decided_at, created_at) in rows {
-        if is_misalignment_decoy(ctx, &id)? {
+        if decoys.contains(&id) {
             continue;
         }
         let at = promoted_at.or(decided_at).unwrap_or(created_at);

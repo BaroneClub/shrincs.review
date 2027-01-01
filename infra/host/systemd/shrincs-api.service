@@ -15,8 +15,8 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=shrincs
-Group=shrincs
-SupplementaryGroups=shrincs-db
+Group=shrincs-db
+SupplementaryGroups=shrincs
 WorkingDirectory=/var/lib/shrincs
 # Defaults; /etc/shrincs/api.env overrides them (EnvironmentFile wins over Environment).
 Environment=API_PORT=8080
