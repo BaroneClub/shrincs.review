@@ -98,7 +98,7 @@ export const HOLD_LABELS = new Set(["hygiene:lease-unverified", "hygiene:author-
 
 export type Skip =
   | "draft" | "base" | "held" | "gate-missing" | "gate-pending" | "gate-failed" | "queued" | "mergeable-unknown" | "not-mergeable"
-  | "head-moved" | "platform" | "files-incomplete" | "closed" | "enqueue-unprocessable" | "merge-conflict" | "queue-cooldown" | "queue-retry-limit"
+  | "head-moved" | "platform" | "files-incomplete" | "empty" | "closed" | "enqueue-unprocessable" | "merge-conflict" | "queue-cooldown" | "queue-retry-limit"
   | "check-failed" | "check-pending" | "queue-failed-checks" | "queue-removed-manually"
   /** Record-only: the merge train takes it (handOffRecordsToTrain, ADR 5098). */
   | "train"
@@ -293,6 +293,7 @@ export class MergeQueue {
     if (p.draft) return "draft";
     if (p.base.ref !== c.baseRef) return "base";
     if (p.labels.some((l) => HOLD_LABELS.has(l.name))) return "held";
+    if (p.files !== undefined && p.files.length === 0) return "empty";
     // Before any per-PR call: the train PRs must not spend the budget the platform PRs need.
     if (c.handOffRecordsToTrain && p.files && isDirectMergeRecordFiles(p.files, p.head.ref)) return "train";
     if (p.gateRuns) {
@@ -898,6 +899,8 @@ export class MergeQueue {
     if (p.draft) return skip("draft");
     if (p.base.ref !== c.baseRef) return skip("base");
     if (p.labels.some((l) => HOLD_LABELS.has(l.name))) return skip("held");
+    if ("changed_files" in p && p.changed_files === 0) return skip("empty");
+    if (!("state" in p) && "files" in p && p.files !== undefined && p.files.length === 0) return skip("empty");
     // Short-circuit train-owned record-only PRs before burning check-run, GraphQL queue-history, and second getPull
     // calls on the shared App quota (webhooks arrive without GraphQL listing files; >5-file scan PRs lack them too).
     let earlyFiles: Awaited<ReturnType<typeof gh.listPullFiles>> | undefined;
@@ -994,6 +997,8 @@ export class MergeQueue {
     const files = earlyFiles ?? (yield* this.call(() => gh.listPullFiles(p.number)));
     // A partial listing (GitHub stops at 3000 files) could hide a platform path: leave the PR to a human.
     if (detail.changed_files === undefined || files.length < detail.changed_files) return skip("files-incomplete");
+    // Empty (0-file) pull requests must never be admitted into GitHub's platform merge queue (#272733).
+    if (detail.changed_files === 0 || files.length === 0) return skip("empty");
     // A rename's old path counts too: moving a file out of a platform path changes that path.
     const paths = files.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
     if (touchesPlatform(paths, this.d.isPlatformPath)) return skip("platform");

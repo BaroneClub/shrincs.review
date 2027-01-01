@@ -30,6 +30,7 @@ import {
   failStatusCycle,
   HOLD_RECHECK_MS,
   holdBackoffMs,
+  hydrateStatusFromState,
   hygieneVerdictLayer,
   initialStatusFreshness,
   LOCK_RENEW_EVERY,
@@ -44,6 +45,7 @@ import {
   prsFromEvents,
   pruneStatusBook,
   publishFreshCycle,
+  publishStatusHeartbeat,
   readHostConfig,
   releaseLockOnExit,
   resolveMissingGateFunctionName,
@@ -1297,26 +1299,26 @@ describe("host helpers (ADR 5098)", () => {
   });
 
   describe("status stall threshold and retry-cycle failure clarity (2026-12-25)", () => {
-    it("waits 30 minutes before reporting stalled and reports cycle_elapsed_ms while running", () => {
-      expect(STATUS_STALLED_AFTER_MS).toBe(30 * 60_000);
+    it("waits 60 minutes before reporting stalled and reports cycle_elapsed_ms while running", () => {
+      expect(STATUS_STALLED_AFTER_MS).toBe(60 * 60_000);
       const t0 = Date.parse("2026-12-25T17:21:49.000Z");
       const running = beginStatusCycle(initialStatusFreshness(), t0);
 
-      // At 28 minutes (the 17:50Z report window on 2026-12-25), an active large-batch cycle is not stalled.
-      const at28m = statusFreshnessFields(running, t0 + 28 * 60_000);
-      expect(at28m).toMatchObject({
+      // At 45 minutes (a 1,000-PR batch cycle), an active heartbeating cycle is not stalled.
+      const at45m = statusFreshnessFields(running, t0 + 45 * 60_000);
+      expect(at45m).toMatchObject({
         cycle_in_progress: true,
-        cycle_elapsed_ms: 28 * 60_000,
+        cycle_elapsed_ms: 45 * 60_000,
         stalled: false,
         last_failure: null,
         previous_failure: null,
       });
 
-      // Genuine hangs past 30 minutes are still flagged as stalled.
-      const at30m = statusFreshnessFields(running, t0 + 30 * 60_000);
-      expect(at30m).toMatchObject({
+      // Genuine hangs past 60 minutes are flagged as stalled.
+      const at60m = statusFreshnessFields(running, t0 + 60 * 60_000);
+      expect(at60m).toMatchObject({
         cycle_in_progress: true,
-        cycle_elapsed_ms: 30 * 60_000,
+        cycle_elapsed_ms: 60 * 60_000,
         stalled: true,
       });
     });
@@ -1768,6 +1770,97 @@ describe("host helpers (ADR 5098)", () => {
       );
       expect(triggered).toBe(0);
       expect(called).toBe(0);
+    });
+
+    it("hydrates StatusBook and StatusContext from DynamoDB on startup so restarts preserve status.json and batches", async () => {
+      const priorCycle = {
+        at: "2027-01-01T14:10:09.608Z",
+        candidates: 1000,
+        batch: {
+          base: "a".repeat(40),
+          tip: "b".repeat(40),
+          prs: [266743, 266744],
+          dropped: [],
+          checks: [{ name: "validate", ok: true, ms: 224944 }],
+          rebuilds: 1,
+          verdict: "passed" as const,
+        },
+        pushed: { tip: "b".repeat(40), prs: [266743, 266744], dryRun: false },
+        ms: { fetch: 172280, build: 213697, checks: 1091217, verify: 215971, verdict: 180004, push: 347683, total: 2318106 },
+        graphqlPoints: 415,
+      };
+      const statusSavedAt = "2027-01-01T14:48:47.721Z";
+      const ddbLayer = TrainDynamoState.layer("shrincs-review-merge-train").pipe(
+        Layer.provide(
+          TrainAws.testLayer({
+            ddb: <T>(op: string) =>
+              Effect.sync(() => {
+                if (op === "GetItem") {
+                  return {
+                    Item: {
+                      status: {
+                        S: JSON.stringify({
+                          mode: "live",
+                          eligible: 4930,
+                          skips: { "gate-failed": 138, held: 12 },
+                          graphql_remaining: 9832,
+                          at: statusSavedAt,
+                        }),
+                      },
+                    },
+                  } as T;
+                }
+                if (op === "Query") {
+                  return { Items: [{ report: { S: JSON.stringify(priorCycle) } }] } as T;
+                }
+                throw new Error(`unexpected ddb op ${op}`);
+              }),
+          }),
+        ),
+      );
+
+      const published: Record<string, unknown>[] = [];
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const state = yield* TrainDynamoState.Service;
+          const book = new StatusBook();
+          const ctx = yield* makeStatusContext({
+            book,
+            mode: "live",
+            publishDocs: (docs) => Effect.sync(() => void published.push(docs)),
+          });
+          const ok = yield* hydrateStatusFromState(state, book, ctx, "live");
+          expect(ok).toBe(true);
+          expect(book.batches).toHaveLength(1);
+          expect(book.last?.pushed?.tip).toBe("b".repeat(40));
+
+          // First heartbeat of a post-restart cold-start cycle preserves prior eligible, skipped, updated_at, and last_cycle!
+          const restartMs = Date.parse("2027-01-01T15:20:32.538Z");
+          yield* Ref.update(ctx.freshness, (f) => beginStatusCycle(f, restartMs));
+          yield* publishStatusHeartbeat(ctx, restartMs);
+        }).pipe(
+          Effect.provide(ddbLayer),
+          Effect.provide(Logger.layer([Logger.make(() => {})])),
+        ),
+      );
+
+      expect(published).toHaveLength(1);
+      const statusDoc = published[0]!["status.json"] as Record<string, unknown>;
+      expect(statusDoc).toMatchObject({
+        mode: "live",
+        updated_at: statusSavedAt,
+        last_success_at: statusSavedAt,
+        eligible: 4930,
+        skipped: { "gate-failed": 138, held: 12 },
+        graphql_remaining: 9832,
+        cycle_in_progress: true,
+        stalled: false,
+        last_cycle: expect.objectContaining({
+          at: priorCycle.at,
+          batch: 2,
+          pushed: { prs: 2, tip: "b".repeat(40), dry_run: false },
+        }),
+      });
     });
   });
 });

@@ -35,7 +35,9 @@ import {
   StateSink,
   Train,
   TrainConfigService,
+  VERDICT_PREFETCH_WAIT_MS,
   VerdictProvider,
+  verdictPrefetchWaitMs,
   WAITING_REFRESH_LIMIT,
   type TrainConfig,
   type VerdictDecision,
@@ -3518,5 +3520,67 @@ describe("Train.cycle (ADR 5098)", () => {
         expect(calls.filter((c) => c === "PATCH /repos/o/r/pulls/1")).toHaveLength(1);
       }).pipe(Effect.provide(layer)),
     );
+  });
+
+  it("drops pushed PRs from eligibleCount immediately, confirms MERGED PRs via lightweight pushedStateQuery, and scales verdictPrefetchWaitMs", async () => {
+    expect(verdictPrefetchWaitMs(100)).toBe(VERDICT_PREFETCH_WAIT_MS);
+    expect(verdictPrefetchWaitMs(1_000)).toBe(450_000);
+
+    setup([1, 2, 3]);
+    let open = [pull(1), pull(2), pull(3)];
+    const mergedSet = new Set<number>();
+    const queries: string[] = [];
+    const ghLayer = fakeGitHubLayer(() => open, {
+      graphql: (query: string) => {
+        queries.push(query);
+        if (query.includes("mergeQueue")) {
+          return { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } };
+        }
+        if (query.includes("pullRequests(states: OPEN")) {
+          return { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: open } } };
+        }
+        const asked = [...query.matchAll(/p(\d+): pullRequest/g)].map((m) => Number(m[1]));
+        const repo: Record<string, unknown> = {};
+        for (const num of asked) {
+          if (mergedSet.has(num)) {
+            repo[`p${num}`] = { number: num, state: "MERGED" };
+          } else {
+            const p = open.find((x) => x.number === num);
+            if (p) repo[`p${num}`] = { ...p, state: "OPEN" };
+          }
+        }
+        return { repository: repo };
+      },
+    });
+    const layer = makeTrainLayer(cfg("live", { maxBatch: 2 }), ghLayer).pipe(Layer.merge(TestClock.layer()));
+
+    const { eligibleAfterPush, r2 } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2027-01-01T14:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const r1 = yield* t.cycle();
+        expect(r1.pushed?.prs).toEqual([1, 2]);
+        // Even though OPEN_PRS_QUERY will never list MERGED PRs 1 & 2 again and SQS close webhooks were coalesced,
+        // eligibleCount immediately drops from 3 to 1 (PR 3 only).
+        const eligibleAfterPush = yield* t.eligibleCount();
+        mergedSet.add(1);
+        mergedSet.add(2);
+        open = [pull(3)];
+
+        yield* TestClock.adjust(Duration.minutes(11));
+        queries.length = 0;
+        const r2 = yield* t.cycle();
+        return { eligibleAfterPush, r2 };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(eligibleAfterPush).toBe(1);
+    expect(r2.pushed?.prs).toEqual([3]);
+    expect(r2.unconfirmed).toBeUndefined();
+    // confirmPushed queried PRs 1 & 2 using lightweight state-only query (no checkSuites payload).
+    const confirmQuery = queries.find((q) => q.includes("p1: pullRequest") && q.includes("p2: pullRequest"));
+    expect(confirmQuery).toBeDefined();
+    expect(confirmQuery).not.toContain("checkSuites");
   });
 });

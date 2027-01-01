@@ -1726,4 +1726,23 @@ describe("merge-queue", () => {
     }
     expect(isTransientMergeQueueError(new Error("boom"))).toBe(false);
   });
+
+  it("never enqueues an empty (0-file) pull request on either scheduled scans or webhook events (#272733)", async () => {
+    const emptyPr = pr(77, { files: [] });
+    const validPr = pr(78, { files: ["infra/train/src/host.ts"], head: { sha: sha(78), ref: "m/fix-train" } });
+    // Platform branches touching platform paths require human merge (`platform`), so test a non-platform allowed file too.
+    const baselinePr = pr(79, { files: ["baseline/R1/PIN-R1-test.md"], head: { sha: sha(79), ref: "m/pin-update" } });
+    const { mq, calls } = setup([emptyPr, validPr, baselinePr], { handOffRecordsToTrain: true });
+
+    const scanRes = await mq.run({ source: "aws.events", time: new Date(0).toISOString() });
+    expect(scanRes.skipped[77]).toBe("empty");
+    expect(scanRes.enqueued).toEqual([79]);
+
+    const webhookRes = await mq.run({
+      kind: "check_run.completed",
+      check: { head_sha: sha(77), pull_requests: [77], external_id: "pr:77" },
+    });
+    expect(webhookRes.skipped[77]).toBe("empty");
+    expect(calls.enqueued.map((e) => e.pullRequestId)).toEqual(["PR_79"]);
+  });
 });

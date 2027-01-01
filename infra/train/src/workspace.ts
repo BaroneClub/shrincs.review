@@ -409,7 +409,12 @@ const MaterializeState = Schema.Struct({
 });
 const decodeMaterializeState = Schema.decodeUnknownEffect(Schema.fromJsonString(MaterializeState));
 
-const MAX_INCREMENTAL_FILES = 2000;
+/**
+ * Maximum file additions + deletions applied in place to `batch-current` before falling back to a full copy.
+ * Sized for `MAX_BATCH = 1000` (multi-file finding/evidence PRs plus rebuild and push-replay symmetric diffs) so
+ * `batch-current` preserves its 420k+ unchanged file inodes and `validate`'s L1 SQLite stat cache hits stay >99%.
+ */
+export const MAX_INCREMENTAL_FILES = 15_000;
 const ARCHIVE_PATH_CHUNK = 400;
 const RAW_DIFF_META = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]+ [0-9a-f]+ ([AMDT])$/;
 

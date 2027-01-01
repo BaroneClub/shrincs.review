@@ -851,6 +851,7 @@ export function checkPr(input: PrInput, policy: Policy): PrCheckResult {
   input.commits.forEach((c, i) => issues.push(...lintNotifications(c.message, `commit ${c.sha ?? i + 1}`, orgs)));
   const files = withRenameSources(input.files);
   if (input.filesIncomplete) issues.push(err("files", "paths.incomplete", "the PR changes more files than could be listed; split it"));
+  else if (files.length === 0 && input.commits.length > 0) issues.push(err("files", "paths.empty", "pull request changes no files"));
   issues.push(...checkTreeEntries(files, { allowExecutable: branch?.kind === "maintainer" }));
   const paths = classifyPaths(files, policy);
   issues.push(...checkFileSizes(files, policy, { platformBrand: branch?.kind === "maintainer" && paths.platform.length > 0 }));

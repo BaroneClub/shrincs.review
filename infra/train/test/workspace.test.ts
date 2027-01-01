@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
 import { afterAll, describe, expect, it } from "vitest";
-import { materialize, materializeFromBase, materializeIncremental, parseRawIncrementalDiff, sweepOrphanedTrees, syncBaseTree } from "../src/workspace.ts";
+import { MAX_INCREMENTAL_FILES, materialize, materializeFromBase, materializeIncremental, parseRawIncrementalDiff, sweepOrphanedTrees, syncBaseTree } from "../src/workspace.ts";
 
 const root = mkdtempSync(join(tmpdir(), "train-workspace-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -362,5 +362,13 @@ describe("syncBaseTree and materializeFromBase", () => {
     expect(parseRawIncrementalDiff(`:000000 100644 ${z} ${a} A\0../escape\0`)).toBeUndefined();
     expect(parseRawIncrementalDiff(`:000000 100644 ${z} ${a} A\0/abs\0`)).toBeUndefined();
     expect(parseRawIncrementalDiff(`:000000 100644 ${z} ${a} A\0.git/config\0`)).toBeUndefined();
+
+    // Preserves in-place incremental updates for 1,000-PR batches (>2,000 touched files) up to MAX_INCREMENTAL_FILES.
+    expect(MAX_INCREMENTAL_FILES).toBe(15_000);
+    const largeBatchRaw = Array.from(
+      { length: 3_500 },
+      (_, i) => `:000000 100644 ${z} ${a} A\0graveyard/GRV-${String(i + 1).padStart(6, "0")}.md`,
+    ).join("\0") + "\0";
+    expect(parseRawIncrementalDiff(largeBatchRaw)?.write).toHaveLength(3_500);
   });
 });

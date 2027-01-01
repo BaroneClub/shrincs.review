@@ -37,6 +37,12 @@ export function pullsByNumberQuery(numbers: readonly number[]): string {
   return `query($owner: String!, $name: String!) { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) { ${fields} } }`;
 }
 
+/** Lightweight state-only query for pushed PR confirmation (avoids fetching commits, check suites, files, and labels for merged PRs). */
+export function pushedStateQuery(numbers: readonly number[]): string {
+  const fields = numbers.map((n) => `p${n}: pullRequest(number: ${Math.trunc(n)}) { number state }`).join("\n");
+  return `query($owner: String!, $name: String!) { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) { ${fields} } }`;
+}
+
 export const GqlRun = Schema.Struct({
   databaseId: Schema.Number,
   name: Schema.String,
@@ -136,6 +142,7 @@ export function evaluate(p: GqlPull, base = "main", opts?: EvaluateOptions): Ver
   if (p.headRefName.startsWith("m/")) return no("platform-branch");
   if (p.isInMergeQueue) return no("in-github-queue");
   if (p.mergeable === "CONFLICTING") return no("conflicting");
+  if (p.changedFiles <= 0) return no("not-record-only", "empty diff");
   // A first look only: the mirror classifies the real diff (modes, renames, more than 20 files).
   const files = p.files?.nodes ?? [];
   const isAllowedPath = (path: string) =>

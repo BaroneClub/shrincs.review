@@ -5,6 +5,7 @@ import {
   evaluate,
   missingGateKey,
   pullsByNumberQuery,
+  pushedStateQuery,
   selectMissingGateBackstop,
   type GqlPull,
   type GqlRun,
@@ -239,5 +240,18 @@ describe("evaluate: the merge-queue Lambda's rules plus the train's (ADR 5098)",
     expect(
       selectMissingGateBackstop(verdicts, nowMs + 60_000, recent).map((x) => x.number),
     ).toEqual([25, 24, 21, 23]);
+  });
+
+  it("rejects empty (0-file) PRs as not-record-only and builds lightweight pushedStateQuery (#272733)", () => {
+    expect(evaluate(pull({ changedFiles: 0, files: { nodes: [] } }))).toEqual({
+      ok: false,
+      number: 7,
+      skip: "not-record-only",
+      detail: "empty diff",
+    });
+    const q = pushedStateQuery([101, 202]);
+    expect(q).toContain("p101: pullRequest(number: 101) { number state }");
+    expect(q).toContain("p202: pullRequest(number: 202) { number state }");
+    expect(q).not.toContain("checkSuites");
   });
 });

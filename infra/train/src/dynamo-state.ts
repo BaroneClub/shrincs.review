@@ -12,17 +12,74 @@ const s = (v: string) => ({ S: v });
 const n = (v: number) => ({ N: String(v) });
 const DAY = 86_400;
 
+export interface HydratedStatusSnapshot {
+  readonly mode?: string;
+  readonly eligible: number;
+  readonly skips: Record<string, number>;
+  readonly graphqlRemaining?: number;
+  readonly at?: string;
+}
+
+export interface HydratedTrainState {
+  readonly status: HydratedStatusSnapshot | null;
+  /** Recent persisted cycle reports, newest first. */
+  readonly cycles: ReadonlyArray<CycleReport>;
+}
+
 export interface Interface {
   readonly lock: (owner: string, leaseSeconds?: number) => Effect.Effect<boolean, TrainStateError>;
   readonly release: (owner: string) => Effect.Effect<boolean, TrainStateError>;
   readonly report: (r: CycleReport) => Effect.Effect<void, TrainStateError>;
   readonly status: (fields: Record<string, unknown>) => Effect.Effect<void, TrainStateError>;
   readonly prState: (pr: number, state: string, detail: Record<string, unknown>) => Effect.Effect<void, TrainStateError>;
+  readonly hydrate?: (maxCycles?: number) => Effect.Effect<HydratedTrainState, TrainStateError>;
 }
 
 export class Service extends Context.Service<Service, Interface>()(
   "@shrincs/train/DynamoState",
 ) {}
+
+interface DdbStringAttr {
+  readonly S?: string;
+}
+
+function parseHydratedStatus(raw: string | undefined): HydratedStatusSnapshot | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (typeof parsed.eligible !== "number" || !Number.isFinite(parsed.eligible)) return null;
+    if (!parsed.skips || typeof parsed.skips !== "object" || Array.isArray(parsed.skips)) return null;
+    const skips: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed.skips as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v)) skips[k] = v;
+    }
+    return {
+      ...(typeof parsed.mode === "string" ? { mode: parsed.mode } : {}),
+      eligible: parsed.eligible,
+      skips,
+      ...(typeof parsed.graphql_remaining === "number" && Number.isFinite(parsed.graphql_remaining)
+        ? { graphqlRemaining: parsed.graphql_remaining }
+        : {}),
+      ...(typeof parsed.at === "string" ? { at: parsed.at } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseHydratedCycle(raw: string | undefined): CycleReport | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as CycleReport;
+    if (!parsed || typeof parsed !== "object" || typeof parsed.at !== "string" || typeof parsed.ms !== "object" || parsed.ms === null) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 /** DynamoDB state: `lock/writer`, `status/current`, `pr#<n>/state`, `cycle/<at>`. History expires after 30 days. */
 export const layer = (table: string) =>
@@ -107,7 +164,37 @@ export const layer = (table: string) =>
         }).pipe(Effect.mapError((cause) => new TrainStateError({ operation: "dynamo.prState", cause })));
       });
 
-      return Service.of({ lock, release, report, status, prState });
+      const hydrate = Effect.fn("TrainHost.DynamoState.hydrate")(function* (maxCycles = 100) {
+        const limit = Math.max(1, Math.min(200, Math.trunc(maxCycles)));
+        const [statusRes, cyclesRes] = yield* Effect.all(
+          [
+            aws.ddb<{ readonly Item?: { readonly status?: DdbStringAttr } }>("GetItem", {
+              TableName: table,
+              Key: { pk: s("status"), sk: s("current") },
+            }),
+            aws.ddb<{ readonly Items?: ReadonlyArray<{ readonly report?: DdbStringAttr }> }>("Query", {
+              TableName: table,
+              KeyConditionExpression: "pk = :pk",
+              ExpressionAttributeValues: { ":pk": s("cycle") },
+              ScanIndexForward: false,
+              Limit: limit,
+            }),
+          ],
+          { concurrency: 2 },
+        ).pipe(Effect.mapError((cause) => new TrainStateError({ operation: "dynamo.hydrate", cause })));
+
+        const cycles: CycleReport[] = [];
+        for (const item of cyclesRes.Items ?? []) {
+          const c = parseHydratedCycle(item.report?.S);
+          if (c) cycles.push(c);
+        }
+        return {
+          status: parseHydratedStatus(statusRes.Item?.status?.S),
+          cycles,
+        } satisfies HydratedTrainState;
+      });
+
+      return Service.of({ lock, release, report, status, prState, hydrate });
     }),
   );
 

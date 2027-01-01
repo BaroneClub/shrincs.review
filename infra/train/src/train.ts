@@ -17,7 +17,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { isWaitOnlyDecision } from "../../lambdas/hygiene/gate.ts";
 import { buildBatch, type Batch, type Candidate, type DroppedEntry } from "./batch.ts";
-import { evaluate, GATE_APP, GATE_CHECK, OPEN_PRS_QUERY, pullsByNumberQuery, type GqlPull, type Verdict } from "./candidates.ts";
+import { evaluate, GATE_APP, GATE_CHECK, OPEN_PRS_QUERY, pullsByNumberQuery, pushedStateQuery, type GqlPull, type Verdict } from "./candidates.ts";
 import { PRIOR_WORK_CITED_IDS, failingRecordPaths, failureLine, type CheckOutcome } from "./checks.ts";
 import { GitCommandError, OID, TrainGit, type GitError, type Identity } from "./git.ts";
 import { TrainGitHub, type GitHubError } from "./github.ts";
@@ -358,8 +358,22 @@ export const CLOSE_CONCURRENCY = 2;
 export const CLOSE_RATE_LIMIT_COOLDOWN_MS = 60_000;
 /** Upper bound on `pendingCloses` entries retained in memory across cycles. */
 export const MAX_PENDING_CLOSES = 5_000;
-/** Max time to wait for prefetched verdicts after `fetchMirror` before letting `buildChecked` proceed in parallel. */
+/** Baseline time to wait for prefetched verdicts after `fetchMirror` before letting `buildChecked` proceed. */
 export const VERDICT_PREFETCH_WAIT_MS = 180_000;
+/** Per-10-PR-chunk allowance when scaling `verdictPrefetch` wait for large batches (e.g. 1,000 PRs = 100 chunks -> 450 s). */
+export const VERDICT_PREFETCH_PER_CHUNK_MS = 4_500;
+/** Hard upper bound on `verdictPrefetch` wait after `fetchMirror`. */
+export const MAX_VERDICT_PREFETCH_WAIT_MS = 10 * 60_000;
+
+/**
+ * Scale the post-fetch `verdictPrefetch` join deadline with batch size so 1,000-PR batches (100 chunks at concurrency 4)
+ * do not time out at 180 s right before finishing and waste a 10+ minute full-batch `checks.run` rebuild on a known
+ * `no-lease` / `head-moved` drop (2027-01-01 14:10Z: timed out at 180,004 ms, then rebuilt for 1 PR #267125).
+ */
+export function verdictPrefetchWaitMs(candidateCount: number): number {
+  const chunks = Math.ceil(Math.max(0, candidateCount) / 10);
+  return Math.min(MAX_VERDICT_PREFETCH_WAIT_MS, Math.max(VERDICT_PREFETCH_WAIT_MS, chunks * VERDICT_PREFETCH_PER_CHUNK_MS));
+}
 /**
  * Wait this long after a push before polling `st.pushed` PRs individually over GraphQL: webhooks and scans clear
  * normal merges and `report.unconfirmed` only flags PRs still open past ten minutes. Polling at 10 s caused 20-34
@@ -894,14 +908,22 @@ export const layer = Layer.effect(
       const out = new Map<number, GqlPull>();
       const chunks: number[][] = [];
       for (let i = 0; i < numbers.length; i += 25) chunks.push(numbers.slice(i, i + 25));
+      // Pace large-batch pre-push verification refreshes (e.g. 990 PRs = 40 chunks) to avoid tripping GitHub's
+      // secondary rate limit (60 s 403 lockouts observed every cycle at concurrency 3 with 0 ms delay).
+      const largeBatch = chunks.length > 4;
+      const concurrency = largeBatch ? 2 : 3;
+      const chunkDelayMs = largeBatch && cfg.scanPageDelayMs ? Math.min(250, cfg.scanPageDelayMs) : 0;
       const pages = yield* Effect.forEach(
         chunks,
         (chunk) =>
           gh.graphql<{ repository: Record<string, GqlPull | null> }>(
             pullsByNumberQuery(chunk),
             { owner: cfg.owner, name: cfg.name },
-          ).pipe(Effect.map((data) => ({ chunk, data }))),
-        { concurrency: 3 },
+          ).pipe(
+            Effect.tap(() => (chunkDelayMs > 0 ? Effect.sleep(Duration.millis(chunkDelayMs)) : Effect.void)),
+            Effect.map((data) => ({ chunk, data })),
+          ),
+        { concurrency },
       );
       for (const { chunk, data } of pages) {
         for (const n of chunk) {
@@ -1051,7 +1073,42 @@ export const layer = Layer.effect(
       const st = yield* Ref.get(stRef);
       const due = [...st.pushed].filter(([, p]) => nowMs - p.at >= CONFIRM_PUSHED_AFTER_MS).map(([n]) => n);
       if (!due.length) return;
-      yield* refresh(due);
+      const chunks: number[][] = [];
+      for (let i = 0; i < due.length; i += 50) chunks.push(due.slice(i, i + 50));
+      const chunkDelayMs = chunks.length > 4 && cfg.scanPageDelayMs ? Math.min(250, cfg.scanPageDelayMs) : 0;
+      const pages = yield* Effect.forEach(
+        chunks,
+        (chunk) =>
+          gh.graphql<{ repository: Record<string, { number?: number; state?: string } | null> }>(
+            pushedStateQuery(chunk),
+            { owner: cfg.owner, name: cfg.name },
+          ).pipe(
+            Effect.tap(() => (chunkDelayMs > 0 ? Effect.sleep(Duration.millis(chunkDelayMs)) : Effect.void)),
+            Effect.map((data) => ({ chunk, data })),
+          ),
+        { concurrency: 2 },
+      );
+      let parkedChanged = false;
+      for (const { chunk, data } of pages) {
+        for (const n of chunk) {
+          const p = data.repository[`p${n}`];
+          if (!p || p.state === undefined || p.state === "OPEN") continue;
+          const prevPushed = st.pushed.get(n);
+          const prevEligible = st.eligible.get(n);
+          if (prevPushed && st.heads.get(prevPushed.head) === n) st.heads.delete(prevPushed.head);
+          if (prevEligible && st.heads.get(prevEligible.headOid) === n) st.heads.delete(prevEligible.headOid);
+          st.eligible.delete(n);
+          st.skips.delete(n);
+          st.checkedAtMs.delete(n);
+          if (st.parked.delete(n)) parkedChanged = true;
+          st.staleHeadMoves.delete(n);
+          st.refused.delete(n);
+          st.pushed.delete(n);
+          const pending = pendingCloses.get(n);
+          if (!(pending?.closed && !pending.commented)) pendingCloses.delete(n);
+        }
+      }
+      if (parkedChanged) saveParkedMap(cfg.parkFile, st.parked);
       const late = [...st.pushed].filter(([, p]) => nowMs - p.at >= CONFIRM_PUSHED_AFTER_MS).map(([n]) => n);
       if (late.length) report.unconfirmed = late;
     });
@@ -1861,7 +1918,7 @@ export const layer = Layer.effect(
       if (verdictPrefetch !== undefined) {
         t = yield* Clock.currentTimeMillis;
         const prefetched = yield* Fiber.join(verdictPrefetch).pipe(
-          Effect.timeoutOption(Duration.millis(VERDICT_PREFETCH_WAIT_MS)),
+          Effect.timeoutOption(Duration.millis(verdictPrefetchWaitMs(confirmed.length))),
         );
         ms.verdict += (yield* Clock.currentTimeMillis) - t;
         if (Option.isSome(prefetched)) {
@@ -2092,6 +2149,14 @@ export const layer = Layer.effect(
               }
               const nowMs = yield* Clock.currentTimeMillis;
               for (const e of batch.entries) {
+                // Remove merged PRs from `st.eligible` immediately: `OPEN_PRS_QUERY` only scans `OPEN` PRs and
+                // `withEventCoalescer` ack-deletes SQS close events during in-flight cycles, so leaving pushed PRs in
+                // `st.eligible` inflated `status.json` `eligible` by +990..+1,981 already-merged PRs across cycles.
+                if (st.heads.get(e.headOid) === e.number) st.heads.delete(e.headOid);
+                st.eligible.delete(e.number);
+                st.skips.delete(e.number);
+                st.checkedAtMs.delete(e.number);
+                st.staleHeadMoves.delete(e.number);
                 st.pushed.delete(e.number);
                 st.pushed.set(e.number, { head: e.headOid, at: nowMs });
                 st.refused.delete(e.number);

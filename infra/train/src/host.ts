@@ -655,11 +655,11 @@ export const releaseLockOnExit = <A, E, R>(
 /** How often a running cycle refreshes status.json while it is in flight. */
 export const STATUS_HEARTBEAT_EVERY = Duration.seconds(30);
 /**
- * A cycle still running after this long is reported as stalled. Raised from 10 to 30 minutes after 2026-12-25
- * batches ran 17-30+ minutes (e.g. 16:48Z 834-PR batch ~30m, 17:21Z cycle 48.7m with build=2,012s / checks=319s /
- * push=568s) and falsely flagged `stalled: true` while heartbeating normally.
+ * A cycle still running after this long is reported as stalled. Raised to 60 minutes after 2027-01-01 raised
+ * `DEFAULT_STEP_TIMEOUT_MS` to 25m / `DEFAULT_CHECKER_TIMEOUT_MS` to 30m and 1,000-PR batches ran 38-52m while
+ * heartbeating normally (at 30m, healthy 1,000-PR cycles flipped `stalled: true` mid-cycle).
  */
-export const STATUS_STALLED_AFTER_MS = 30 * 60_000;
+export const STATUS_STALLED_AFTER_MS = 60 * 60_000;
 
 export interface CycleFailure {
   /** When the cycle failed (ISO). */
@@ -840,6 +840,76 @@ export const makeStatusContext = (opts: {
       lockHeld,
     };
   });
+
+/**
+ * Seed `StatusBook` (`last` + `batches`) and `StatusContext` (`statusBase` + `lastSuccessAtMs`) from DynamoDB on
+ * daemon startup so restarts/deploys do not overwrite public `status.json` with `updated_at: null, eligible: 0,
+ * last_cycle: null` throughout the cold-start scan and first batch cycle. Best-effort and non-fatal.
+ */
+export const hydrateStatusFromState = (
+  state: Pick<TrainDynamoState.Interface, "hydrate">,
+  book: StatusBook,
+  statusCtx: StatusContext,
+  mode: Mode,
+): Effect.Effect<boolean> => {
+  if (!state.hydrate) return Effect.succeed(false);
+  return state.hydrate(100).pipe(
+    Effect.flatMap((hydrated) =>
+      Effect.gen(function* () {
+        if (!hydrated.status && hydrated.cycles.length === 0) return false;
+        // Replay persisted cycles oldest-to-newest so `book.batches[0]` is the newest batch and `book.last` is the newest cycle.
+        for (const c of [...hydrated.cycles].reverse()) {
+          book.cycle(c);
+        }
+        const statusAtMs = hydrated.status?.at ? Date.parse(hydrated.status.at) : NaN;
+        const cycleAtMs = hydrated.cycles[0]?.at ? Date.parse(hydrated.cycles[0].at) : NaN;
+        const lastSuccessAtMs = Number.isFinite(statusAtMs)
+          ? statusAtMs
+          : Number.isFinite(cycleAtMs)
+            ? cycleAtMs
+            : null;
+        if (lastSuccessAtMs === null) return false;
+        const fields: StatusFields = {
+          mode,
+          eligible: hydrated.status?.eligible ?? 0,
+          skips: hydrated.status?.skips ?? {},
+          ...(hydrated.status?.graphqlRemaining !== undefined
+            ? { graphqlRemaining: hydrated.status.graphqlRemaining }
+            : {}),
+        };
+        const docs = book.documents(fields, lastSuccessAtMs) as Record<string, Record<string, unknown>>;
+        const freshState: StatusFreshness = {
+          ...initialStatusFreshness(),
+          cycleFinishedAtMs: lastSuccessAtMs,
+          lastSuccessAtMs,
+        };
+        const statusDoc = {
+          ...(docs["status.json"] ?? {}),
+          updated_at: new Date(lastSuccessAtMs).toISOString(),
+          heartbeat_at: new Date(lastSuccessAtMs).toISOString(),
+          ...statusFreshnessFields(freshState, lastSuccessAtMs),
+        };
+        yield* Ref.set(statusCtx.freshness, freshState);
+        yield* Ref.set(statusCtx.statusBase, statusDoc);
+        yield* Effect.logInfo("train.status-hydrated").pipe(
+          Effect.annotateLogs({
+            cycles: hydrated.cycles.length,
+            batches: book.batches.length,
+            eligible: fields.eligible,
+            last_success_at: new Date(lastSuccessAtMs).toISOString(),
+          }),
+        );
+        return true;
+      }),
+    ),
+    Effect.catch((e) =>
+      Effect.logWarning("train.status-hydrate-failed").pipe(
+        Effect.annotateLogs({ error: causeSummary(Cause.fail(e)) }),
+        Effect.as(false),
+      ),
+    ),
+  );
+};
 
 const skipWithoutLease = (operation: string) =>
   Effect.logWarning("train.publish-skipped").pipe(Effect.annotateLogs({ operation, reason: "lock_not_held" }));
@@ -1498,6 +1568,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
             git_version: `${gitVersion.major}.${gitVersion.minor}.${gitVersion.patch}`,
           }),
         );
+        yield* hydrateStatusFromState(state, book, statusCtx, cfg.mode);
 
         const missingGateFn = cfg.mode === "live" ? resolveMissingGateFunctionName(cfg) : undefined;
         if (cfg.mode === "live" && missingGateFn === undefined) {

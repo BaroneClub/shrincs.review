@@ -516,4 +516,30 @@ describe("SQLite failed-refutation task-kind fallback (#225725) and dangling tas
       ),
     ).toEqual(["record.target-mismatch"]);
   });
+
+  it("refuses empty (0-file) pull requests with paths.empty (#272733)", () => {
+    const emptyRecord = checkPr(
+      {
+        branch: "t/TASK-1014541/442200",
+        title: "TASK-1014541 lead-research: sign_ecc key_version binding verified",
+        body: "- [x] No writes outside the `shrincsnet` organisation",
+        commits: [{ message: msg("TASK-1014541") }],
+        files: [],
+        taskKind: "lead-research",
+      },
+      policy,
+    );
+    expect(rules(emptyRecord.issues)).toContain("paths.empty");
+
+    const emptyPlatform = checkPr(
+      {
+        branch: "m/empty-test",
+        title: "fix: nothing changed",
+        commits: [{ message: msg("none") }],
+        files: [],
+      },
+      policy,
+    );
+    expect(rules(emptyPlatform.issues)).toContain("paths.empty");
+  });
 });
