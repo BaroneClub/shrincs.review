@@ -140,9 +140,10 @@ locals {
       HAND_OFF_RECORDS_TO_TRAIN = tostring(var.merge_train_handoff)
     }
     reconciler = {
-      BROKER_FUNCTION_NAME  = "${var.name_prefix}-broker-reconciler"
-      HYGIENE_FUNCTION_NAME = "${var.name_prefix}-hygiene"
-      CHECKPOINT_BUCKET     = aws_s3_bucket.audit.bucket
+      BROKER_FUNCTION_NAME         = "${var.name_prefix}-broker-reconciler"
+      HYGIENE_FUNCTION_NAME        = "${var.name_prefix}-hygiene"
+      CHECKPOINT_BUCKET            = aws_s3_bucket.audit.bucket
+      ENABLE_MISSING_GATE_BACKFILL = "true"
     }
     sweeper = {
       BROKER_FUNCTION_NAME     = "${var.name_prefix}-broker-sweeper"

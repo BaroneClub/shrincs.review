@@ -3453,4 +3453,70 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(bodies[0]).toContain("60-minute replacement-PR grace window");
     expect(bodies[0]).toContain("Reserved IDs remain bound to your lease");
   });
+
+  it("issue #264029: retains closed-but-uncommented PRs across catchUp() CLOSED state to deliver feedback on the next cycle and falls back to issue comments on 422", async () => {
+    setup([1, 2, 3]);
+    let failPr1Review502 = true;
+    const closedOnGitHub = new Set<number>();
+    const calls: string[] = [];
+    const ghLayer = fakeGitHubLayer(
+      () => [1, 2, 3].map((n) => (closedOnGitHub.has(n) ? pull(n, { state: "CLOSED", updatedAt: "2026-12-14T11:00:00Z" }) : pull(n))),
+      {
+        rest: ((path: string, restOpts?: { method?: string }) => {
+          calls.push(`${restOpts?.method} ${path}`);
+          if (path === "/repos/o/r/pulls/1/reviews" && restOpts?.method === "POST" && failPr1Review502) {
+            return Effect.fail(new GitHubHttpError({ status: 502, path, message: "Bad Gateway" }));
+          }
+          if (path === "/repos/o/r/pulls/2/reviews" && restOpts?.method === "POST") {
+            return Effect.fail(new GitHubHttpError({ status: 422, path, message: "Unprocessable Entity" }));
+          }
+          const m = /^\/repos\/o\/r\/pulls\/(\d+)$/.exec(path);
+          if (m && restOpts?.method === "PATCH") closedOnGitHub.add(Number(m[1]));
+          return {};
+        }) as unknown as (path: string) => unknown,
+      },
+    );
+    const checkLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.succeed(
+            batch.entries.some((e) => e.number <= 2)
+              ? {
+                ok: false,
+                steps: [{
+                  name: "validate",
+                  ok: false,
+                  code: 1,
+                  ms: 1,
+                  tail: [1, 2]
+                    .filter((k) => batch.entries.some((e) => e.number === k))
+                    .map((k) => `error reviews/REV-00000${k}.md: [schema.missing] missing field`)
+                    .join("\n"),
+                }],
+              }
+              : passOutcome,
+          ),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: checkLayer });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Cycle 1: PR 1 review POST 502s while PATCH closes PR 1 on GitHub; PR 2 review POST 422s -> falls back to issues/2/comments and closes PR 2.
+        const r1 = yield* t.cycle();
+        expect(r1.pushed?.prs).toEqual([3]);
+        expect(closedOnGitHub.has(1)).toBe(true);
+        expect(calls).toContain("POST /repos/o/r/issues/2/comments");
+        expect(calls).toContain("PATCH /repos/o/r/pulls/2");
+
+        // Cycle 2: catchUp() observes PR 1 as CLOSED on GitHub, yet pendingCloses preserves PR 1's missing comment and posts it!
+        failPr1Review502 = false;
+        yield* t.cycle();
+        expect(calls.filter((c) => c === "POST /repos/o/r/pulls/1/reviews")).toHaveLength(2);
+        expect(calls.filter((c) => c === "PATCH /repos/o/r/pulls/1")).toHaveLength(1);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
 });

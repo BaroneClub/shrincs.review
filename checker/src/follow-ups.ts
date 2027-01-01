@@ -1130,15 +1130,22 @@ export function checkFollowUpCap(contents: Record<string, string>, policy: Polic
 
 /**
  * Enforce a leased SQLite task's `follow_up_max` bound (e.g. `0` on terminal `LEAD-auto-*` tasks; #222637) on PR
- * deliverables via `checkFollowUpTaskBounds`, when the task is not already bounded in `repo.tasks`.
+ * deliverables via `checkFollowUpTaskBounds`, honoring `terminal_follow_ups: "ignore_auto_task"` when the task belongs
+ * to a static `repo.tasks` campaign (#219399, #263750).
  */
 export function checkLeaseFollowUpTaskBounds(
   contents: Record<string, string>,
   files: readonly { path: string; status?: string }[],
   taskId: string | undefined,
   taskFollowUpMax: number | undefined,
+  repo?: Pick<RepoContent, "tasks" | "campaigns">,
 ): Issue[] {
   if (!taskId || typeof taskFollowUpMax !== "number" || !Number.isInteger(taskFollowUpMax) || taskFollowUpMax < 0) return [];
+  const repoTask = repo?.tasks.find((t) => t.data.id === taskId);
+  const isIgnoreCampaign =
+    typeof repoTask?.data.campaign === "string" &&
+    ignoreZeroMaxCampaignIds(repo?.campaigns).has(repoTask.data.campaign);
+  if (isIgnoreCampaign && taskFollowUpMax === 0) return [];
   const bounds = new Map<string, TaskFollowUpBounds>([[taskId, { id: taskId, max: taskFollowUpMax }]]);
   const out: Issue[] = [];
   for (const f of files) {

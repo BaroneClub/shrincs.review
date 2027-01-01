@@ -6,7 +6,7 @@ use crate::{
     audit::{AuditInput, append_audit}, autoreview::apply_result, checker::{internal_hmac::{HmacHeaders, InternalTier, RequestBinding, verify_internal_tiered}, replenish::replenish_policy}, context::Ctx,
     controls::{delete_control, get_control, set_control}, db::{bind, number},
     implementers::{offer_for, operator_audit, operator_audit_entries, pending_roster, reservations, reserve, verify_fixed}, internal::release_on_close, js, ledger_reads::{read_ledger_entries, read_ledger_watermark},
-    leases::{in_grace, in_no_progress_grace, lease_is_api_only_misalignment, lease_public, lease_row, link_submission, terminal_task_follow_up_max, void_foreign_submissions}, onboarding::standing,
+    leases::{campaign_ignores_zero_follow_up_max, in_grace, in_no_progress_grace, lease_is_api_only_misalignment, lease_public, lease_row, link_submission, terminal_task_follow_up_max, void_foreign_submissions}, onboarding::standing,
     people::{
         REVERSAL_EVENT, effective_tier, is_badge, is_maintainer, limits, limits_key, new_account_allowance, on_probation, person_row, public_exception, public_implementer, refresh_tier, require_person, sync_exception,
     },
@@ -1083,12 +1083,13 @@ pub fn verify_lease(ctx: &Ctx, lease: Option<&str>, holder: Option<&str>, findin
     } else {
         "ok".into()
     };
-    let (mut subject, round, targets, follow_up_depth, max_follow_up_depth, follow_up_max) = ctx.db
-        .get::<(Option<String>, Option<i64>, String, i64, Option<i64>, Option<i64>)>(
-            "SELECT subject, subject_round, targets, follow_up_depth, max_follow_up_depth, follow_up_max FROM tasks WHERE id = ?",
+    let (mut subject, round, targets, synthetic, campaign, follow_up_depth, max_follow_up_depth, follow_up_max) = ctx.db
+        .get::<(Option<String>, Option<i64>, String, i64, Option<String>, i64, Option<i64>, Option<i64>)>(
+            "SELECT subject, subject_round, targets, synthetic, campaign, follow_up_depth, max_follow_up_depth, follow_up_max FROM tasks WHERE id = ?",
             [&l.task],
         )?
-        .unwrap_or((None, None, "[]".into(), 0, None, None));
+        .unwrap_or((None, None, "[]".into(), 0, None, 0, None, None));
+    let ignore_zero_max = synthetic == 0 && campaign_ignores_zero_follow_up_max(ctx, campaign.as_deref());
     let task_targets = crate::util::strings(Some(&crate::util::parse_json(Some(&targets))));
     if subject.is_none() && matches!(l.kind.as_str(), "reproduce" | "finding-review" | "object-review" | "statement-check") {
         subject = task_targets
@@ -1105,7 +1106,7 @@ pub fn verify_lease(ctx: &Ctx, lease: Option<&str>, holder: Option<&str>, findin
     if !task_targets.is_empty() {
         reply["task_targets"] = json!(task_targets);
     }
-    if let Some(max0) = terminal_task_follow_up_max(follow_up_depth, max_follow_up_depth, follow_up_max) {
+    if let Some(max0) = terminal_task_follow_up_max(follow_up_depth, max_follow_up_depth, follow_up_max, ignore_zero_max) {
         reply["task_follow_up_max"] = json!(max0);
     }
     Ok(reply)

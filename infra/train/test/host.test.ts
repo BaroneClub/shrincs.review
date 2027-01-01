@@ -1622,5 +1622,89 @@ describe("host helpers (ADR 5098)", () => {
       );
       expect(triggeredBeforeThrottle).toBe(1);
     });
+
+    it("makeDaemonPass still runs triggerMissingGates using refreshed verdicts when train.cycle() fails (#264966)", async () => {
+      const triggeredSizes: number[] = [];
+      const oldAt = "2026-12-31T23:08:35Z";
+      const missingVerdict = [
+        264767,
+        {
+          ok: false as const,
+          number: 264767,
+          skip: "gate-missing" as const,
+          missingGate: {
+            number: 264767,
+            headOid: "2".repeat(40),
+            headRef: "t/TASK-165689/430165",
+            baseRef: "main",
+            updatedAt: oldAt,
+          },
+        },
+      ] as const;
+
+      const aws = TrainAws.testLayer({
+        sqsReceive: () => Effect.succeed({ Messages: [] }),
+        sqsDelete: () => Effect.void,
+      });
+      const trainStub = {
+        config: { maxBatch: 100 },
+        lastScanAt: () => Effect.succeed(0),
+        noteHinted: () => Effect.void,
+        cycle: () => Effect.fail(new Error("fetchMirror timed out")),
+        verdicts: () => Effect.succeed([missingVerdict]),
+      } as unknown as Train.Interface;
+      const stateStub = {
+        lock: () => Effect.succeed(true),
+        unlock: () => Effect.void,
+        status: () => Effect.void,
+      } as unknown as TrainDynamoState.Interface;
+      const ghStub = {
+        stats: () => Effect.succeed({ calls: 1, graphqlCalls: 1, graphqlPoints: 1, retries: 0, rateLimitWaitsMs: 0, lastRate: { remaining: 9000, cost: 1, resetAt: oldAt } }),
+      } as unknown as TrainGitHub.Interface;
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-31T23:25:00Z"));
+          const lockHeld = yield* Ref.make(false);
+          const book = new StatusBook();
+          const statusCtx = yield* makeStatusContext({
+            book,
+            mode: "live",
+            publishDocs: () => Effect.void,
+            lockHeld,
+          });
+          const pass = makeDaemonPass({
+            mode: "live",
+            eventsQueueUrl: "q",
+            gh: ghStub,
+            state: stateStub,
+            train: trainStub,
+            book,
+            statusCtx,
+            lockHeld,
+            me: "host-1",
+            triggerMissingGates: (verdicts, _nowMs, remaining) =>
+              Effect.sync(() => {
+                expect(remaining).toBe(9000);
+                triggeredSizes.push(verdicts.length);
+                return verdicts.length;
+              }),
+          });
+          const fiber = yield* Effect.forkChild(pass);
+          yield* TestClock.adjust(Duration.seconds(65));
+          yield* Fiber.join(fiber);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              aws,
+              Layer.succeed(Train.Service, trainStub),
+              TestClock.layer(),
+              Logger.layer([Logger.make(() => {})]),
+            ),
+          ),
+        ),
+      );
+      expect(triggeredSizes).toEqual([1]);
+    });
   });
 });

@@ -793,8 +793,15 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
           input.files,
           input.lease.task ?? r.branch?.task,
           input.lease.task_follow_up_max,
+          input.repo,
         ).filter((i) => !input.treeIssues.some((t) => t.path === i.path && t.rule === i.rule))
       : [];
+  // On `merge_group` / `train.verdict` re-evaluation (#264029), PRs have already passed submission-time `shrincs-gate`;
+  // do not retroactively fail a queued PR when concurrent prior work merged across UTC midnight while it waited.
+  const effectiveTreeIssues =
+    input.event === "merge_group"
+      ? input.treeIssues.map((i) => (i.rule === "prior-work.citation-required" && i.level === "error" ? { ...i, level: "flag" as const } : i))
+      : input.treeIssues;
   // ADR 0016: at most `follow_ups.per_pr` follow-up questions across the PR's changed records.
   const errors = [
     ...r.issues,
@@ -803,7 +810,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString(), input.submittedAt),
     ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch, baseContents: input.baseContents, taskSubject: input.lease.task_subject }),
     ...bugCreditChanges(input),
-    ...input.treeIssues,
+    ...effectiveTreeIssues,
   ].filter((i) => i.level === "error");
   for (const e of errors) reasons.add(reasonFor(e.rule));
 

@@ -3328,32 +3328,49 @@ pub fn warm_work_packet_caches(ctx: &Ctx) {
     }
 }
 
+/// True when `campaign` configures `fan_out.terminal_follow_ups: "ignore_auto_task"` in `ctx.repo` (#219399, #263750).
+pub(crate) fn campaign_ignores_zero_follow_up_max(ctx: &Ctx, campaign: Option<&str>) -> bool {
+    let Some(cid) = campaign.filter(|s| !s.is_empty()) else { return false };
+    let Some(repo) = ctx.repo.as_deref() else { return false };
+    crate::checker::follow_ups::ignore_zero_max_campaign_ids(&repo.campaigns).contains(cid)
+}
+
 /// Effective terminal `0` follow-up cap for a SQLite task row (`Some(0)` when follow-ups are forbidden by
-/// `follow_up_max == Some(0)` or `max_follow_up_depth.is_some_and(|m| follow_up_depth >= m)`), or `None` otherwise (#222637).
+/// `follow_up_max == Some(0)` or `max_follow_up_depth.is_some_and(|m| follow_up_depth >= m)`), or `None` otherwise
+/// (#222637). Non-synthetic tasks of `terminal_follow_ups: "ignore_auto_task"` campaigns accept follow-ups without
+/// spawning child tasks (#219399, #263750), so their `0` bound is omitted.
 pub(crate) fn terminal_task_follow_up_max(
     follow_up_depth: i64,
     max_follow_up_depth: Option<i64>,
     follow_up_max: Option<i64>,
+    ignore_zero_max: bool,
 ) -> Option<i64> {
+    if ignore_zero_max {
+        return None;
+    }
     let terminal = max_follow_up_depth.is_some_and(|m| follow_up_depth >= m);
     let allowed_max = if terminal && follow_up_max.is_none() { Some(0) } else { follow_up_max };
     allowed_max.filter(|&m| m == 0)
 }
 
 /// The follow-ups a campaign task asks for or forbids. None for a task without such rules.
-fn follow_up_contract(t: &TaskRow) -> Option<Value> {
-    let (depth, max_depth, min, max) = (t.follow_up_depth, t.max_follow_up_depth, t.follow_up_min, t.follow_up_max);
-    if t.campaign.is_none() && max_depth.is_none() && min.is_none() && max.is_none() {
+fn follow_up_contract(ctx: &Ctx, t: &TaskRow) -> Option<Value> {
+    let (depth, max_depth, min, raw_max) = (t.follow_up_depth, t.max_follow_up_depth, t.follow_up_min, t.follow_up_max);
+    if t.campaign.is_none() && max_depth.is_none() && min.is_none() && raw_max.is_none() {
         return None;
     }
-    let terminal = max_depth.is_some_and(|m| depth >= m);
-    let allowed_max = terminal_task_follow_up_max(depth, max_depth, max).or(max);
+    let ignore_zero_max = t.synthetic == 0 && campaign_ignores_zero_follow_up_max(ctx, t.campaign.as_deref());
+    let max = if ignore_zero_max && raw_max == Some(0) { None } else { raw_max };
+    let terminal = !ignore_zero_max && max_depth.is_some_and(|m| depth >= m);
+    let allowed_max = terminal_task_follow_up_max(depth, max_depth, max, ignore_zero_max).or(max);
     let instruction = if let Some(m) = max_depth.filter(|_| terminal) {
         format!("Terminal follow-up task (depth {depth} of {m}). Answer the question thoroughly and do NOT add further follow_ups; no additional follow-up tasks will be spawned.")
     } else if let Some(n) = min.filter(|n| *n > 0) {
         let count = if max == Some(n) { format!("exactly {n}") } else { format!("at least {n}{}", max.map_or(String::new(), |m| format!(" and at most {m}"))) };
         let stop = max_depth.map_or(String::new(), |m| format!(" Follow-up fan-out stops at depth {m}."));
         format!("Include {count} concrete, non-duplicate follow_ups in your deliverable front matter targeting this campaign's graph nodes.{stop}")
+    } else if ignore_zero_max {
+        "Open follow-up questions may be included in your deliverable front matter (within the per-PR cap); this campaign records follow_ups without spawning automatic child tasks.".to_owned()
     } else {
         format!("Follow-up depth {depth}{}.", max_depth.map_or(String::new(), |m| format!(" of {m}")))
     };
@@ -3445,7 +3462,7 @@ pub fn work_packet(ctx: &Ctx, l: &LeaseRow) -> Res<Value> {
             task[k] = v.into();
         }
     }
-    if let Some(c) = follow_up_contract(&t) {
+    if let Some(c) = follow_up_contract(ctx, &t) {
         task["follow_up_contract"] = c;
     }
     let mut heartbeat = Object::new();

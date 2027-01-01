@@ -1257,7 +1257,21 @@ export const makeDaemonPass = ({
               return { r, eligible, skips, finishedMs, graphqlRemaining: ghStats.lastRate?.remaining, liveVerdicts };
             }),
           );
-          if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
+          if (Exit.isFailure(exit)) {
+            // Even when `train.cycle()` fails after `catchUp()` (e.g. `fetchMirror` or push timeout; #264966),
+            // still drain the missing-gate hygiene backstop from the already-refreshed in-memory verdicts.
+            if (triggerMissingGates && !Cause.hasInterruptsOnly(exit.cause)) {
+              const failedAtMs = yield* Clock.currentTimeMillis;
+              const verdictsOnFail = yield* train.verdicts().pipe(Effect.orElseSucceed(() => [] as const));
+              const ghStatsOnFail = yield* gh.stats().pipe(
+                Effect.orElseSucceed(() => ({ calls: 0, graphqlCalls: 0, graphqlPoints: 0, retries: 0, rateLimitWaitsMs: 0, lastRate: undefined })),
+              );
+              yield* triggerMissingGates(verdictsOnFail, failedAtMs, ghStatsOnFail.lastRate?.remaining).pipe(
+                Effect.catchCause(() => Effect.succeed(0)),
+              );
+            }
+            return yield* Effect.failCause(exit.cause);
+          }
           const { r, eligible, skips, finishedMs, graphqlRemaining, liveVerdicts } = exit.value;
           const published = yield* publishFreshCycle(statusCtx, cycleStartedMs, finishedMs, {
             mode,

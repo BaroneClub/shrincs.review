@@ -1282,4 +1282,82 @@ describe("shrincs-gate: the failure notice says what the lease fixes, how to fix
     expect(allowed.conclusion).toBe("success");
     expect(allowed.issues).toEqual([]);
   });
+
+  it("allows follow_ups up to per_pr cap on ignore_auto_task campaign repo tasks at the gate (#263750)", () => {
+    const grvPath = "graveyard/GRV-230100.md";
+    const commitMsg = "TASK-152001 lead-research: hashstone answer\n\nbody\n\nAgent: claude-code/claude-opus-5-6\nTask: TASK-152001\nSigned-off-by: A <a@users.noreply.github.com>\n";
+    const makeGrv = (count: number) => {
+      const items = Array.from({ length: count }, (_, i) => `  - {title: t${i + 1}, question: q${i + 1}, why: w${i + 1}, targets: [SPC-root]}`).join("\n");
+      return `---\nid: GRV-230100\ntype: graveyard\nkind: null-result\ntask: TASK-152001\nlease: LSE-420001\nsubject: SPC-root\nauthors: [42]\ncreated: 2026-12-31\nagent:\n  tool: claude-code\n  model: claude-opus-5-6\n  autonomy: autopilot\n  operator_reviewed: false\n  guardrail_encountered: false\n  protocol_version: 0.3.12\nfollow_ups:\n${items}\n---\nbody\n`;
+    };
+    const repo = {
+      tasks: [{ path: "tasks/TASK-152001.md", body: "", data: { id: "TASK-152001", campaign: "bitcoin-hashstone", follow_up_max: 0, targets: ["SPC-root"] } }],
+      campaigns: [{
+        path: "campaigns/bitcoin-hashstone/campaign.yaml",
+        data: {
+          id: "bitcoin-hashstone",
+          fan_out: { enabled: false, max_depth: 0, per_task_min: 0, per_task_max: 0, child_priority: 90, child_slots: 1, child_inline_prompt: false, terminal_follow_ups: "ignore_auto_task", total_task_cap: 15000, bypass_daily_asker_cap: true },
+        },
+      }],
+      nodes: [{ path: "graph/spec/SPC-root.md", body: "", data: { id: "SPC-root" } }],
+      findings: [], reviews: [], decisions: [], coverage: [], leads: [], graveyard: [], pins: [], governance: {} as never,
+    } as never;
+
+    // Passes both when verify_lease omits task_follow_up_max and even if an older API still sent task_follow_up_max: 0.
+    for (const taskFollowUpMax of [undefined, 0] as const) {
+      const twoFollowUps = evaluateGate(
+        base({
+          now: "2026-12-31T20:00:00Z",
+          repo,
+          pr: { ...base().pr, number: 263750, branch: "t/TASK-152001/420001", title: "TASK-152001 lead-research: hashstone answer" },
+          commits: [{ sha: "c".repeat(40), message: commitMsg }],
+          files: [{ path: grvPath, status: "added", bytes: 400 }],
+          contents: { [grvPath]: makeGrv(2) },
+          lease: {
+            status: "active",
+            lease: "LSE-420001",
+            task: "TASK-152001",
+            task_kind: "lead-research",
+            ...(taskFollowUpMax !== undefined ? { task_follow_up_max: taskFollowUpMax } : {}),
+            reserved_ids: ["GRV-230100"],
+          },
+        }),
+        policy,
+      );
+      expect(twoFollowUps.conclusion).toBe("success");
+      expect(twoFollowUps.issues).toEqual([]);
+    }
+
+    // Per-PR global follow-up cap (3) remains strictly enforced.
+    const fourFollowUps = evaluateGate(
+      base({
+        now: "2026-12-31T20:00:00Z",
+        repo,
+        pr: { ...base().pr, number: 263750, branch: "t/TASK-152001/420001", title: "TASK-152001 lead-research: hashstone answer" },
+        commits: [{ sha: "c".repeat(40), message: commitMsg }],
+        files: [{ path: grvPath, status: "added", bytes: 500 }],
+        contents: { [grvPath]: makeGrv(4) },
+        lease: { status: "active", lease: "LSE-420001", task: "TASK-152001", task_kind: "lead-research", reserved_ids: ["GRV-230100"] },
+      }),
+      policy,
+    );
+    expect(fourFollowUps.conclusion).toBe("failure");
+    expect(fourFollowUps.issues).toContainEqual({ path: "files", rule: "follow-up.cap-pr" });
+  });
+
+  it("blocks prior-work.citation-required on pull_request gate while treating it as non-blocking on merge_group revalidation (#264029)", () => {
+    const citeIssue = {
+      path: "findings/FND-000010/finding.md",
+      rule: "prior-work.citation-required",
+      message: "target SPC-root already has prior swarm records (FND-000001)",
+      level: "error" as const,
+    };
+    const onPr = evaluateGate(base({ event: "pull_request", treeIssues: [citeIssue] }), policy);
+    expect(onPr.conclusion).toBe("failure");
+    expect(onPr.issues).toContainEqual({ path: citeIssue.path, rule: "prior-work.citation-required" });
+
+    const onMergeGroup = evaluateGate(base({ event: "merge_group", treeIssues: [citeIssue] }), policy);
+    expect(onMergeGroup.conclusion).toBe("success");
+    expect(onMergeGroup.issues).toEqual([]);
+  });
 });

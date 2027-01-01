@@ -667,3 +667,138 @@ fn issue_222637_verify_lease_exposes_task_follow_up_max_zero_only_for_terminal_f
     let v_nonterm = verify_lease(&ctx, Some(lse_nonterm), Some(&holder.to_string()), None).unwrap();
     assert!(v_nonterm.get("task_follow_up_max").is_none(), "non-terminal task must omit task_follow_up_max: {v_nonterm}");
 }
+
+// ---- Issue #263750: `ignore_auto_task` campaign repo tasks omit `task_follow_up_max: 0` in `verify_lease` and `follow_up_contract` ----
+
+#[test]
+fn issue_263750_ignore_auto_task_campaign_omits_zero_follow_up_max_in_verify_lease_and_work_packet() {
+    let dir = Temp::new();
+    common::content_tree(&dir.0, None);
+    std::fs::create_dir_all(dir.0.join("campaigns/bitcoin-hashstone")).unwrap();
+    std::fs::write(
+        dir.0.join("campaigns/bitcoin-hashstone/campaign.yaml"),
+        r#"id: "bitcoin-hashstone"
+title: "Bitcoin Hashstone Audit"
+status: "active"
+owner: 1
+stratum: "core-consensus"
+subject: "integration"
+targets:
+  - pin_key: "ext-hashstone-bips"
+    repo: "bitcoin-hashstone/bips"
+    commit: "621d3bb8e3ccf8643a1313177a997361cb538d52"
+    constant_time_claim: false
+seeding:
+  seed_count: 100
+  task_kind: "lead-research"
+  min_tier: "T1"
+  slots: 1
+  priority: 99
+  skill_tracks: ["cryptography"]
+  scope_author_maintainer: true
+fan_out:
+  enabled: false
+  max_depth: 0
+  per_task_min: 0
+  per_task_max: 0
+  child_priority: 90
+  child_slots: 1
+  child_inline_prompt: false
+  terminal_follow_ups: "ignore_auto_task"
+  total_task_cap: 15000
+  bypass_daily_asker_cap: true
+dispatch:
+  replenish_auto_source: true
+  bypass_active_window: true
+safety:
+  zero_outside_writes: true
+  allow_local_execution: "sandbox-no-net"
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.0.join("graph/spec")).unwrap();
+    std::fs::write(
+        dir.0.join("graph/spec/SPC-hashstone.md"),
+        "---\nid: SPC-hashstone\ntype: spec-section\ntitle: Hashstone spec\nsummary: Spec.\nauthors: [1]\ncreated: \"2026-12-28\"\nupdated: \"2026-12-28\"\nlicense: MIT\nbaseline: R0\n---\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.0.join("tasks")).unwrap();
+    std::fs::write(
+        dir.0.join("tasks/TASK-152001.md"),
+        r#"---
+id: "TASK-152001"
+type: "task"
+authors: [1]
+created: "2026-12-28"
+updated: "2026-12-28"
+license: "MIT"
+baseline: "R0"
+title: "Question: Check hashstone preimage bound"
+summary: "Hashstone question"
+kind: "lead-research"
+scope: "Evaluate the campaign question. Open follow-up questions go in follow_ups."
+targets: ["SPC-hashstone"]
+skill_track: "cryptography"
+min_tier: "T1"
+tools_needed: ["none"]
+slots: 1
+priority: 99
+points_basis: "by-outcome"
+deliverable: "A finding or null result. Open questions go in follow_ups."
+source: "maintainer"
+scope_author_maintainer: true
+campaign: "bitcoin-hashstone"
+follow_up_depth: 0
+max_follow_up_depth: 0
+follow_up_min: 0
+follow_up_max: 0
+links:
+  - type: "about"
+    target: "SPC-hashstone"
+---
+Body.
+"#,
+    )
+    .unwrap();
+
+    let env = Env::with(&dir.0, Box::new(common::Nobody));
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let holder = 263750_i64;
+    seed_person(&ctx, holder, "contributor-263750", "T2");
+
+    // Imported repo task carries follow_up_max = 0 in SQLite, but its campaign sets terminal_follow_ups: "ignore_auto_task".
+    let row = task_row(&ctx, "TASK-152001").unwrap().expect("TASK-152001 imported");
+    assert_eq!(row.follow_up_max, Some(0));
+    assert_eq!(row.synthetic, 0);
+
+    let pkt = claim_task(&ctx, holder, &obj(json!({ "task_id": "TASK-152001", "agent": agent("claude-opus-5-6") })), "c-263750").unwrap();
+    assert_eq!(pkt["task"]["follow_up_contract"]["terminal"], json!(false), "ignore_auto_task must not mark seed task terminal: {pkt}");
+    assert!(pkt["task"]["follow_up_contract"]["allowed_max"].is_null(), "ignore_auto_task must omit allowed_max 0: {pkt}");
+
+    let lse_id = pkt["lease"]["id"].as_str().unwrap();
+    let v = verify_lease(&ctx, Some(lse_id), Some(&holder.to_string()), None).unwrap();
+    assert_eq!(v["valid"], json!(true));
+    assert!(
+        v.get("task_follow_up_max").is_none(),
+        "verify_lease must NOT send task_follow_up_max: 0 for ignore_auto_task repo tasks (#263750): {v}"
+    );
+
+    // By contrast, a synthetic LEAD-auto-* terminal task row (`synthetic = 1`) still enforces task_follow_up_max: 0 (#222637).
+    let now = ctx.now_iso();
+    ctx.db
+        .run(
+            "INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, targets, baseline, pins,
+                skill_track, min_tier, tools, slots, badge_slots, priority, points_basis, deliverable,
+                base_state, synthetic, subject, subject_round, available_at, imported_at,
+                campaign, follow_up_depth, max_follow_up_depth, follow_up_min, follow_up_max)
+             VALUES ('TASK-958999', 'lead-research', 'Follow-up: LEAD-auto-GRV-1-1', 'Terminal child', 1,
+                '[\"SPC-hashstone\"]', 'R0', '[]', 'cryptography', 'T1', '[]', 1, 0, 90, 'by-outcome', 'finding or graveyard',
+                'open', 1, 'LEAD-auto-GRV-1-1', 1, ?1, ?1, 'bitcoin-hashstone', 1, 1, 0, NULL)",
+            [&now],
+        )
+        .unwrap();
+    let pkt_syn = claim_task(&ctx, holder, &obj(json!({ "task_id": "TASK-958999", "agent": agent("claude-opus-5-6") })), "c-263750-syn").unwrap();
+    let lse_syn = pkt_syn["lease"]["id"].as_str().unwrap();
+    let v_syn = verify_lease(&ctx, Some(lse_syn), Some(&holder.to_string()), None).unwrap();
+    assert_eq!(v_syn["task_follow_up_max"], json!(0));
+}

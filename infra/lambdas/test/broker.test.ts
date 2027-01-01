@@ -378,4 +378,86 @@ describe("broker", () => {
     expect(await src.token()).not.toBe(t1);
     expect(inv.calls.length).toBe(2);
   });
+
+  it("reconciler list-missing-gate-prs counts shrincs-gate runs via GraphQL with REST fallback and read-only scope (#264966)", async () => {
+    const sha1 = "1".repeat(40);
+    const sha2 = "2".repeat(40);
+    const sha3 = "3".repeat(40);
+    const sha4 = "4".repeat(40);
+    const { broker, f } = setup({ mode: "reconciler", scope: {} }, undefined, (r) => {
+      if (r.method === "GET" && r.url.pathname === "/repos/shrincsnet/shrincs.review/pulls") {
+        return jsonResponse([
+          { number: 264767, draft: false, updated_at: "2026-12-31T23:08:35Z", head: { sha: sha1, ref: "t/TASK-165689/430165" }, base: { ref: "main" } },
+          { number: 264751, draft: false, updated_at: "2026-12-31T23:05:00Z", head: { sha: sha2, ref: "t/TASK-1/2" }, base: { ref: "main" } },
+          { number: 264800, draft: false, updated_at: "2026-12-31T23:10:00Z", head: { sha: sha3, ref: "t/TASK-1/3" }, base: { ref: "main" } },
+          { number: 264801, draft: true, updated_at: "2026-12-31T23:11:00Z", head: { sha: sha4, ref: "t/TASK-1/4" }, base: { ref: "main" } },
+        ]);
+      }
+      if (r.method === "POST" && r.url.pathname === "/graphql") {
+        return jsonResponse({
+          data: {
+            repository: {
+              // PR 264767: only a spoofed foreign app check -> gate_run_count must be 0.
+              p264767: {
+                commits: {
+                  nodes: [{
+                    commit: {
+                      oid: sha1,
+                      checkSuites: {
+                        pageInfo: { hasNextPage: false },
+                        nodes: [{ app: { slug: "spoof-app" }, checkRuns: { pageInfo: { hasNextPage: false }, nodes: [{ externalId: "pr:264767" }] } }],
+                      },
+                    },
+                  }],
+                },
+              },
+              // PR 264751: valid shrincs-review-bot run bound to pr:264751 -> gate_run_count 1.
+              p264751: {
+                commits: {
+                  nodes: [{
+                    commit: {
+                      oid: sha2,
+                      checkSuites: {
+                        pageInfo: { hasNextPage: false },
+                        nodes: [{ app: { slug: "shrincs-review-bot" }, checkRuns: { pageInfo: { hasNextPage: false }, nodes: [{ externalId: "pr:264751" }] } }],
+                      },
+                    },
+                  }],
+                },
+              },
+              // PR 264800: truncated suites -> forces REST check-runs fallback.
+              p264800: {
+                commits: {
+                  nodes: [{
+                    commit: { oid: sha3, checkSuites: { pageInfo: { hasNextPage: true }, nodes: [] } },
+                  }],
+                },
+              },
+            },
+          },
+        });
+      }
+      if (r.method === "GET" && r.url.pathname === `/repos/shrincsnet/shrincs.review/commits/${sha3}/check-runs`) {
+        return jsonResponse({
+          total_count: 1,
+          check_runs: [{ app: { slug: "shrincs-review-bot" }, external_id: "pr:264800" }],
+        });
+      }
+      return undefined;
+    });
+
+    const res = await broker.handle({ action: "list-missing-gate-prs", page: 10, per_page: 4 });
+    expect(res).toEqual({
+      pulls: [
+        { number: 264767, head_sha: sha1, base_ref: "main", head_ref: "t/TASK-165689/430165", draft: false, updated_at: "2026-12-31T23:08:35Z", gate_run_count: 0 },
+        { number: 264751, head_sha: sha2, base_ref: "main", head_ref: "t/TASK-1/2", draft: false, updated_at: "2026-12-31T23:05:00Z", gate_run_count: 1 },
+        { number: 264800, head_sha: sha3, base_ref: "main", head_ref: "t/TASK-1/3", draft: false, updated_at: "2026-12-31T23:10:00Z", gate_run_count: 1 },
+        { number: 264801, head_sha: sha4, base_ref: "main", head_ref: "t/TASK-1/4", draft: true, updated_at: "2026-12-31T23:11:00Z", gate_run_count: 0 },
+      ],
+      has_more: false, // page 10 === MAX_MISSING_GATE_PAGES wraps reconciler cursor back to page 1
+    });
+    expect(JSON.stringify(res)).not.toMatch(/eyJ|ghs_|Bearer/);
+    const mintReqs = f.requests.filter((r) => r.url.pathname === "/app/installations/42/access_tokens").map((r) => JSON.parse(r.body).permissions);
+    expect(mintReqs).toEqual([{ pull_requests: "read", checks: "read" }]);
+  });
 });

@@ -323,6 +323,8 @@ const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
  * on the host's 2 vCPUs), too close to the limit. Only the download uses the GitHub App token (valid an hour).
  */
 export const INITIAL_FETCH_TIMEOUT_MS = 90 * 60_000;
+/** Smaller fallback group size when a 40-PR `git fetch` group hits git's 180 s timeout (#264966). */
+export const FALLBACK_FETCH_GROUP_SIZE = 10;
 /**
  * PR heads asked for in one `git fetch`. GitHub's time to prepare the pack grows much faster than the number of heads:
  * on 2026-12-30 the same 100 heads took it 68 s in one request, 11 s as two of 50 and 12 s as four of 25. Larger
@@ -607,7 +609,8 @@ export const layer = Layer.effect(
           st.staleHeadMoves.delete(p.number);
           st.refused.delete(p.number);
           st.pushed.delete(p.number);
-          pendingCloses.delete(p.number);
+          // Retain entries we already closed that still owe their validation-detail comment (#264029).
+          if (!(pending?.closed && !pending.commented)) pendingCloses.delete(p.number);
         } else {
           st.skips.set(p.number, v);
           st.checkedAtMs.set(p.number, nowMs);
@@ -860,8 +863,8 @@ export const layer = Layer.effect(
       for (const num of st.refused.keys()) {
         if (!seenNumbers.has(num)) st.refused.delete(num);
       }
-      for (const num of pendingCloses.keys()) {
-        if (!seenNumbers.has(num)) pendingCloses.delete(num);
+      for (const [num, pending] of pendingCloses) {
+        if (!seenNumbers.has(num) && !(pending.closed && !pending.commented)) pendingCloses.delete(num);
       }
       let parkedChanged = false;
       for (const num of st.parked.keys()) {
@@ -1146,13 +1149,29 @@ export const layer = Layer.effect(
           return yield* closeStepFailed(n, p, step)(e);
         });
       if (!p.commented) {
+        const body = formatTrainCloseComment(n, p.entry.reason, p.entry.detail);
         // Not retried within the call (a POST is not idempotent, see `RestOptions.idempotent`): the next cycle tries again.
+        // On 422 from pull reviews (e.g. GitHub rejecting a review on an unresolvable PR commit), fall back to an issue
+        // comment so validation feedback is never dropped (#264029).
         p.commented = yield* gh
           .rest(`/repos/${cfg.owner}/${cfg.name}/pulls/${n}/reviews`, {
             method: "POST",
-            body: { event: "COMMENT", body: formatTrainCloseComment(n, p.entry.reason, p.entry.detail) },
+            body: { event: "COMMENT", body },
           })
-          .pipe(Effect.as(true), Effect.catch(onStepFailure("comment")));
+          .pipe(
+            Effect.as(true),
+            Effect.catch((e: GitHubError) => {
+              if (e._tag === "TrainGitHub.HttpError" && e.status === 422) {
+                return gh
+                  .rest(`/repos/${cfg.owner}/${cfg.name}/issues/${n}/comments`, {
+                    method: "POST",
+                    body: { body },
+                  })
+                  .pipe(Effect.as(true), Effect.catch(onStepFailure("comment")));
+              }
+              return onStepFailure("comment")(e);
+            }),
+          );
       }
       if (!p.closed && !rateLimited) {
         // Not retried within the call: `pendingCloses` retries across cycles without blocking `cycle()` on 60–300 s
@@ -1187,8 +1206,9 @@ export const layer = Layer.effect(
     });
 
     /**
-     * Post-push drain of comments and closes queued in earlier cycles. A PR that has moved on since (closed, or a new
-     * head pushed) has already left `pendingCloses` during `catchUp()` (`applyPull` / `scanFullSlice`).
+     * Post-push drain of comments and closes queued in earlier cycles. A PR closed externally (or with a new head
+     * pushed) has left `pendingCloses` during `catchUp()`, while PRs closed by this train that still owe their
+     * feedback comment (`p.closed && !p.commented`; #264029) remain queued until commented or `CLOSE_ATTEMPTS`.
      */
     const retryPendingCloses = Effect.fn("Train.retryPendingCloses")(function* (eligibleNums: ReadonlySet<number>) {
       const entries = [...pendingCloses].filter(([n]) => eligibleNums.has(n));
@@ -1260,31 +1280,64 @@ export const layer = Layer.effect(
       // 2026-12-15 one such PR (34115) stopped the train for over an hour. Fetch the others; the batch build drops a
       // PR whose head the mirror does not have. git names one missing ref per run, hence the loop.
       const missingHeads: number[] = [];
-      const groupSize = Math.max(1, cfg.fetchGroupSize ?? FETCH_GROUP_SIZE);
+      const configuredGroupSize = Math.max(1, cfg.fetchGroupSize ?? FETCH_GROUP_SIZE);
+      const fetchChunk = (chunk: readonly number[], includeBase: boolean, writeGraph: boolean) =>
+        Effect.gen(function* () {
+          let wanted = [...chunk];
+          for (;;) {
+            const refspecs = [
+              ...(includeBase ? [`+refs/heads/${cfg.base}:refs/heads/${cfg.base}`] : []),
+              ...wanted.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
+            ];
+            // Without a refspec git would fetch the remote's configured one: every branch.
+            if (refspecs.length === 0) break;
+            const args = [
+              "fetch",
+              "--quiet",
+              "--no-tags",
+              "--prune",
+              ...(writeGraph ? ["--write-commit-graph"] : []),
+              "origin",
+              ...refspecs,
+            ];
+            const missing = yield* git.run(args, fetchOpts).pipe(
+              Effect.as(undefined),
+              Effect.catchTag("TrainGit.CommandError", (e) => {
+                const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/head/.exec(e.stderr)?.[1]);
+                return wanted.includes(n) ? Effect.succeed(n) : Effect.fail(e);
+              }),
+            );
+            if (missing === undefined) break;
+            missingHeads.push(missing);
+            wanted = wanted.filter((n) => n !== missing);
+            // `--prune` on the remaining refspecs does not remove a ref dropped from the fetch list. Clear it, or a later
+            // cycle would read this stale head before a newly fetched merge ref.
+            yield* git.run(["update-ref", "-d", `refs/pull/${missing}/head`]);
+          }
+        });
       // The base goes with the first group, so it is fetched even when there are no PRs.
-      for (let from = 0; from === 0 || from < prs.length; from += groupSize) {
-        let wanted = prs.slice(from, from + groupSize);
-        for (;;) {
-          const refspecs = [
-            ...(from === 0 ? [`+refs/heads/${cfg.base}:refs/heads/${cfg.base}`] : []),
-            ...wanted.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
-          ];
-          // Without a refspec git would fetch the remote's configured one: every branch.
-          if (refspecs.length === 0) break;
-          const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "--write-commit-graph", "origin", ...refspecs], fetchOpts).pipe(
-            Effect.as(undefined),
-            Effect.catchTag("TrainGit.CommandError", (e) => {
-              const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/head/.exec(e.stderr)?.[1]);
-              return wanted.includes(n) ? Effect.succeed(n) : Effect.fail(e);
-            }),
-          );
-          if (missing === undefined) break;
-          missingHeads.push(missing);
-          wanted = wanted.filter((n) => n !== missing);
-          // `--prune` on the remaining refspecs does not remove a ref dropped from the fetch list. Clear it, or a later
-          // cycle would read this stale head before a newly fetched merge ref.
-          yield* git.run(["update-ref", "-d", `refs/pull/${missing}/head`]);
-        }
+      // Only pass `--write-commit-graph` on the final group so a 1,000-PR batch writes the commit-graph once rather
+      // than 25 times across a 265k-ref mirror (#264966).
+      for (let from = 0; from === 0 || from < prs.length; from += configuredGroupSize) {
+        const chunk = prs.slice(from, from + configuredGroupSize);
+        const includeBase = from === 0;
+        const isFinalGroup = from + configuredGroupSize >= prs.length;
+        yield* fetchChunk(chunk, includeBase, isFinalGroup).pipe(
+          Effect.catchTag("TrainGit.CommandError", (e) => {
+            const timedOut = /\btimeout\b/i.test(e.stderr) || /\btimeout\b/i.test(e.message);
+            if (!timedOut || chunk.length <= FALLBACK_FETCH_GROUP_SIZE) return Effect.fail(e);
+            return Effect.gen(function* () {
+              yield* Effect.logWarning("train.fetch-group-split-retry").pipe(
+                Effect.annotateLogs({ from, size: chunk.length, sub_size: FALLBACK_FETCH_GROUP_SIZE }),
+              );
+              for (let sub = 0; sub < chunk.length; sub += FALLBACK_FETCH_GROUP_SIZE) {
+                const subChunk = chunk.slice(sub, sub + FALLBACK_FETCH_GROUP_SIZE);
+                const subFinal = isFinalGroup && sub + FALLBACK_FETCH_GROUP_SIZE >= chunk.length;
+                yield* fetchChunk(subChunk, includeBase && sub === 0, subFinal);
+              }
+            });
+          }),
+        );
       }
       // When GitHub omits refs/pull/<n>/head, also fetch its test merge ref from origin; the batch build uses it only
       // if its second parent is the exact gated head. A missing merge ref must not fail the fetch for the rest either.

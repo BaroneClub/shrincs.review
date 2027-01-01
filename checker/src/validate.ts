@@ -1091,9 +1091,14 @@ export function checkPriorWorkCitations(
     }
     if (priorOlderDayIds.length === 0 && ambiguousPriorIds.length === 0) continue;
 
-    const strictOlder = priorOlderDayIds.length > 0;
-    const examples = strictOlder ? priorOlderDayIds : ambiguousPriorIds;
-    const anchor = (strictOlder ? firstOlderAnchor : firstAmbiguousAnchor) ?? anchors[0];
+    const hasOlderDay = priorOlderDayIds.length > 0;
+    // Submission checks (`validate_draft`, PR-creation `shrincs-gate`, `--validate`/`--scope`) block with `error`
+    // whenever an older-day record is already on `main`. Whole-tree snapshot checks (`bun run validate` on `main` and
+    // `merge-train` batch/group revalidation, where `citationSubmissionPaths` excludes already-gated paths; #264029)
+    // emit `flag` so in-flight PRs merging across UTC midnight never retroactively close PRs that passed both gates.
+    const strictOlder = !snapshot && hasOlderDay;
+    const examples = hasOlderDay ? priorOlderDayIds : ambiguousPriorIds;
+    const anchor = (hasOlderDay ? firstOlderAnchor : firstAmbiguousAnchor) ?? anchors[0];
     const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
     const issueFn = strictOlder ? err : flag;
     issues.push(

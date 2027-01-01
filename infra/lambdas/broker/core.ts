@@ -33,6 +33,12 @@ export const MAX_REDELIVER = 25;
 export const RESYNC_LABEL = "hygiene:lease-unverified";
 export const AUTHOR_UNVERIFIED_LABEL = "hygiene:author-unverified";
 export const RESYNC_SCOPE: Record<string, "read"> = { issues: "read", pull_requests: "read" };
+/** Read-only internal scope for `list-missing-gate-prs` in `reconciler` mode (#264966; token never leaves broker). */
+export const MISSING_GATE_SCOPE: Record<string, "read"> = { pull_requests: "read", checks: "read" };
+export const MAX_MISSING_GATE_PAGES = 10;
+export const MISSING_GATE_CHECK_NAME = "shrincs-gate";
+export const MISSING_GATE_APP_SLUG = "shrincs-review-bot";
+const MISSING_GATE_GQL_CHUNK = 25;
 /** Maximum GitHub issues page accepted by `list-lease-unverified` (10 × 100 = 1,000 issues). */
 export const MAX_ISSUE_PAGES = 10;
 /** Action-scoped reporter broker scopes and limits (never returns tokens to the caller). */
@@ -126,6 +132,21 @@ export interface RedeliverResult {
 
 export interface UnverifiedResult {
   issues: { number: number; pull_request: boolean }[];
+}
+
+export interface MissingGatePullRow {
+  number: number;
+  head_sha: string;
+  base_ref?: string;
+  head_ref?: string;
+  draft?: boolean;
+  updated_at: string;
+  gate_run_count: number;
+}
+
+export interface MissingGatePullsResult {
+  pulls: MissingGatePullRow[];
+  has_more: boolean;
 }
 
 export interface CreateIssueResult {
@@ -281,7 +302,7 @@ export class Broker {
 
   async handle(
     event: BrokerEvent,
-  ): Promise<TokenResult | DeliveriesResult | RedeliverResult | UnverifiedResult | CreateIssueResult | CommentIssueResult | SearchIssuesResult | ReporterCapabilitiesResult> {
+  ): Promise<TokenResult | DeliveriesResult | RedeliverResult | UnverifiedResult | MissingGatePullsResult | CreateIssueResult | CommentIssueResult | SearchIssuesResult | ReporterCapabilitiesResult> {
     const action = typeof event?.action === "string" ? event.action : this.config.mode === "installation-token" ? "token" : "";
     if (this.config.mode === "installation-token") {
       if (action !== "token") throw new BrokerRequestError(`unsupported action for an installation-token broker`);
@@ -300,12 +321,13 @@ export class Broker {
       }
       throw new BrokerRequestError("reporter broker supports only create-issue, comment-issue, search-open-issues, capabilities and read-token");
     }
-    let job: Effect.Effect<DeliveriesResult | RedeliverResult | UnverifiedResult, Cause.UnknownError>;
+    let job: Effect.Effect<DeliveriesResult | RedeliverResult | UnverifiedResult | MissingGatePullsResult, Cause.UnknownError>;
     if (action === "list-deliveries") job = this.listDeliveries(event);
     else if (action === "redeliver") job = this.redeliver(event);
     else if (action === "list-lease-unverified") job = this.listUnverified(event, RESYNC_LABEL);
     else if (action === "list-author-unverified") job = this.listUnverified(event, AUTHOR_UNVERIFIED_LABEL);
-    else throw new BrokerRequestError("reconciler broker supports only list-deliveries, redeliver, list-lease-unverified and list-author-unverified");
+    else if (action === "list-missing-gate-prs") job = this.listMissingGatePrs(event);
+    else throw new BrokerRequestError("reconciler broker supports only list-deliveries, redeliver, list-lease-unverified, list-author-unverified and list-missing-gate-prs");
     // Restore the original Promise rejection, including its identity, at the caller boundary.
     return Effect.runPromise(Effect.mapError(job, (error) => error.cause));
   }
@@ -455,6 +477,158 @@ export class Broker {
       const q = { state: "open", labels: label, per_page: int(event?.per_page, 100, 100), page: int(event?.page, 1, MAX_ISSUE_PAGES) };
       const r = yield* Effect.tryPromise(() => gh.request<{ number: number; pull_request?: unknown }[]>("GET", `/repos/${this.config.contentRepo}/issues`, { query: q }));
       return { issues: (Array.isArray(r.data) ? r.data : []).filter((i) => Number.isSafeInteger(i?.number)).map((i) => ({ number: i.number, pull_request: !!i.pull_request })) };
+    });
+  }
+
+  /**
+   * Bounded page of open PRs with their current `shrincs-gate` run count for `reconciler` missing-gate backfill (#264966).
+   * Sorted newest-updated first so recently opened PRs whose initial async `hygiene` invocation failed are discovered on
+   * page 1..10 even when thousands of older PRs sit in the queue. Uses batched GraphQL check-suite reads (<= 4 queries per
+   * 100 PRs) with per-PR REST check-runs fallback when a commit's check suites are truncated or GraphQL is unavailable.
+   */
+  private listMissingGatePrs(event: BrokerEvent) {
+    const int = (v: unknown, d: number, max: number) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 1 ? Math.min(v, max) : d);
+    return Effect.gen({ self: this }, function* () {
+      const perPage = int(event?.per_page, 100, 100);
+      const page = int(event?.page, 1, MAX_MISSING_GATE_PAGES);
+      const t = yield* Effect.tryPromise(() => this.mint(MISSING_GATE_SCOPE));
+      const gh = new GitHubClient({
+        tokens: new StaticTokenSource(t.token),
+        repo: this.config.contentRepo,
+        baseUrl: this.config.apiBase,
+        fetch: this.deps.fetch,
+        sleep: this.deps.sleep,
+        budget: 120,
+        maxWaitMs: 10_000,
+      });
+      type RawPull = {
+        number?: unknown;
+        draft?: unknown;
+        updated_at?: unknown;
+        head?: { sha?: unknown; ref?: unknown } | null;
+        base?: { ref?: unknown } | null;
+      };
+      const r = yield* Effect.tryPromise(() =>
+        gh.request<RawPull[]>("GET", `/repos/${this.config.contentRepo}/pulls`, {
+          query: { state: "open", sort: "updated", direction: "desc", per_page: perPage, page },
+        }),
+      );
+      const rawList = Array.isArray(r.data) ? r.data : [];
+      const has_more = rawList.length >= perPage && page < MAX_MISSING_GATE_PAGES;
+      const parsed: Omit<MissingGatePullRow, "gate_run_count">[] = [];
+      for (const row of rawList) {
+        const num = row?.number;
+        const sha = typeof row?.head?.sha === "string" ? row.head.sha.trim() : "";
+        const updatedAt = typeof row?.updated_at === "string" ? row.updated_at.trim() : "";
+        if (typeof num !== "number" || !Number.isSafeInteger(num) || num < 1) continue;
+        if (!/^[0-9a-f]{40}$/i.test(sha) || !updatedAt) continue;
+        parsed.push({
+          number: num,
+          head_sha: sha,
+          ...(typeof row?.base?.ref === "string" ? { base_ref: row.base.ref } : {}),
+          ...(typeof row?.head?.ref === "string" ? { head_ref: row.head.ref } : {}),
+          ...(typeof row?.draft === "boolean" ? { draft: row.draft } : {}),
+          updated_at: updatedAt,
+        });
+      }
+
+      const counts = new Map<number, number>();
+      const nonDraft = parsed.filter((p) => p.draft !== true);
+      const [owner, name] = this.config.contentRepo.split("/");
+      type GqlCheckSuiteNode = {
+        app?: { slug?: string | null } | null;
+        checkRuns?: {
+          pageInfo?: { hasNextPage?: boolean };
+          nodes?: ({ externalId?: string | null } | null)[] | null;
+        } | null;
+      };
+      type GqlPrNode = {
+        commits?: {
+          nodes?: ({
+            commit?: {
+              oid?: string;
+              checkSuites?: {
+                pageInfo?: { hasNextPage?: boolean };
+                nodes?: (GqlCheckSuiteNode | null)[] | null;
+              } | null;
+            } | null;
+          } | null)[] | null;
+        } | null;
+      };
+
+      for (let i = 0; i < nonDraft.length; i += MISSING_GATE_GQL_CHUNK) {
+        const chunk = nonDraft.slice(i, i + MISSING_GATE_GQL_CHUNK);
+        const fields = chunk
+          .map(
+            (p) =>
+              `p${p.number}: pullRequest(number: ${p.number}) { commits(last: 1) { nodes { commit { oid checkSuites(first: 20) { pageInfo { hasNextPage } nodes { app { slug } checkRuns(first: 20, filterBy: { checkName: $gate }) { pageInfo { hasNextPage } nodes { externalId } } } } } } } }`,
+          )
+          .join("\n    ");
+        const query = `query($owner: String!, $name: String!, $gate: String!) {\n  repository(owner: $owner, name: $name) {\n    ${fields}\n  }\n}`;
+        const gqlRes = yield* Effect.tryPromise(() =>
+          gh.graphql<{ repository?: Record<string, GqlPrNode | null> | null }>(query, {
+            owner,
+            name,
+            gate: MISSING_GATE_CHECK_NAME,
+          }),
+        ).pipe(Effect.option);
+        if (Option.isNone(gqlRes)) continue;
+        const repoNode = gqlRes.value?.repository;
+        if (!repoNode || typeof repoNode !== "object") continue;
+        for (const p of chunk) {
+          const prNode = repoNode[`p${p.number}`];
+          const commit = prNode?.commits?.nodes?.[0]?.commit;
+          if (!commit || typeof commit.oid !== "string" || commit.oid.toLowerCase() !== p.head_sha.toLowerCase()) continue;
+          const suites = commit.checkSuites;
+          if (!suites || suites.pageInfo?.hasNextPage) continue;
+          let count = 0;
+          let complete = true;
+          for (const s of suites.nodes ?? []) {
+            if (!s?.checkRuns || s.checkRuns.pageInfo?.hasNextPage) {
+              complete = false;
+              break;
+            }
+            if (s.app?.slug && s.app.slug !== MISSING_GATE_APP_SLUG) continue;
+            for (const run of s.checkRuns.nodes ?? []) {
+              if (!run) continue;
+              if (run.externalId && run.externalId !== `pr:${p.number}`) continue;
+              count++;
+            }
+          }
+          if (complete) counts.set(p.number, count);
+        }
+      }
+
+      // Per-PR REST check-runs fallback for any non-draft PR not resolved cleanly via GraphQL.
+      for (const p of nonDraft) {
+        if (counts.has(p.number)) continue;
+        type RestCheckRuns = {
+          total_count?: unknown;
+          check_runs?: ({ app?: { slug?: unknown } | null; external_id?: unknown } | null)[];
+        };
+        const cr = yield* Effect.tryPromise(() =>
+          gh.request<RestCheckRuns>("GET", `/repos/${this.config.contentRepo}/commits/${p.head_sha}/check-runs`, {
+            query: { check_name: MISSING_GATE_CHECK_NAME, per_page: 100 },
+          }),
+        );
+        const runs = Array.isArray(cr.data?.check_runs) ? cr.data.check_runs : [];
+        let count = 0;
+        for (const run of runs) {
+          if (!run) continue;
+          const slug = typeof run.app?.slug === "string" ? run.app.slug : undefined;
+          if (slug && slug !== MISSING_GATE_APP_SLUG) continue;
+          const ext = typeof run.external_id === "string" ? run.external_id : undefined;
+          if (ext && ext !== `pr:${p.number}`) continue;
+          count++;
+        }
+        counts.set(p.number, count);
+      }
+
+      const pulls: MissingGatePullRow[] = parsed.map((p) => ({
+        ...p,
+        gate_run_count: p.draft === true ? 0 : (counts.get(p.number) ?? 0),
+      }));
+      return { pulls, has_more } satisfies MissingGatePullsResult;
     });
   }
 

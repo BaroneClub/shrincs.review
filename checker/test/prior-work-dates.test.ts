@@ -51,7 +51,14 @@ describe("prior-work.citation-required dates (#40580)", () => {
 
     const prior = graveyard("GRV-047700", "2026-12-16", "LSE-077200", []);
     const mixed = emptyRepo({ graveyard: [incoming, prior, merged] });
+    // Whole-tree snapshot validation (`new Set()`, used by `bun run validate` on `main` and `merge-train`; #264029)
+    // emits a non-blocking flag so cross-midnight backlog merges never retroactively close already-gated PRs...
     expect(checkPriorWorkCitations(mixed, undefined, new Set()).find((i) => i.path === merged.path)).toMatchObject({
+      level: "flag",
+      message: expect.stringContaining("GRV-047700"),
+    });
+    // ...while submission-mode validation (`undefined` or `new Set([merged.path])`) continues to block with `error`.
+    expect(checkPriorWorkCitations(mixed, undefined, new Set([merged.path])).find((i) => i.path === merged.path)).toMatchObject({
       level: "error",
       message: expect.stringContaining("GRV-047700"),
     });
@@ -91,5 +98,29 @@ describe("prior-work.citation-required dates (#40580)", () => {
       level: "error",
       message: expect.stringContaining("FND-000900"),
     });
+  });
+
+  it("does not block whole-tree merge-train revalidation when an earlier lease dated yesterday merges across UTC midnight (#264029)", () => {
+    const fndOvernight = bundle(findingData("FND-357522", {
+      created: "2026-12-30",
+      updated: "2026-12-30",
+      targets: ["SPC-state"],
+      lease: "LSE-409065",
+      links: [{ type: "about", target: "SPC-state" }],
+    }));
+    const grvAfterMidnight = graveyard("GRV-218377", "2026-12-31", "LSE-411693", [
+      { type: "about", target: "SPC-state" },
+      { type: "cites", target: "GRV-072147" }, // cites prior work on another target
+    ]);
+    const repo = emptyRepo({ findings: [fndOvernight], graveyard: [grvAfterMidnight] });
+
+    // Whole-tree snapshot validation (`new Set()`, used by merge-train and main CI) emits only a non-blocking flag.
+    expect(checkPriorWorkCitations(repo, undefined, new Set()).filter((i) => i.path === grvAfterMidnight.path)).toMatchObject([
+      { path: grvAfterMidnight.path, level: "flag", rule: "prior-work.citation-required" },
+    ]);
+    // New submission after FND-357522 is already on main still blocks at draft/PR-creation gate with `error`.
+    expect(checkPriorWorkCitations(repo, undefined, new Set([grvAfterMidnight.path])).filter((i) => i.path === grvAfterMidnight.path)).toMatchObject([
+      { path: grvAfterMidnight.path, level: "error", rule: "prior-work.citation-required" },
+    ]);
   });
 });

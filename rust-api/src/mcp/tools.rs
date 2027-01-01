@@ -1870,11 +1870,13 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
             if in_repo_tasks {
                 continue;
             }
-            if let Some((depth, max_depth, min, max)) = ctx.db.get::<(i64, Option<i64>, Option<i64>, Option<i64>)>(
-                "SELECT follow_up_depth, max_follow_up_depth, follow_up_min, follow_up_max FROM tasks WHERE id = ?",
+            if let Some((synthetic, campaign, depth, max_depth, min, raw_max)) = ctx.db.get::<(i64, Option<String>, i64, Option<i64>, Option<i64>, Option<i64>)>(
+                "SELECT synthetic, campaign, follow_up_depth, max_follow_up_depth, follow_up_min, follow_up_max FROM tasks WHERE id = ?",
                 [tid.as_str()],
             )? {
-                let allowed_max = crate::leases::terminal_task_follow_up_max(depth, max_depth, max)
+                let ignore_zero_max = synthetic == 0 && crate::leases::campaign_ignores_zero_follow_up_max(ctx, campaign.as_deref());
+                let max = if ignore_zero_max && raw_max == Some(0) { None } else { raw_max };
+                let allowed_max = crate::leases::terminal_task_follow_up_max(depth, max_depth, max, ignore_zero_max)
                     .or(max)
                     .map(|n| n as f64);
                 let required_min = min.map(|n| n as f64);
