@@ -224,6 +224,42 @@ variable "verify_merge_group_ci" {
   default     = false
 }
 
+variable "hygiene_base_snapshot_mode" {
+  description = "Prebuilt base snapshots in hygiene (infra/lambdas/hygiene/base-snapshots.ts): off (default), shadow (sampled restores compared with the stored digest, then dropped; the gate still builds) or enforce (restore instead of building the base)."
+  type        = string
+  default     = "off"
+  validation {
+    condition     = contains(["off", "shadow", "enforce"], var.hygiene_base_snapshot_mode)
+    error_message = "hygiene_base_snapshot_mode must be off, shadow or enforce."
+  }
+}
+
+variable "hygiene_base_snapshot_write" {
+  description = "Whether hygiene stores a snapshot of a base it built in full, after the run's gate result is posted. Off by default."
+  type        = bool
+  default     = false
+}
+
+variable "hygiene_base_snapshot_shadow_sample" {
+  description = "Share of cold or reloading hygiene runs that restore a snapshot in shadow mode (0-1). Null keeps the Lambda's default (0.1)."
+  type        = number
+  default     = null
+  validation {
+    condition     = var.hygiene_base_snapshot_shadow_sample == null || (var.hygiene_base_snapshot_shadow_sample >= 0 && var.hygiene_base_snapshot_shadow_sample <= 1)
+    error_message = "hygiene_base_snapshot_shadow_sample must be between 0 and 1."
+  }
+}
+
+variable "hygiene_base_snapshot_write_max_rss_mb" {
+  description = "Hygiene starts a base snapshot write only below this RSS in MB. Null keeps the Lambda's default (5500, which may skip every write on Linux); at most 8000."
+  type        = number
+  default     = null
+  validation {
+    condition     = var.hygiene_base_snapshot_write_max_rss_mb == null || (var.hygiene_base_snapshot_write_max_rss_mb >= 0 && var.hygiene_base_snapshot_write_max_rss_mb <= 8000 && floor(var.hygiene_base_snapshot_write_max_rss_mb) == var.hygiene_base_snapshot_write_max_rss_mb)
+    error_message = "hygiene_base_snapshot_write_max_rss_mb must be a whole number from 0 to 8000."
+  }
+}
+
 variable "require_ci_merge_group" {
   description = "ADR 0027: production requires ci-merge-group on Ruleset M. False is rejected during the ADR 0036 canary."
   type        = bool

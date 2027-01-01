@@ -202,6 +202,13 @@ module "github_app_broker" {
   train_events_queue_arn        = one(module.merge_train[*].events_queue_arn)
   train_events_queue_url        = one(module.merge_train[*].events_queue_url)
   site_deployer_function_name   = "${var.name_prefix}-site-deployer" # deterministic name of module.web_host's deployer
+
+  # Prebuilt base snapshots for hygiene (PR #265125). All off/null by default: the function's configuration is unchanged.
+  hygiene_base_snapshot_mode             = var.hygiene_base_snapshot_mode
+  hygiene_base_snapshot_write            = var.hygiene_base_snapshot_write
+  hygiene_base_snapshot_shadow_sample    = var.hygiene_base_snapshot_shadow_sample
+  hygiene_base_snapshot_write_max_rss_mb = var.hygiene_base_snapshot_write_max_rss_mb
+
   callers = {
     dispatcher   = one(module.runner_fleet[*].dispatcher_role_arn)
     collector    = one(module.runner_fleet[*].collector_role_arn)
