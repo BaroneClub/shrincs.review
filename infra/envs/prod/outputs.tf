@@ -166,3 +166,12 @@ output "mirror_bridge_broker_translator_function_name" {
 output "mirror_bridge_broker_sync_function_name" {
   value = one(module.mirror_bridge[*].broker_sync_function_name)
 }
+
+output "alerts_triage_queue_url" {
+  description = "SQS queue URL subscribed to shrincs-review-alerts SNS for the dedicated triage box (null when disabled)."
+  value       = module.observability.alerts_triage_queue_url
+}
+
+output "alerts_triage_queue_arn" {
+  value = module.observability.alerts_triage_queue_arn
+}

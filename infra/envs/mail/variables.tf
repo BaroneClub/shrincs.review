@@ -97,3 +97,9 @@ variable "alarm_topic_arn" {
   type        = string
   default     = ""
 }
+
+variable "enable_inbound_triage_queue" {
+  description = "Subscribe an encrypted SQS queue (+ DLQ) to shrincs-review-mail-inbound SNS alongside mail-forwarder for pull-only triage on the dedicated triage box."
+  type        = bool
+  default     = true
+}

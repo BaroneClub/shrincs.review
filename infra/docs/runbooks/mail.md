@@ -101,6 +101,7 @@ Created:
 - `aws_cloudwatch_log_group.forwarder`;
 - `aws_lambda_function.forwarder` and `aws_lambda_permission.sns`;
 - `aws_sns_topic_subscription.forwarder`;
+- `aws_sqs_queue.inbound_triage`, `aws_sqs_queue.inbound_triage_dlq`, their TLS-only queue policies, and `aws_sns_topic_subscription.inbound_triage` (when `enable_inbound_triage_queue = true`, default);
 - `aws_cloudwatch_metric_alarm.forwarder_errors[0]`, only with `alarm_topic_arn` set.
 
 **Stop if any resource shows replace (`-/+`) or destroy.** Also stop if the plan shows an `aws_route53_record`, or

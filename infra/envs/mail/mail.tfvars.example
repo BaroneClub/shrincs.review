@@ -10,3 +10,6 @@ mail_kms_key_arn      = "" # the S3 action's KmsKeyArn, if set
 
 # Optional: alarm on forwarder errors through the envs/prod alerts topic.
 alarm_topic_arn = "" # arn:aws:sns:us-east-1:097610387654:shrincs-review-alerts
+
+# Optional: subscribe an SQS queue (+ DLQ) to shrincs-review-mail-inbound for the dedicated triage box (default true).
+enable_inbound_triage_queue = true

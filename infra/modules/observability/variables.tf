@@ -175,3 +175,9 @@ variable "ebs_queue_length_threshold" {
   type        = number
   default     = 5
 }
+
+variable "enable_alerts_triage_queue" {
+  description = "Subscribe an encrypted SQS queue (+ DLQ) to the alerts SNS topic for pull-only consumption by the dedicated triage agent box."
+  type        = bool
+  default     = true
+}

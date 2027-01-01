@@ -288,6 +288,87 @@ resource "aws_sns_topic_subscription" "forwarder" {
   depends_on = [aws_lambda_permission.sns]
 }
 
+# ---------------------------------------------------------------- inbound-mail triage SQS fan-out
+# Subscribed NEXT TO mail-forwarder so the dedicated triage box can long-poll SES Received notifications
+# (Cost Anomaly, DMARC/CAA, external mail) without touching the operator-managed SES receipt rule or
+# interrupting email forwarding.
+
+resource "aws_sqs_queue" "inbound_triage_dlq" {
+  count                     = var.enable_inbound_triage_queue ? 1 : 0
+  name                      = "${var.name_prefix}-mail-inbound-triage-dlq"
+  message_retention_seconds = 1209600 # 14 days
+  sqs_managed_sse_enabled   = true
+}
+
+resource "aws_sqs_queue" "inbound_triage" {
+  count                      = var.enable_inbound_triage_queue ? 1 : 0
+  name                       = "${var.name_prefix}-mail-inbound-triage"
+  visibility_timeout_seconds = 1800   # 30 min: covers agent triage runtime
+  message_retention_seconds  = 345600 # 4 days
+  receive_wait_time_seconds  = 20     # long polling
+  sqs_managed_sse_enabled    = true
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.inbound_triage_dlq[0].arn
+    maxReceiveCount     = 3
+  })
+}
+
+resource "aws_sqs_queue_policy" "inbound_triage" {
+  count     = var.enable_inbound_triage_queue ? 1 : 0
+  queue_url = aws_sqs_queue.inbound_triage[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AllowInboundSnsPublish"
+        Effect    = "Allow"
+        Principal = { Service = "sns.amazonaws.com" }
+        Action    = "sqs:SendMessage"
+        Resource  = aws_sqs_queue.inbound_triage[0].arn
+        Condition = {
+          ArnEquals    = { "aws:SourceArn" = aws_sns_topic.inbound.arn }
+          StringEquals = { "aws:SourceAccount" = var.account_id }
+        }
+      },
+      {
+        Sid       = "TlsOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "sqs:*"
+        Resource  = aws_sqs_queue.inbound_triage[0].arn
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      }
+    ]
+  })
+}
+
+resource "aws_sqs_queue_policy" "inbound_triage_dlq" {
+  count     = var.enable_inbound_triage_queue ? 1 : 0
+  queue_url = aws_sqs_queue.inbound_triage_dlq[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "TlsOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "sqs:*"
+        Resource  = aws_sqs_queue.inbound_triage_dlq[0].arn
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      }
+    ]
+  })
+}
+
+resource "aws_sns_topic_subscription" "inbound_triage" {
+  count                = var.enable_inbound_triage_queue ? 1 : 0
+  topic_arn            = aws_sns_topic.inbound.arn
+  protocol             = "sqs"
+  endpoint             = aws_sqs_queue.inbound_triage[0].arn
+  raw_message_delivery = false
+  depends_on           = [aws_sqs_queue_policy.inbound_triage]
+}
+
 # Sustained errors only (6 of the last 12 five-minute periods). Its email goes through this forwarder, so at 1 of 1
 # every burst of SES throttling flapped it and queued more mail behind the same quota (15 alarms, 2026-12-13..15).
 resource "aws_cloudwatch_metric_alarm" "forwarder_errors" {

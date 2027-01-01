@@ -324,6 +324,12 @@ variable "secondary_alert_email" {
   default     = null
 }
 
+variable "enable_alerts_triage_queue" {
+  description = "Subscribe an encrypted SQS queue (+ DLQ) to shrincs-review-alerts SNS for pull-only consumption by the dedicated triage box."
+  type        = bool
+  default     = true
+}
+
 variable "caa_iodef_email" {
   description = "CAA iodef address. null = alert_email."
   type        = string

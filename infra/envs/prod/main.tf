@@ -364,13 +364,14 @@ module "observability" {
     flatten(module.orchestrator[*].dlq_names),
     flatten(module.mirror_bridge[*].dlq_names),
   )
-  health_check_ids          = module.dns.health_check_ids
-  artifacts_distribution_id = module.web_host.artifacts_distribution_id
-  site_distribution_id      = module.web_host.distribution_id
-  api_instance_id           = module.web_host.instance_id
-  api_volume_id             = module.web_host.root_volume_id
-  llm_monthly_cap_usd       = var.llm_monthly_cap_usd
-  backups_bucket_name       = local.buckets.backups
+  health_check_ids           = module.dns.health_check_ids
+  artifacts_distribution_id  = module.web_host.artifacts_distribution_id
+  site_distribution_id       = module.web_host.distribution_id
+  api_instance_id            = module.web_host.instance_id
+  api_volume_id              = module.web_host.root_volume_id
+  llm_monthly_cap_usd        = var.llm_monthly_cap_usd
+  backups_bucket_name        = local.buckets.backups
+  enable_alerts_triage_queue = var.enable_alerts_triage_queue
 }
 
 module "github" {

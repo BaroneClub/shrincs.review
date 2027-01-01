@@ -148,12 +148,13 @@ describe("mail root: imports, least privilege, own state (ADRs 5082, 5083)", () 
     expect(block(m, "aws_lambda_function", "forwarder")).toMatch(/reserved_concurrent_executions\s*=\s*5\b/);
     expect(variableDefault("envs/mail/variables.tf", "forward_from")).toBe('"forwarder@shrincs.review"');
   });
-  it("forward_to has no default, and the forwarder subscribes next to (not instead of) the existing subscription", () => {
+  it("forward_to has no default, and forwarder + inbound_triage subscribe next to (not instead of) the existing subscription", () => {
     const fwdTo = /variable\s+"forward_to"\s*\{([\s\S]*?)\n\}/.exec(code("envs/mail/variables.tf"))?.[1] ?? "";
     expect(fwdTo).toMatch(/type\s*=\s*string/);
     expect(fwdTo).not.toMatch(/default\s*=/);
     expect(block(m, "aws_sns_topic_subscription", "forwarder")).toMatch(/protocol\s*=\s*"lambda"/);
-    expect(all("aws_sns_topic_subscription").filter((s) => s.path === m)).toHaveLength(1);
+    expect(block(m, "aws_sns_topic_subscription", "inbound_triage")).toMatch(/protocol\s*=\s*"sqs"/);
+    expect(all("aws_sns_topic_subscription").filter((s) => s.path === m).map((s) => s.name).sort()).toEqual(["forwarder", "inbound_triage"]);
     expect(block(m, "aws_lambda_permission", "sns")).toMatch(/source_arn\s*=\s*aws_sns_topic\.inbound\.arn/);
   });
 });

@@ -1,6 +1,6 @@
 # modules/observability
 
-Monitoring, all of it alerting to one SNS topic with an owner-confirmed email subscription. GuardDuty and IAM Access Analyzer are phase-0 controls in `infra/bootstrap` (owner decision). Runner and orchestrator alarms exist only when those modules are enabled.
+Monitoring, all of it alerting to one SNS topic with an owner-confirmed email subscription (and an optional pull-only SQS triage queue `alerts-triage` + DLQ in `triage-queue.tf`). GuardDuty and IAM Access Analyzer are phase-0 controls in `infra/bootstrap` (owner decision). Runner and orchestrator alarms exist only when those modules are enabled.
 - **Lambda and SQS alarms.**
   - Errors on every function, and throttles. These alarm only on a sustained failure: at least 6 of the last 12 five-minute periods (`local.sustained_*`). At 1 of 1 they flapped up to 100 times in 48 hours and each flap was an email (2026-12-13..15); a function that keeps failing still alarms within 30 minutes.
   - Low-frequency scheduled functions (`-sweeper`, `-reconciler`, `-mirror-sync`, and their broker counterparts) cannot fill 6 of 12 five-minute buckets; they use a one-hour period, two evaluation periods and one datapoint-to-alarm (`period = 3600`, `evaluation_periods = 2`, `datapoints_to_alarm = 1`), so one failed invocation trips the alarm.
