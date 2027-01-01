@@ -1,0 +1,119 @@
+=== pin blob checks
+p521/src/eckey_impl.h pin=ffa2d7c46d333bc5c2ac4d9864092369fae28f3c blob=ffa2d7c46d333bc5c2ac4d9864092369fae28f3c MATCH
+p521/src/p521_impl.h pin=96863a2cd061c76388cd4fe181b1edc6cbefa648 blob=96863a2cd061c76388cd4fe181b1edc6cbefa648 MATCH
+p521/src/field_impl.h pin=9f6f1c1bad342f4ead756bc1c4dcf19c797b9d46 blob=9f6f1c1bad342f4ead756bc1c4dcf19c797b9d46 MATCH
+p521/src/field_9x58_impl.h pin=9add48b40288726187fb58d64249f0a3587b246b blob=9add48b40288726187fb58d64249f0a3587b246b MATCH
+p521/src/field_21x25_impl.h pin=0ba766e7357c1d18aebd5e841677ca7de5f9924e blob=0ba766e7357c1d18aebd5e841677ca7de5f9924e MATCH
+p521/src/test_verify.c pin=1fb434483a53abc660fb0ad4d2fd02f4a6713806 blob=1fb434483a53abc660fb0ad4d2fd02f4a6713806 MATCH
+p521/src/tests.c pin=d6e5dcc2728174aebed50d5a26c335980b8f4d4a blob=d6e5dcc2728174aebed50d5a26c335980b8f4d4a MATCH
+p521/src/tests_exhaustive.c pin=a4103913247912650e4b8c754f15e8a5b29041a9 blob=a4103913247912650e4b8c754f15e8a5b29041a9 MATCH
+p521/src/ctime_tests.c pin=ae2df246c225fc0d39776ca1858ed25c598b32b4 blob=ae2df246c225fc0d39776ca1858ed25c598b32b4 MATCH
+p521/fuzz/fuzz_p521.c pin=6c75db8d26b8f794849b686633cebd1f22950f40 blob=6c75db8d26b8f794849b686633cebd1f22950f40 MATCH
+p521/tools/reference.py pin=4dd44db5c391bfacae057644829274447fe477a5 blob=4dd44db5c391bfacae057644829274447fe477a5 MATCH
+p521/src/testdata/roasbeef_vectors.h pin=bee12590f11a62b276cabf98b4e6bbd0adffbe6b blob=bee12590f11a62b276cabf98b4e6bbd0adffbe6b MATCH
+p521/README.md pin=7a31248104e815790ffd60f8a6753c8530e94a42 blob=7a31248104e815790ffd60f8a6753c8530e94a42 MATCH
+
+=== constants
+p = 0x1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+b = 0x51953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00 bits 519
+
+=== wycheproof ecdh extracted vectors: 662
+length/prefix: Counter({(133, 4): 650, (67, 3): 6, (67, 2): 6})
+vectors with x>=p or y>=p: [(637, 'invalid', 'y=p', 4, 133), (641, 'invalid', 'y=p', 4, 133), (645, 'invalid', 'y=p', 4, 133), (646, 'invalid', 'x=p', 4, 133), (647, 'invalid', 'x=p', 4, 133), (648, 'invalid', 'x=p', 4, 133), (649, 'invalid', 'x=p', 4, 133)]
+any x=2^521: False
+hybrid prefix count: 0
+
+=== mutation check: replace coordinate limit check with mod-p reduction on boundary vectors
+tcId 637 input x==p: False y==p: True -> reduced point on curve? False original on curve? False
+tcId 641 input x==p: False y==p: True -> reduced point on curve? False original on curve? False
+tcId 645 input x==p: False y==p: True -> reduced point on curve? False original on curve? False
+tcId 646 input x==p: True y==p: False -> reduced point on curve? False original on curve? False
+tcId 647 input x==p: True y==p: False -> reduced point on curve? False original on curve? False
+tcId 648 input x==p: True y==p: False -> reduced point on curve? False original on curve? False
+tcId 649 input x==p: True y==p: True -> reduced point on curve? False original on curve? False
+
+=== pinned test_verify.c malformed/hybrid block lines 853-875
+853:     /* Malformed packed66 / SEC1 / hybrid encodings and undersized buffers */
+854:     outlen = 66;
+855:     CHECK(secp521r1_ec_pubkey_serialize(ctx, ser66, &outlen, &pk, SECP521R1_EC_PACKED) == 1);
+856:     /* Nonzero reserved bits 6..1 in packed66 MUST be rejected! */
+857:     for (i = 1; i <= 6; i++) {
+858:         unsigned char bad66[66];
+859:         memcpy(bad66, ser66, 66);
+860:         bad66[0] |= (unsigned char)(1U << i);
+861:         CHECK(secp521r1_ec_pubkey_parse(ctx, &pk_out, bad66, 66) == 0);
+862:     }
+863:     /* Hybrid SEC1 with wrong parity byte MUST be rejected, correct parity accepted */
+864:     outlen = 133;
+865:     CHECK(secp521r1_ec_pubkey_serialize(ctx, ser133, &outlen, &pk, SECP521R1_EC_UNCOMPRESSED) == 1);
+866:     {
+867:         int y_odd = ser133[132] & 1;
+868:         ser133[0] = (unsigned char)(y_odd ? 0x07 : 0x06);
+869:         CHECK(secp521r1_ec_pubkey_parse(ctx, &pk_out, ser133, 133) == 1);
+870:         ser133[0] = (unsigned char)(y_odd ? 0x06 : 0x07);
+871:         CHECK(secp521r1_ec_pubkey_parse(ctx, &pk_out, ser133, 133) == 0);
+872:         ser133[0] = 0x05;
+873:         CHECK(secp521r1_ec_pubkey_parse(ctx, &pk_out, ser133, 133) == 0);
+874:         CHECK(secp521r1_ec_pubkey_parse(ctx, &pk_out, ser133, 65) == 0);
+875:         CHECK(secp521r1_ec_pubkey_parse(ctx, &pk_out, ser133, 68) == 0);
+
+=== pinned test_wycheproof_ecdh lines 118-143
+118: static void test_wycheproof_ecdh(const secp521r1_context *ctx) {
+119:     size_t i;
+120:     size_t n = sizeof(p521_wp_ecdh_vecs) / sizeof(p521_wp_ecdh_vecs[0]);
+121:     int n_valid = 0, n_invalid = 0;
+122: 
+123:     for (i = 0; i < n; i++) {
+124:         const p521_wp_ecdh_vec *v = &p521_wp_ecdh_vecs[i];
+125:         secp521r1_pubkey pk;
+126:         unsigned char out66[66];
+127:         int parsed = secp521r1_ec_pubkey_parse(ctx, &pk, &p521_wp_ecdh_pubs[v->pub_off], v->pub_len);
+128:         if (!v->valid) {
+129:             /* Invalid curve / invalid point MUST fail parse or ecdh! */
+130:             if (parsed) {
+131:                 CHECK(secp521r1_ecdh(ctx, out66, &pk, &p521_wp_ecdh_privs[v->priv_off],
+132:                                      ecdh_raw_x66_cb, NULL) == 0);
+133:             }
+134:             n_invalid++;
+135:         } else {
+136:             CHECK(parsed == 1);
+137:             CHECK(secp521r1_ecdh(ctx, out66, &pk, &p521_wp_ecdh_privs[v->priv_off],
+138:                                  ecdh_raw_x66_cb, NULL) == 1);
+139:             CHECK(memcmp(out66, &p521_wp_ecdh_shareds[v->shared_off], 66) == 0);
+140:             n_valid++;
+141:         }
+142:     }
+143:     /* Also verify default SHAKE256 and SHA-512 ECDH symmetry. */
+
+=== pinned tests.c boundary field/group lines 101-125, 515-520
+101:     /* 2. Boundary / overflow checks for set_bytes_limit and set_bytes_mod. */
+102:     memset(buf, 0xff, 66);
+103:     buf[0] = 0x01; /* p = 2^521 - 1 -> MUST be rejected by set_bytes_limit */
+104:     CHECK(p521_fe_set_bytes_limit(&a, buf) == 0);
+105:     p521_fe_set_bytes_mod(&a, buf);
+106:     CHECK(p521_fe_normalizes_to_zero(&a) == 1);
+107:     CHECK(p521_fe_normalizes_to_zero_var(&a) == 1);
+108: 
+109:     buf[65] = 0xfe; /* p - 1 -> MUST be accepted */
+110:     CHECK(p521_fe_set_bytes_limit(&a, buf) == 1);
+111:     p521_fe_add_int(&a, 1);
+112:     CHECK(p521_fe_normalizes_to_zero(&a) == 1);
+113: 
+114:     memset(buf, 0xff, 66); /* 2^528 - 1 = 128*p + 127 == 127 (mod p) */
+115:     CHECK(p521_fe_set_bytes_limit(&a, buf) == 0);
+116:     p521_fe_set_bytes_mod(&a, buf);
+117:     p521_fe_set_int(&b, 127);
+118:     CHECK(p521_fe_equal(&a, &b));
+119: 
+120:     buf[0] = 0x02; memset(buf + 1, 0, 65); /* 2^521 == 1 (mod p) */
+121:     CHECK(p521_fe_set_bytes_limit(&a, buf) == 0);
+122:     p521_fe_set_bytes_mod(&a, buf);
+123:     p521_fe_set_int(&b, 1);
+124:     CHECK(p521_fe_equal(&a, &b));
+125: 
+515:         /* Non-canonical x = p (all 521 bits set) must return 0 cleanly even under -DVERIFY. */
+516:         memset(buf, 0xff, sizeof(buf));
+517:         buf[0] = 0x01;
+518:         buf[66] = 0x00;
+519:         CHECK(p521_ge_from_bytes(&p1, buf) == 0 && p1.infinity == 1);
+520:         CHECK(p521_ge_from_bytes_ext(&p1, buf) == 0 && p1.infinity == 1);
