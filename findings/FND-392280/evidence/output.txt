@@ -1,0 +1,12 @@
+### git hash-object reference.py: f72163cf3874a793a030723451eb064e5e990e71 (pin blob f72163cf3874a793a030723451eb064e5e990e71)
+### python3 -I evidence/mv.py <repo>/bip-schnorr-secp521r1  (Python 3.13.18, commit 4e6529a7e412)
+B xsha256 bytes vs memoryview('I') same bytes equal? False
+B2 len(mv) = 66 nbytes = 132
+B2 seckey_to_int(132-byte buffer) = 12345 (expected ValueError)
+B2 pubkey_gen(132-byte buffer) == pubkey_gen(canonical)? True
+B2 sign with 132-byte buffer ok, verifies under canonical pk: True
+B2 verify(msg, 132-byte pubkey buffer, sig) = True (expected ValueError: 66-byte array)
+B2 verify(msg, pk, 262-byte sig buffer) raised AssertionError (expected ValueError: 131-byte array)
+contrast: same 132 bytes as bytes -> The secret key must be a 66-byte array.
+contrast: 132-byte pubkey as bytes -> The public key must be a 66-byte array.
+exit=0
