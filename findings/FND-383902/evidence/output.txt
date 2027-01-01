@@ -1,0 +1,60 @@
+L95h2-typedkey-in-tapscript: evidence (text find + model; model run in cloud workspace, not on the Mac). Pin PIN-EXT-ext-waystone-pr1-wayscript @411ae09456b249a0410ce0a06d2600cd4137f228
+Question: TASK-168382 (page c0.s6b3692e4)
+
+CLAIM: Wayscript gives every public key a type byte, so no Wayscript key is 32 bytes (33/49/67/81/99/115/147 B). Under BIP342 (leaf 0xc0, P2TR) every such key is an unknown public key type and OP_CHECKSIG/VERIFY/ADD succeed for ANY non-empty signature. A Wayscript leaf script (keys and all) committed as Tapscript in a P2TR output is therefore spendable by anyone who learns the script (e.g. after one script-path spend or from a shared descriptor); only relay policy (DISCOURAGE_UPGRADABLE_PUBKEYTYPE) stands in the way, not a miner. bip-wayscript.md warns only the reverse case (key type byte omitted, L139-142); BIP-Waystone warns only Tapscript->P2MR (L91, L173). Nothing warns Wayscript->Tapscript, while the Design goal L52-54 / L75-77 invites moving constructions between the two. (0xc2 leaf in P2TR: BIP341 L81 future leaf version, succeeds with no execution; that part overlaps FND-363107 and is not claimed here.)
+
+=== bip-wayscript.md @411ae094 (quoted)
+  52 - **Continuity with Tapscript.**
+  53   Script constructions for [BIP342] Tapscript, including those of Miniscript, keep their structure,
+  54   and the cryptographic libraries used for [BIP340] signing and verification can be used as is.[^secp256k1]
+  75 As previously proposed in [CHECKSIGMUX], each public key starts with a key type byte that selects its signature scheme.
+  76 The signature opcodes of Tapscript can thus check every scheme, for *continuity with Tapscript*,
+  77 and later soft forks can define new key types, for *extensibility*.
+ 139 **Omitting the key type byte can let anyone satisfy a signature check.**
+ 140 For example, a standalone BIP340 public key in a script leaf takes 33 bytes, including the `0x01` prefix.
+ 141 Without the prefix, the first byte of the 32-byte key becomes *t*.
+ 142 If *t* is unknown, any non-empty signature passes the check.
+ 361     `0xc2` is the lowest value after `0xc0`, the leaf version of [BIP342] Tapscript, that meets this recommendation
+ 362     and differs from the control byte of a taproot Tapscript spend, which is `0xc0` or `0xc1`.
+
+=== bip-0342.mediawiki @411ae094 (byte-identical to bitcoin/bips master 242abfcf; unchanged vs base c050b5af)
+  91 * If the public key size is zero, the script MUST fail and terminate immediately.
+  92 * If the public key size is 32 bytes, it is considered to be a public key as described in BIP340:
+  93 ** If the signature is not the empty vector, the signature is validated against the public key (see the next subsection). Validation failure in this case immediately terminates script execution with failure.
+  94 * If the public key size is not zero and not 32 bytes, the public key is of an ''unknown public key type''<ref>...</ref> and no actual signature verification is applied. During script execution of signature opcodes they behave exactly as known public key types except that signature validation is considered to be successful.
+
+=== bip-0341.mediawiki @411ae094 L81
+ ... This implies that for the future leaf versions (non-''0xC0'') the execution must succeed.
+
+=== bip-waystone.md (BitcoinWaystone/bips branch 2026-12-bip-waystone @f471883e; pr2 pin, context only)
+  91 When adapting a BIP342 signature check to Wayscript, prefix the public key with the appropriate public key type.
+ 138     Taproot uses 0xc0 for Tapscript, but 0xc0 is undefined for P2MR.
+ 139     For a 0xc0 leaf, nodes verify the Merkle proof without running the script.
+ 140     Anyone who knows the script and its Merkle path can spend the output.
+ 173 Do not reuse a Tapscript in a P2MR output without verifying that it enforces the intended spending conditions under Wayscript.
+
+=== Bitcoin Core master src/script/interpreter.cpp EvalChecksigTapscript L377-394 (consensus: unknown pubkey size -> success; only policy flag rejects)
+ 377     if (pubkey.size() == 0) {
+ 378         return set_error(serror, SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY);
+ 379     } else if (pubkey.size() == 32) {
+ 380         if (success && !checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror)) {
+ 381             return false; // serror is set
+ 382         }
+ 383     } else {
+ 389         if ((flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) != 0) {
+ 390             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE);
+ 391         }
+ 392     }
+ 394     return true;
+
+=== model: python3 -I typed_key_bip342.py
+t=0x01 key  33 B  BIP342 class=unknown  CHECKSIG(sig=b'\x00')-> push 0x01
+t=0x02 key  67 B  BIP342 class=unknown  CHECKSIG(sig=b'\x00')-> push 0x01
+t=0x03 key  99 B  BIP342 class=unknown  CHECKSIG(sig=b'\x00')-> push 0x01
+t=0x40 key  49 B  BIP342 class=unknown  CHECKSIG(sig=b'\x00')-> push 0x01
+t=0x41 key  81 B  BIP342 class=unknown  CHECKSIG(sig=b'\x00')-> push 0x01
+t=0x42 key 115 B  BIP342 class=unknown  CHECKSIG(sig=b'\x00')-> push 0x01
+t=0x43 key 147 B  BIP342 class=unknown  CHECKSIG(sig=b'\x00')-> push 0x01
+control: 32-B x-only key, junk sig -> FAIL
+
+Assessment: text find (missing misuse warning). Weak-to-low: BIP342 documents unknown key types, so a reviewer may call it caller error; nearest records FND-363107 (CHECKSIGMUX 0xc2 on P2TR), FND-359094 (0xc0 leaf in P2MR), FND-361915; none names typed Wayscript keys inside a BIP342 0xc0 leaf.
