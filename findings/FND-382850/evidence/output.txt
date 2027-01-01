@@ -1,0 +1,111 @@
+===== run_output.txt =====
+$ python3 -P reference.py   (Python 3.13.18, run inside the pinned directory)
+    with open(os.path.join(sys.path[0], filename), newline='') as csvfile:
+         ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/usr/local/lib/python313.zip/test-vectors.csv'
+exit code: 1
+
+$ PYTHONSAFEPATH=1 python3 reference.py
+         ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/usr/local/lib/python313.zip/test-vectors.csv'
+exit code: 1
+
+$ python3 -I reference.py
+         ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/usr/local/lib/python313.zip/test-vectors.csv'
+exit code: 1
+
+$ python3 -P test-vectors.py
+    from reference import *
+ModuleNotFoundError: No module named 'reference'
+exit code: 1
+
+$ python3 -P -c "import sys; print(repr(sys.path[0]))"
+'/usr/local/lib/python313.zip'
+
+$ cd .. && python3 refcopy/reference.py | tail -1   (normal run from another directory, for contrast)
+All point test vectors passed.
+exit code: 0
+
+# a wrong file is read when sys.path[0] is another directory that has a file of that name:
+$ PYTHONSAFEPATH=1 PYTHONPATH=/tmp/m3other python3 reference.py | grep -c "test vector"   (directory holds only the first 2 signature vectors)
+exit code: 0
+3
+All point test vectors passed.
+
+===== quoted places (file and lines) =====
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1/reference.py  (L1-L10)
+    1  """Reference implementation of the Schnorr signature scheme for
+    2  secp521r1 that is specified in bip-schnorr-secp521r1.md.
+    3  
+    4  WARNING: This implementation is for demonstration purposes only and _not_ to
+    5  be used in production environments. The code is vulnerable to timing attacks,
+    6  for example.
+    7  
+    8  Run this file to check the test vectors in test-vectors.csv and
+    9  point-test-vectors.csv.
+   10  """
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1/reference.py  (L304-L324)
+  304  #
+  305  # The following code is only used to verify the test vectors.
+  306  #
+  307  import csv
+  308  import os
+  309  import sys
+  310  
+  311  def fails(f) -> bool:
+  312      """Returns whether f() raises a ValueError, i.e., rejects its input."""
+  313      try:
+  314          f()
+  315      except ValueError:
+  316          return True
+  317      return False
+  318  
+  319  def test_vectors(name, filename, pubkey_gen, sign, verify) -> bool:
+  320      all_passed = True
+  321      with open(os.path.join(sys.path[0], filename), newline='') as csvfile:
+  322          reader = csv.reader(csvfile)
+  323          reader.__next__()
+  324          for row in reader:
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1/reference.py  (L382-L390)
+  382  def test_point_vectors(filename) -> bool:
+  383      all_passed = True
+  384      with open(os.path.join(sys.path[0], filename), newline='') as csvfile:
+  385          reader = csv.reader(csvfile)
+  386          reader.__next__()
+  387          for row in reader:
+  388              (index, point_hex, x_hex, y_hex, comment) = row
+  389              point_bytes = bytes.fromhex(point_hex)
+  390              P = point_from_bytes(point_bytes)
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1/reference.py  (L411-L414)
+  411  if __name__ == '__main__':
+  412      all_passed = test_vectors('Schnorr', 'test-vectors.csv', schnorr_pubkey_gen, schnorr_sign, schnorr_verify)
+  413      points_passed = test_point_vectors('point-test-vectors.csv')
+  414      sys.exit(0 if all_passed and points_passed else 1)
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1/test-vectors.py  (L1-L12)
+    1  """Generate the test vectors for the Schnorr signature scheme for secp521r1
+    2  specified in bip-schnorr-secp521r1.md.
+    3  
+    4  Usage: python3 test-vectors.py > test-vectors.csv
+    5         python3 test-vectors.py points > point-test-vectors.csv
+    6  """
+    7  
+    8  from collections import namedtuple
+    9  import csv
+   10  import hashlib
+   11  import sys
+   12  from reference import *
+
+== git show 4e6529a7e412a38498730c7822c78ea8332fe367:bip-schnorr-secp521r1.md  (L318-L324)
+  318  ## Test Vectors and Reference Code
+  319  
+  320  For development and testing purposes, we provide a [collection of test vectors in CSV format](bip-schnorr-secp521r1/test-vectors.csv),
+  321  a naive, highly inefficient, and non-constant time [pure Python 3 reference implementation of the signing and verification algorithms](bip-schnorr-secp521r1/reference.py),
+  322  and the [script used to generate the test vectors](bip-schnorr-secp521r1/test-vectors.py).
+  323  Running the reference implementation checks the test vectors.
+  324  It is for demonstration purposes only and must not be used in production environments.
+
