@@ -1,0 +1,63 @@
+===== repro.sh: jumps, CMOV and SETcc on the source line =====
+Ubuntu clang version 18.1.3 (1ubuntu1)
+5576d1da62415864b2046e0e208ad63f89d95258
+INT64 i586 O1 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT64 i586 O2 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT64 i586 O3 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT64 i586 Os set_b66_seckey: sete | ec_seckey_tweak_add_helper: sete | ec_seckey_tweak_mul: jne,je | adaptor_extract: sete
+INT64 i586 Oz set_b66_seckey: jne | ec_seckey_tweak_add_helper: jne | ec_seckey_tweak_mul: je | adaptor_extract: je
+INT64 pentium-mmx O1 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT64 pentium-mmx O2 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT64 pentium-mmx O3 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT64 pentium-mmx Os set_b66_seckey: sete | ec_seckey_tweak_add_helper: sete | ec_seckey_tweak_mul: jne,je | adaptor_extract: sete
+INT64 pentium-mmx Oz set_b66_seckey: jne | ec_seckey_tweak_add_helper: jne | ec_seckey_tweak_mul: je | adaptor_extract: je
+INT64 i686 O1 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT64 i686 O2 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT64 i686 O3 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT64 i686 Os set_b66_seckey: sete | ec_seckey_tweak_add_helper: sete | ec_seckey_tweak_mul: cmovel,cmovnel | adaptor_extract: sete
+INT64 i686 Oz set_b66_seckey: cmovnel | ec_seckey_tweak_add_helper: cmovnel | ec_seckey_tweak_mul: cmovnel | adaptor_extract: cmovel
+INT128_STRUCT i586 O1 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT128_STRUCT i586 O2 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT128_STRUCT i586 O3 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT128_STRUCT i586 Os set_b66_seckey: sete | ec_seckey_tweak_add_helper: sete | ec_seckey_tweak_mul: jne,je | adaptor_extract: sete
+INT128_STRUCT i586 Oz set_b66_seckey: jne | ec_seckey_tweak_add_helper: jne | ec_seckey_tweak_mul: je | adaptor_extract: je
+INT128_STRUCT pentium-mmx O1 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT128_STRUCT pentium-mmx O2 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT128_STRUCT pentium-mmx O3 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT128_STRUCT pentium-mmx Os set_b66_seckey: sete | ec_seckey_tweak_add_helper: sete | ec_seckey_tweak_mul: jne,je | adaptor_extract: sete
+INT128_STRUCT pentium-mmx Oz set_b66_seckey: jne | ec_seckey_tweak_add_helper: jne | ec_seckey_tweak_mul: je | adaptor_extract: je
+INT128_STRUCT i686 O1 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT128_STRUCT i686 O2 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT128_STRUCT i686 O3 set_b66_seckey: sete | ec_seckey_tweak_add_helper: inlined | ec_seckey_tweak_mul: sete | adaptor_extract: sete
+INT128_STRUCT i686 Os set_b66_seckey: sete | ec_seckey_tweak_add_helper: sete | ec_seckey_tweak_mul: cmovel,cmovnel | adaptor_extract: sete
+INT128_STRUCT i686 Oz set_b66_seckey: cmovnel | ec_seckey_tweak_add_helper: cmovnel | ec_seckey_tweak_mul: cmovnel | adaptor_extract: cmovel
+
+===== asm.py =====
+=== clang 18.1.3 -march=i586 -Oz  p521_scalar_set_b66_seckey  (instructions attributed to scalar_impl.h:230 marked *)
+  scalar_impl.h:227  	andl	$0, (%edi)
+  scalar_impl.h:229  	movl	%edi, (%esp)
+  scalar_impl.h:229  	calll	p521_scalar_set_b66
+* scalar_impl.h:230  	movl	(%edi), %ebp
+* scalar_impl.h:230  	movl	%esi, %ecx
+* scalar_impl.h:230  	calll	p521_scalar_is_zero
+  scalar_impl.h:0    	xorl	%edi, %edi
+* scalar_impl.h:230  	cmpl	%edi, %ebp
+* scalar_impl.h:230  	jne	.LBB43_2
+  scalar_impl.h:0    	xorl	$1, %eax
+  scalar_impl.h:0    	movl	%eax, %edi
+  scalar_impl.h:0    .LBB43_2:
+=== clang 18.1.3 -march=i686 -Oz  p521_scalar_set_b66_seckey  (instructions attributed to scalar_impl.h:230 marked *)
+  scalar_impl.h:227  	andl	$0, (%edi)
+  scalar_impl.h:229  	movl	%edi, (%esp)
+  scalar_impl.h:229  	calll	p521_scalar_set_b66
+* scalar_impl.h:230  	movl	(%edi), %ebp
+* scalar_impl.h:230  	movl	%esi, %ecx
+* scalar_impl.h:230  	calll	p521_scalar_is_zero
+* scalar_impl.h:230  	movl	%eax, %edi
+* scalar_impl.h:230  	xorl	$1, %edi
+* scalar_impl.h:230  	xorl	%eax, %eax
+* scalar_impl.h:230  	cmpl	%eax, %ebp
+* scalar_impl.h:230  	cmovnel	%eax, %edi
+  scalar_impl.h:231  	movl	%edi, %eax
+  scalar_impl.h:231  	xorl	$1, %eax
+  scalar_impl.h:231  	movl	%eax, (%esp)
