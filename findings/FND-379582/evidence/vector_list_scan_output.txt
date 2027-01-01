@@ -1,0 +1,13 @@
+line 155: 1. If *pubkey* is empty, fail.
+required items (L306-313): 8
+306 mentions an empty public key: False
+307 mentions an empty public key: False
+308 mentions an empty public key: False
+309 mentions an empty public key: False
+310 mentions an empty public key: False
+311 mentions an empty public key: False
+312 mentions an empty public key: False
+313 mentions an empty public key: False
+cases compared: 514 differences: 2
+ pubkey='' sig='' spec=fail mutant=push-empty
+ pubkey='' sig='01' spec=fail mutant=ok
