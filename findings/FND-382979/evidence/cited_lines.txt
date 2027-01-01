@@ -1,0 +1,117 @@
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-waystone.md  (L84-L100)
+   84  ## Constructing and Spending P2MR Outputs
+   85  
+   86  This section provides guidance on how to construct and spend P2MR outputs.
+   87  It is relevant to wallet software that implements receiving and spending, and does not describe consensus rules.
+   88  
+   89  P2MR outputs are constructed much like [BIP341][] Taproot outputs, except without the last tweaking step.
+   90  The P2MR control block consists of the full leaf version byte followed by the Merkle path.
+   91  When adapting a BIP342 signature check to Wayscript, prefix the public key with the appropriate public key type.
+   92  Without the prefix, Wayscript interprets the first byte of the key as its type, and most types accept any nonempty signature.
+   93  
+   94  When porting a script that reuses a signature, recheck the signature operation budget before funding the output.
+   95  At the same depth, a P2MR control block is 32 bytes shorter than a Taproot control block, and Wayscript omits the extra 50 units granted by [BIP342][].
+   96  
+   97  Conceptually, every P2MR output corresponds to a combination of spending conditions encoded in scripts and organized in a tree.
+   98  Satisfying any of these conditions is sufficient to spend the output.
+   99  Once the spending conditions are split into a tree whose leaves are (leaf_version, script) tuples,
+  100  the output script can be created and spent using the Python3 algorithms below.
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-waystone.md  (L105-L147)
+  105  The following function, `p2mr_output_script`, returns a byte array with the [BIP141][] scriptPubKey for a P2MR output.
+  106  It relies on the `tagged_hash` function from [BIP340][] and the `taproot_tree_helper` function from [BIP341][] copied here unmodified for readability:
+  107  
+  108  ```python
+  109  def tagged_hash(tag: str, msg: bytes) -> bytes:
+  110      tag_hash = hashlib.sha256(tag.encode()).digest()
+  111      return hashlib.sha256(tag_hash + tag_hash + msg).digest()
+  112  ```
+  113  
+  114  ```python
+  115  def taproot_tree_helper(script_tree):
+  116      if isinstance(script_tree, tuple):
+  117          leaf_version, script = script_tree
+  118          h = tagged_hash("TapLeaf", bytes([leaf_version]) + ser_script(script))
+  119          return ([((leaf_version, script), bytes())], h)
+  120      left, left_h = taproot_tree_helper(script_tree[0])
+  121      right, right_h = taproot_tree_helper(script_tree[1])
+  122      ret = [(l, c + right_h) for l, c in left] + [(l, c + left_h) for l, c in right]
+  123      if right_h < left_h:
+  124          left_h, right_h = right_h, left_h
+  125      return (ret, tagged_hash("TapBranch", left_h + right_h))
+  126  ```
+  127  
+  128  ```python
+  129  def p2mr_output_script(script_tree):
+  130      """Given a tree of scripts, compute the output script.
+  131      script_tree is either:
+  132       - a (leaf_version, script) tuple
+  133       - a list of two elements, each with the same structure as script_tree itself
+  134  
+  135      Each leaf_version must have active P2MR rules that the wallet implements.
+  136      Wayscript (0xc2) is the only P2MR leaf version proposed here.
+  137  
+  138      Taproot uses 0xc0 for Tapscript, but 0xc0 is undefined for P2MR.
+  139      For a 0xc0 leaf, nodes verify the Merkle proof without running the script.
+  140      Anyone who knows the script and its Merkle path can spend the output.
+  141      """
+  142      info, h = taproot_tree_helper(script_tree)
+  143      # Consensus limits the Merkle path to 128 sibling hashes (32 bytes each).
+  144      if any(len(path) > 32 * 128 for _, path in info):
+  145          raise ValueError("Merkle path exceeds 128 levels")
+  146      return bytes([0x52, 0x20]) + h
+  147  ```
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-waystone.md  (L166-L174)
+  166  ## Compatibility
+  167  
+  168  By adhering to the segwit transaction structure and versioning, P2MR outputs are compatible with existing transaction processing rules.
+  169  
+  170  Only wallets updated with support for Waystone are able to create output scripts for receiving funds to this new output type.
+  171  Per [BIP350] older wallets should be able to send funds to witness version 2 outputs.
+  172  Bitcoin Core nodes that treat witness version 2 as unknown can relay payments to P2MR outputs but consider spends of those outputs non-standard by default.
+  173  Do not reuse a Tapscript in a P2MR output without verifying that it enforces the intended spending conditions under Wayscript.
+  174  Waystone may support future leaf versions.
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-waystone.md  (L219-L225)
+  219  [^no-key-path]: **Why a new P2MR output type instead of a new leaf version for Taproot?**\
+  220      The security of secp256k1 is in question.
+  221      Any P2TR output can be spent through its key path by someone who can compute the discrete logarithm of its external public key,
+  222      regardless of what leaves in its script tree require, even if its internal public key has no known discrete logarithm.
+  223      A new leaf version for P2TR outputs therefore could not protect funds against
+  224      a break of secp256k1.
+  225      P2MR outputs have no key path, so they can only be spent through one of their leaves and are as secure as their weakest leaf and SHA-256.
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-0341.mediawiki  (L81-L81)
+   81  ** Execute the script, according to the applicable script rules<ref>'''What are the applicable script rules in script path spends?''' [[bip-0342.mediawiki|BIP342]] specifies validity rules that apply for leaf version 0xc0, but future proposals can introduce rules for other leaf versions.</ref>, using the witness stack elements excluding the script ''s'', the control block ''c'', and the annex ''a'' if present, as initial stack. This implies that for the future leaf versions (non-''0xC0'') the execution must succeed.<ref>'''Why we need to success on future leaf version validation''' This is required to enable future leaf versions as soft forks</ref>.
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-0341.mediawiki  (L219-L231)
+  219  def taproot_output_script(internal_pubkey, script_tree):
+  220      """Given a internal public key and a tree of scripts, compute the output script.
+  221      script_tree is either:
+  222       - a (leaf_version, script) tuple (leaf_version is 0xc0 for [[bip-0342.mediawiki|BIP342]] scripts)
+  223       - a list of two elements, each with the same structure as script_tree itself
+  224       - None
+  225      """
+  226      if script_tree is None:
+  227          h = bytes()
+  228      else:
+  229          _, h = taproot_tree_helper(script_tree)
+  230      _, output_pubkey = taproot_tweak_pubkey(internal_pubkey, h)
+  231      return bytes([0x51, 0x20]) + output_pubkey
+
+== git show e656aaba7c9838165a531de302e754f3c4307cac:bip-0342.mediawiki  (L46-L53)
+   46  ==Specification==
+   47  
+   48  The rules below only apply when validating a transaction input for which all of the conditions below are true:
+   49  * The transaction input is a '''segregated witness spend''' (i.e., the scriptPubKey contains a witness program as defined in [[bip-0141.mediawiki|BIP141]]).
+   50  * It is a '''taproot spend''' as defined in [[bip-0341.mediawiki#design|BIP341]] (i.e., the witness version is 1, the witness program is 32 bytes, and it is not P2SH wrapped).
+   51  * It is a '''script path spend''' as defined in [[bip-0341.mediawiki#design|BIP341]] (i.e., after removing the optional annex from the witness stack, two or more stack elements remain).
+   52  * The leaf version is ''0xc0'' (i.e. the first byte of the last witness element after removing the optional annex is ''0xc0'' or ''0xc1''), marking it as a '''tapscript spend'''.
+   53  
+
+== git show 411ae09456b249a0410ce0a06d2600cd4137f228:bip-wayscript.md  (L112-L114)
+  112  ### Scope
+  113  
+  114  These rules apply only to script path spends of P2MR outputs whose leaf version is `0xc2`.[^leaf-version]
+
