@@ -110,6 +110,9 @@ resource "aws_s3_bucket_lifecycle_configuration" "state" {
 resource "aws_s3_bucket" "trail" {
   bucket              = local.trail_bucket_name
   object_lock_enabled = true
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_versioning" "trail" {
@@ -234,6 +237,10 @@ resource "aws_cloudtrail" "management" {
   }
 
   depends_on = [aws_s3_bucket_policy.trail, aws_s3_bucket_object_lock_configuration.trail]
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # ---------------------------------------------------------------- Bedrock model invocation logging, metadata only
@@ -375,4 +382,75 @@ resource "aws_iam_policy" "admin_box_phase1" {
       Resource = "*"
     }]
   })
+}
+
+# ---------------------------------------------------------------- custodial protocol-signing CMK policy (plat-02)
+# Codifies alias/shrincs-protocol-signing so DenyAdminEc2RoleCrypto never drifts to an empty PrincipalArn array []
+# and blocks coding-box EC2 instance profiles from decrypting /shrincs/protocol-signing/* or altering the key policy.
+
+locals {
+  protocol_signing_denied_arns = length(var.denied_protocol_signing_principal_arns) > 0 ? var.denied_protocol_signing_principal_arns : [
+    "arn:aws:iam::${var.account_id}:role/shrincs-review-ec2-*",
+    "arn:aws:iam::${var.account_id}:assumed-role/shrincs-review-ec2-*/*",
+    "arn:aws:iam::${var.account_id}:role/shrincs-deploy-box-*",
+    "arn:aws:iam::${var.account_id}:assumed-role/shrincs-deploy-box-*/*",
+    "arn:aws:iam::${var.account_id}:role/shrincs-clean-build-*",
+    "arn:aws:iam::${var.account_id}:assumed-role/shrincs-clean-build-*/*",
+    "arn:aws:iam::${var.account_id}:role/shrincs-review-api-*",
+    "arn:aws:iam::${var.account_id}:assumed-role/shrincs-review-api-*/*",
+    "arn:aws:iam::${var.account_id}:role/shrincs-review-merge-train*",
+    "arn:aws:iam::${var.account_id}:assumed-role/shrincs-review-merge-train*/*",
+  ]
+}
+
+resource "aws_kms_key" "protocol_signing" {
+  count               = var.manage_protocol_signing_cmk ? 1 : 0
+  description         = "Dedicated CMK for /shrincs/protocol-signing/* SSM SecureString parameters (denies EC2 coding/build roles)"
+  enable_key_rotation = true
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Id      = "shrincs-protocol-signing-cmk-policy"
+    Statement = [
+      {
+        Sid       = "EnableRootAndSSOAdmin"
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::${var.account_id}:root" }
+        Action    = "kms:*"
+        Resource  = "*"
+      },
+      {
+        Sid       = "DenyCodingAndBuildEc2RolesCryptoAndPolicyMutation"
+        Effect    = "Deny"
+        Principal = "*"
+        Action = [
+          "kms:Decrypt",
+          "kms:GenerateDataKey",
+          "kms:GenerateDataKeyWithoutPlaintext",
+          "kms:GenerateDataKeyPair",
+          "kms:GenerateDataKeyPairWithoutPlaintext",
+          "kms:ReEncryptFrom",
+          "kms:ReEncryptTo",
+          "kms:CreateGrant",
+          "kms:PutKeyPolicy",
+          "kms:ScheduleKeyDeletion",
+          "kms:DisableKey",
+        ]
+        Resource = "*"
+        Condition = {
+          ArnLike = {
+            "aws:PrincipalArn" = local.protocol_signing_denied_arns
+          }
+        }
+      }
+    ]
+  })
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "aws_kms_alias" "protocol_signing" {
+  count         = var.manage_protocol_signing_cmk ? 1 : 0
+  name          = "alias/shrincs-protocol-signing"
+  target_key_id = aws_kms_key.protocol_signing[0].key_id
 }

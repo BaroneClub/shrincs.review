@@ -386,6 +386,9 @@ resource "aws_s3_bucket_lifecycle_configuration" "base_archives" {
 resource "aws_s3_bucket" "audit" {
   bucket = "${var.name_prefix}-webhook-audit-${local.account_id}"
   tags   = { "shrincs:role" = "webhook-ingest" }
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_public_access_block" "audit" {

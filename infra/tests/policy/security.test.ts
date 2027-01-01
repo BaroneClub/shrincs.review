@@ -652,3 +652,95 @@ describe("Bedrock model invocation logging stores metadata only (bootstrap)", ()
     expect(tf.find((t) => t.path === "bootstrap/outputs.tf")?.code ?? "").toMatch(/output\s+"bedrock_logs_bucket"/);
   });
 });
+
+describe("post-audit IaC security hardening (2027-01-01)", () => {
+  it("codifies protocol-signing CMK non-empty EC2 deny list and policy-mutation guard", () => {
+    const boot = tf.find((t) => t.path === "bootstrap/main.tf")?.code ?? "";
+    const cmk = resources(boot, "aws_kms_key").find((r) => r.name === "protocol_signing")?.body ?? "";
+    expect(cmk).toContain("DenyCodingAndBuildEc2RolesCryptoAndPolicyMutation");
+    expect(cmk).toContain('"kms:PutKeyPolicy"');
+    expect(cmk).toContain('"kms:ScheduleKeyDeletion"');
+    expect(boot).toContain("role/shrincs-review-ec2-*");
+    expect(boot).toContain("assumed-role/shrincs-review-ec2-*/*");
+    expect(cmk).not.toMatch(/"aws:PrincipalArn"\s*=\s*\[\s*\]/);
+  });
+
+  it("raises CloudFront WAFv2 body inspection limit to KB_64 and protects audit/trail/backups with prevent_destroy", () => {
+    const web = tf.find((t) => t.path === "modules/web-host/main.tf")?.code ?? "";
+    const siteWaf = resources(web, "aws_wafv2_web_acl").find((r) => r.name === "site")?.body ?? "";
+    expect(siteWaf).toMatch(/default_size_inspection_limit\s*=\s*"KB_64"/);
+
+    const backups = resources(web, "aws_s3_bucket").find((r) => r.name === "backups")?.body ?? "";
+    expect(backups).toMatch(/prevent_destroy\s*=\s*true/);
+
+    const broker = tf.find((t) => t.path === "modules/github-app-broker/main.tf")?.code ?? "";
+    const audit = resources(broker, "aws_s3_bucket").find((r) => r.name === "audit")?.body ?? "";
+    expect(audit).toMatch(/prevent_destroy\s*=\s*true/);
+
+    const boot = tf.find((t) => t.path === "bootstrap/main.tf")?.code ?? "";
+    const trail = resources(boot, "aws_s3_bucket").find((r) => r.name === "trail")?.body ?? "";
+    const mgmt = resources(boot, "aws_cloudtrail").find((r) => r.name === "management")?.body ?? "";
+    expect(trail).toMatch(/prevent_destroy\s*=\s*true/);
+    expect(mgmt).toMatch(/prevent_destroy\s*=\s*true/);
+  });
+
+  it("preserves querystrings without double-encoding and collapses leading slashes on CloudFront canonical host redirects", () => {
+    for (const tmpl of ["modules/web-host/viewer-request.js.tftpl", "modules/web-host/node-viewer-request.js.tftpl"]) {
+      const src = read(join(INFRA, tmpl));
+      expect(src, tmpl).toContain("serializeQuerystring(request.querystring)");
+      expect(src, tmpl).toContain('.replace(/^\\/+/, "")');
+      expect(src, tmpl).not.toContain("encodeURIComponent(");
+
+      const rendered = src
+        .replace("${jsonencode(canonical)}", JSON.stringify("shrincs.review"))
+        .replace("${jsonencode(redirect_hosts)}", JSON.stringify(["www.shrincs.review"]));
+      const runEdge = new Function("event", `${rendered}\nreturn handler(event);`) as (event: {
+        request: {
+          uri: string;
+          headers: Record<string, { value: string }>;
+          querystring?: Record<string, { value: string; multiValue?: { value: string }[] }>;
+        };
+      }) => { statusCode?: number; headers?: Record<string, { value: string }>; uri?: string };
+
+      const redirected = runEdge({
+        request: {
+          uri: "//evil.example/path",
+          headers: { host: { value: "www.shrincs.review" } },
+          querystring: {
+            next: { value: "%2Ftasks%2FTASK-1" },
+            tag: { value: "a", multiValue: [{ value: "a" }, { value: "b%20c" }] },
+            flag: { value: "" },
+          },
+        },
+      });
+      expect(redirected, tmpl).toMatchObject({
+        statusCode: 301,
+        headers: { location: { value: "https://shrincs.review/evil.example/path?next=%2Ftasks%2FTASK-1&tag=a&tag=b%20c&flag" } },
+      });
+    }
+
+    const nodeSrc = read(join(INFRA, "modules/web-host/node-viewer-request.js.tftpl"));
+    const nodeRendered = nodeSrc
+      .replace("${jsonencode(canonical)}", JSON.stringify("shrincs.review"))
+      .replace("${jsonencode(redirect_hosts)}", JSON.stringify(["www.shrincs.review"]));
+    const runNode = new Function("event", `${nodeRendered}\nreturn handler(event);`) as (event: {
+      request: {
+        uri: string;
+        headers: Record<string, { value: string }>;
+        querystring?: Record<string, { value: string }>;
+      };
+    }) => { statusCode?: number; headers?: Record<string, { value: string }> };
+    expect(
+      runNode({
+        request: {
+          uri: "/node/TASK-000001",
+          headers: { host: { value: "shrincs.review" } },
+          querystring: { view: { value: "full" } },
+        },
+      }),
+    ).toMatchObject({
+      statusCode: 308,
+      headers: { location: { value: "/node/TASK-000001/?view=full" } },
+    });
+  });
+});

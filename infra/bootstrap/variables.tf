@@ -54,3 +54,15 @@ variable "backups_bucket_arn" {
   type        = string
   default     = null
 }
+
+variable "manage_protocol_signing_cmk" {
+  description = "When true (after importing 18dcf996-1cc2-4651-9855-82f32974bc62), manages the dedicated KMS CMK for /shrincs/protocol-signing/* with an explicit EC2 coding-box role deny and MFA policy-change protection."
+  type        = bool
+  default     = false
+}
+
+variable "denied_protocol_signing_principal_arns" {
+  description = "Principal ARN patterns explicitly denied crypto and policy-mutation rights on alias/shrincs-protocol-signing (never empty when manage_protocol_signing_cmk = true)."
+  type        = list(string)
+  default     = []
+}

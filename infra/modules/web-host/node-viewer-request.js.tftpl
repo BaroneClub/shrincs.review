@@ -5,14 +5,36 @@ var CANONICAL = ${jsonencode(canonical)};
 var REDIRECT_HOSTS = ${jsonencode(redirect_hosts)};
 var NODE_PATH_RE = /^\/node\/[A-Z]{2,5}-[A-Za-z0-9-]+\/?$/;
 
+function serializeQuerystring(qs) {
+  if (!qs) return "";
+  var parts = [];
+  for (var k in qs) {
+    if (!Object.prototype.hasOwnProperty.call(qs, k)) continue;
+    var safeKey = k.replace(/[\r\n]/g, "");
+    var entry = qs[k];
+    if (entry && entry.multiValue && entry.multiValue.length) {
+      for (var i = 0; i < entry.multiValue.length; i++) {
+        var mv = entry.multiValue[i];
+        var mval = mv && typeof mv.value === "string" ? mv.value.replace(/[\r\n]/g, "") : "";
+        parts.push(safeKey + (mval !== "" ? "=" + mval : ""));
+      }
+    } else if (entry) {
+      var val = typeof entry.value === "string" ? entry.value.replace(/[\r\n]/g, "") : "";
+      parts.push(safeKey + (val !== "" ? "=" + val : ""));
+    }
+  }
+  return parts.length ? "?" + parts.join("&") : "";
+}
+
 function handler(event) {
   var request = event.request;
   var host = request.headers.host ? request.headers.host.value.toLowerCase() : "";
   if (REDIRECT_HOSTS.indexOf(host) !== -1) {
+    var safeUri = "/" + (request.uri || "/").replace(/^\/+/, "");
     return {
       statusCode: 301,
       statusDescription: "Moved Permanently",
-      headers: { location: { value: "https://" + CANONICAL + request.uri } },
+      headers: { location: { value: "https://" + CANONICAL + safeUri + serializeQuerystring(request.querystring) } },
     };
   }
   var uri = request.uri;
@@ -32,7 +54,7 @@ function handler(event) {
       statusCode: 308,
       statusDescription: "Permanent Redirect",
       headers: {
-        location: { value: uri + "/" },
+        location: { value: uri + "/" + serializeQuerystring(request.querystring) },
         "cache-control": { value: "public, max-age=300, s-maxage=300" },
       },
     };
