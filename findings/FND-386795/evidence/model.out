@@ -1,0 +1,6 @@
+P2MR framing: 225220 len 35 (0x22 = 34)
+252-byte script framing: fc00 total 253 ; 253-byte: fdfd0000 total 256
+named families: mutant A (one-byte length) gives the same sha_scriptpubkeys as the text: True
+mutant B (no length) differs on the same cases: True
+lengths 0..10000 where mutant A equals the text: 253 ; first length where it differs: 253 ; equal lengths are exactly 0..252: True
+equal lengths above 252 (256 wrap, len & 0xff equal to the CompactSize byte is impossible): []
