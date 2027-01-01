@@ -1,0 +1,78 @@
+# Rebuild of unmodified pinned p521/src/secp521r1.c @5576d1da, LoongArch32 9x58 (-DUSE_FORCE_WIDEMUL_INT128_STRUCT -DECMULT_WINDOW_SIZE=13 --target=loongarch32-unknown-elf)
+Ubuntu clang version 18.1.3 (1ubuntu1)
+clang version 22.1.8
+== c18 -O1
+p521_fe_impl_mul             0 | 
+p521_fe_impl_sqr             0 | 
+p521_modinv64                0 | 
+p521_modinv64_update_de_62   0 | 
+p521_modinv64_var            0 | 
+== c18 -O2
+p521_fe_impl_mul             0 | 
+p521_fe_impl_sqr             0 | 
+p521_modinv64                0 | 
+p521_modinv64_update_de_62   0 | 
+p521_modinv64_var            0 | 
+== c18 -O3
+p521_fe_impl_mul             0 | 
+p521_fe_impl_sqr             0 | 
+p521_modinv64                0 | 
+p521_modinv64_update_de_62   0 | 
+p521_modinv64_var            0 | 
+== c18 -Os
+p521_fe_impl_mul             0 | 
+p521_fe_impl_sqr             0 | 
+p521_modinv64                0 | 
+p521_modinv64_update_de_62   0 | 
+p521_modinv64_var            0 | 
+== c22 -O1
+p521_fe_impl_mul             81 |  int128_struct_impl.h:65=80 int128_struct_impl.h:70=1
+p521_fe_impl_sqr             45 |  int128_struct_impl.h:65=44 int128_struct_impl.h:70=1
+p521_modinv64                6 |  int128_struct_impl.h:126=6
+p521_modinv64_update_de_62   10 |  int128_struct_impl.h:126=10
+p521_modinv64_var            6 |  int128_struct_impl.h:126=6
+== c22 -O2
+p521_fe_impl_mul             81 |  int128_struct_impl.h:65=80 int128_struct_impl.h:70=1
+p521_fe_impl_sqr             45 |  int128_struct_impl.h:65=44 int128_struct_impl.h:70=1
+p521_modinv64                6 |  int128_struct_impl.h:126=6
+p521_modinv64_update_de_62   10 |  int128_struct_impl.h:126=10
+p521_modinv64_var            6 |  int128_struct_impl.h:126=6
+== c22 -O3
+p521_fe_impl_mul             81 |  int128_struct_impl.h:65=80 int128_struct_impl.h:70=1
+p521_fe_impl_sqr             45 |  int128_struct_impl.h:65=44 int128_struct_impl.h:70=1
+p521_modinv64                6 |  int128_struct_impl.h:126=6
+p521_modinv64_update_de_62   10 |  int128_struct_impl.h:126=10
+p521_modinv64_var            6 |  int128_struct_impl.h:126=6
+== c22 -Os
+p521_fe_impl_mul             81 |  int128_struct_impl.h:65=80 int128_struct_impl.h:70=1
+p521_fe_impl_sqr             45 |  int128_struct_impl.h:65=44 int128_struct_impl.h:70=1
+p521_modinv64                6 |  int128_struct_impl.h:126=6
+p521_modinv64_update_de_62   10 |  int128_struct_impl.h:126=10
+p521_modinv64_var            6 |  int128_struct_impl.h:126=6
+
+== asm, clang 22.1.8 -O2, p521_modinv64_update_de_62, first carry branch (int128_struct_impl.h:126 r->lo += lo; hi += r->lo < lo)
+	.loc	35 44 30                        # up/src/int128_struct_impl.h:44:30 @[ up/src/int128_struct_impl.h:119:22 @[ up/p521/src/modinv64_impl.h:384:5 ] ]
+	mul.w	$t7, $s4, $t7
+	.loc	35 45 21 is_stmt 1              # up/src/int128_struct_impl.h:45:21 @[ up/src/int128_struct_impl.h:119:22 @[ up/p521/src/modinv64_impl.h:384:5 ] ]
+	srai.w	$a1, $t3, 31
+	st.w	$t3, $sp, 196                   # 4-byte Folded Spill
+	.loc	35 45 28 is_stmt 0              # up/src/int128_struct_impl.h:45:28 @[ up/src/int128_struct_impl.h:119:22 @[ up/p521/src/modinv64_impl.h:384:5 ] ]
+	mulh.wu	$s0, $t1, $t3
+	st.w	$a1, $sp, 40                    # 4-byte Folded Spill
+	mul.w	$s6, $t1, $a1
+	.loc	35 44 35 is_stmt 1              # up/src/int128_struct_impl.h:44:35 @[ up/src/int128_struct_impl.h:125:28 @[ up/p521/src/modinv64_impl.h:385:5 ] ]
+	srai.w	$t3, $a0, 31
+
+== asm, clang 22.1.8 -O2, p521_modinv64_update_de_62, first carry branch (inlined secp256k1_i128_accum_mul, int128_struct_impl.h:126-127: r->lo += lo; hi += r->lo < lo), via modinv64_impl.h:385
+	mul.w	$s7, $t3, $s7
+	.loc	35 45 21 is_stmt 1              # up/src/int128_struct_impl.h:45:21 @[ up/src/int128_struct_impl.h:125:28 @[ up/p521/src/modinv64_impl.h:385:5 ] ]
+	srai.w	$a1, $s8, 31
+	st.w	$s8, $sp, 192                   # 4-byte Folded Spill
+	.loc	35 45 28 is_stmt 0              # up/src/int128_struct_impl.h:45:28 @[ up/src/int128_struct_impl.h:125:28 @[ up/p521/src/modinv64_impl.h:385:5 ] ]
+	mulh.wu	$s8, $a4, $s8
+	st.w	$a1, $sp, 36                    # 4-byte Folded Spill
+	mul.w	$ra, $a4, $a1
+	.loc	35 126 10 is_stmt 1             # up/src/int128_struct_impl.h:126:10 @[ up/p521/src/modinv64_impl.h:385:5 ]
+	beq	$a6, $fp, .LBB127_2
+# %bb.1:
+(after the beq: sltu $a1,$a6,$fp ; st.w $a1,$sp,152 ; .LBB127_2: - the fallthrough computes and stores the high-word compare, the taken path skips both)
