@@ -1,0 +1,54 @@
+BIP 350 (bip-0350.mediawiki at BitcoinWaystone/bips e656aaba, blob 499b0d312fed313e4e6ee4bd190af26be64045c7)
+per-row polymod residue, computed with the GEN constants and BECH32M_CONST 0x2bc830a3 of the same text.
+
+L156  bech32m-strings  A1LQFN3A                                                       residue 0x2bc830a3 (Bech32m) 
+L157  bech32m-strings  a1lqfn3a                                                       residue 0x2bc830a3 (Bech32m) 
+L158  bech32m-strings  an83characterlonghumanreadablepartthatcontainsthetheexcluded   residue 0x2bc830a3 (Bech32m) 
+L159  bech32m-strings  abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx                  residue 0x2bc830a3 (Bech32m) 
+L160  bech32m-strings  11llllllllllllllllllllllllllllllllllllllllllllllllllllllllll   residue 0x2bc830a3 (Bech32m) 
+L161  bech32m-strings  split1checkupstagehandshakeupstreamerranterredcaperredlc445v   residue 0x2bc830a3 (Bech32m) 
+L162  bech32m-strings  ?1v759aa                                                       residue 0x2bc830a3 (Bech32m) 
+L167  bech32m-strings  1xj0phk                                                        fails length/separator check before checksum | HRP character out of range
+L168  bech32m-strings  1g6xzxy                                                        fails length/separator check before checksum | HRP character out of range
+L169  bech32m-strings  1vctc34                                                        fails length/separator check before checksum | HRP character out of range
+L170  bech32m-strings  an84characterslonghumanreadablepartthatcontainsthetheexclude   fails length/separator check before checksum | overall max length exceeded
+L171  bech32m-strings  qyrz8wqd2c9m                                                   fails length/separator check before checksum | No separator character
+L172  bech32m-strings  1qyrz8wqd2c9m                                                  fails length/separator check before checksum | Empty HRP
+L173  bech32m-strings  y1b0jsk6g                                                      fails charset check before checksum | Invalid data character
+L174  bech32m-strings  lt1igcx5c0                                                     fails charset check before checksum | Invalid data character
+L175  bech32m-strings  in1muywd                                                       fails length/separator check before checksum | Too short checksum
+L176  bech32m-strings  mm1crxm3i                                                      fails charset check before checksum | Invalid character in checksum
+L177  bech32m-strings  au1s5cgom                                                      fails charset check before checksum | Invalid character in checksum
+L178  bech32m-strings  M1VUXWEZ                                                       residue 0x2fecef9b (neither constant) | checksum calculated with uppercase form of HRP
+L179  bech32m-strings  16plkw9                                                        fails length/separator check before checksum | empty HRP
+L180  bech32m-strings  1p2gdwpf                                                       fails length/separator check before checksum | empty HRP
+L186  v0-v16-addresses BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4                     residue 0x00000001 (Bech32) | <tt>0014751e76e8199196d454941c45d1b3a323f1433bd6</tt>
+L187  v0-v16-addresses tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5   residue 0x00000001 (Bech32) | <tt>00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c63296049032
+L188  v0-v16-addresses bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvar   residue 0x2bc830a3 (Bech32m) | <tt>5128751e76e8199196d454941c45d1b3a323f1433bd6751e76e8199196d454941c
+L189  v0-v16-addresses BC1SW50QGDZ25J                                                 residue 0x2bc830a3 (Bech32m) | <tt>6002751e</tt>
+L190  v0-v16-addresses bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs                           residue 0x2bc830a3 (Bech32m) | <tt>5210751e76e8199196d454941c45d1b3a323</tt>
+L191  v0-v16-addresses tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6   residue 0x00000001 (Bech32) | <tt>0020000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e864
+L192  v0-v16-addresses tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn   residue 0x2bc830a3 (Bech32m) | <tt>5120000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e864
+L193  v0-v16-addresses bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5j   residue 0x2bc830a3 (Bech32m) | <tt>512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817
+L197  v0-v16-addresses tc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq5zuy   residue 0x2bc830a3 (Bech32m) | Invalid human-readable part
+L198  v0-v16-addresses bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7   residue 0x00000001 (Bech32) | Invalid checksum (Bech32 instead of Bech32m)
+L199  v0-v16-addresses tb1z0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqglt7   residue 0x00000001 (Bech32) | Invalid checksum (Bech32 instead of Bech32m)
+L200  v0-v16-addresses BC1S0XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ54WE   residue 0x00000001 (Bech32) | Invalid checksum (Bech32 instead of Bech32m)
+L201  v0-v16-addresses bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh                     residue 0x2bc830a3 (Bech32m) | Invalid checksum (Bech32m instead of Bech32)
+L202  v0-v16-addresses tb1q0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq24jc   residue 0x2bc830a3 (Bech32m) | Invalid checksum (Bech32m instead of Bech32)
+L203  v0-v16-addresses bc1p38j9r5y49hruaue7wxjce0updqjuyyx0kh56v8s25huc6995vvpql3jo   fails charset check before checksum | Invalid character in checksum
+L204  v0-v16-addresses BC130XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ7ZWS   residue 0x2bc830a3 (Bech32m) | Invalid witness version
+L205  v0-v16-addresses bc1pw5dgrnzv                                                   residue 0x2bc830a3 (Bech32m) | Invalid program length (1 byte)
+L206  v0-v16-addresses bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v8n0nx   residue 0x2bc830a3 (Bech32m) | Invalid program length (41 bytes)
+L207  v0-v16-addresses BC1QR508D6QEJXTDG4Y5R3ZARVARYV98GJ9P                           residue 0x00000001 (Bech32) | Invalid program length for witness version 0 (per BIP141)
+L208  v0-v16-addresses tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47Za   fails case/non-printable check before checksum | Mixed case
+L209  v0-v16-addresses bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v07qww   residue 0x2bc830a3 (Bech32m) | zero padding of more than 4 bits
+L210  v0-v16-addresses tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vpggkg   residue 0x2bc830a3 (Bech32m) | Non-zero padding in 8-to-5 conversion
+L211  v0-v16-addresses bc1gmk9yu                                                      residue 0x00000001 (Bech32) | Empty data section
+
+Substitution examples (own polymod computation, no upstream code run):
+bip-0360.mediawiki L203 example bc1zzmv50jjgxxhww6ve4g5zpewrkjqhr06fyujpm20tuezdlxmfphcqfc80ve  len=62  residue=0x2bc830a3
+1-character substitution at index 8 bc1zzmv5qjjgxxhww6ve4g5zpewrkjqhr06fyujpm20tuezdlxmfphcqfc80ve  len=62  residue=0x39b9a334
+
+All v0-v16 address rows: 23 rows (8 valid, 15 invalid); no row has a residue outside {1, 0x2bc830a3}.
+Only row in either list with another residue: L178 M1VUXWEZ (bech32m strings, not a witness address).
