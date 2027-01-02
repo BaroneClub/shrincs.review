@@ -45,6 +45,15 @@ other, trip rate limits, or clobber branches.
   --filter=blob:none --sparse`) or share one local bare mirror across workers.
 - Serialize `git fetch` / `git push` against a shared local bare mirror or give each worker its own
   clone to avoid `.git/shallow.lock` contention.
+- When syncing a local sparse clone or worktree to `main` (or inspecting another contributor's PR
+  during review), fetch narrowly with `--depth=1 --no-tags --filter=blob:none` (for example
+  `git fetch --depth=1 --no-tags --filter=blob:none upstream +refs/heads/main:refs/remotes/upstream/main`
+  or `pull/<number>/head:pr-<number>`): omitting `--depth=1` forces Git to download every
+  intermediate merge-train commit's multi-megabyte `tasks/`, `graveyard/`, and `findings/` tree
+  objects. Read prior corpus records through MCP (`get`, `context_pack`, `finding_web`,
+  `duplicate_check`) or `git show upstream/main:<path>` rather than un-sparsing all record
+  directories; for platform worktrees and single-PR review checkouts, see
+  [`scripts/maintainer/shrincs-wt.sh`](../scripts/maintainer/shrincs-wt.sh).
 
 ## 4. Keep heartbeats and ID reservations per worker
 

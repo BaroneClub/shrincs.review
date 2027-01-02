@@ -130,6 +130,29 @@ requires:
 - **Rust and Cargo with the `clippy` component** matching [`rust-api/rust-toolchain.toml`](rust-api/rust-toolchain.toml), and
 - **Chromium** installed once via `bunx playwright install chromium`.
 
+### Fast platform worktrees and on-demand PR review
+
+Over 99% of tracked paths in `HEAD` live under `tasks/`, `graveyard/`, `findings/`, and `reviews/`, and every merge-train
+batch updates those large directory trees. For platform development (`checker/`, `rust-api/`, `site/`, `infra/`,
+`scripts/`), [`scripts/maintainer/shrincs-wt.sh`](scripts/maintainer/shrincs-wt.sh) maintains one shared blobless,
+platform-sparse base clone (`~/.local/share/shrincs-base`) so creating branches, syncing `main`, and reviewing individual
+contributor PRs take seconds instead of downloading hundreds of thousands of record files:
+
+```sh
+# Create an isolated platform-sparse worktree (~3,600 files; nested test fixtures preserved)
+scripts/maintainer/shrincs-wt.sh ~/shrincs-wt-my-fix m/my-fix
+
+# Sync/rebase onto latest origin/main without downloading intermediate merge-train trees
+scripts/maintainer/shrincs-wt.sh sync ~/shrincs-wt-my-fix
+
+# Run platform unit, integration, and subprocess tests in a sparse worktree (skips --project live)
+bun run --cwd ~/shrincs-wt-my-fix test --project fast --project integration --project process --project isolated
+
+# Read any merged record or check out a contributor PR with only its touched records materialized
+scripts/maintainer/shrincs-wt.sh show findings/FND-000001.md
+scripts/maintainer/shrincs-wt.sh pr <pr-number> ~/shrincs-wt-pr
+```
+
 ## Guides and policies
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — how humans, maintainers, and agents contribute

@@ -620,6 +620,18 @@ Use `git add --sparse` for new record files in dirs outside the sparse set, and 
 `git -C shrincs.review sparse-checkout add <path>` when local checks need workspace or record directories on disk
 (`bun install` and full checks read more than the four initial dirs).
 
+To inspect prior findings, tasks, graveyard entries, or another contributor's open PR when reviewing work—without
+checking out hundreds of thousands of historical record files locally:
+
+- Query the read-only MCP tools at `https://shrincs.review/api/v1/mcp` (`context_pack`, record lookup, `finding_web`,
+  `lineage_tree`, `duplicate_check`, and `validate_draft`; see [Remote MCP pre-submit checks](#remote-mcp-pre-submit-checks)),
+- Read individual merged records directly from Git (`git show upstream/main:findings/<FND-id>.md`), or fetch a single
+  open PR branch (`git fetch --depth=1 --no-tags --filter=blob:none upstream pull/<number>/head:pr-<number>`) and pass
+  only its touched paths to `git sparse-checkout add`.
+- For platform code work (`checker/`, `rust-api/`, `site/`, `infra/`, `scripts/`), use
+  [`scripts/maintainer/shrincs-wt.sh`](scripts/maintainer/shrincs-wt.sh) to spin up linked `--no-cone` platform-sparse
+  worktrees, sync `origin/main` with `--depth=1`, and materialize single PRs via `scripts/maintainer/shrincs-wt.sh pr <number> <dir>`.
+
 Requires Bun 1.4+ (CI is pinned to 1.4.5; `bun.lock` uses `lockfileVersion: 2`, which older Bun releases cannot read).
 
 ```sh
