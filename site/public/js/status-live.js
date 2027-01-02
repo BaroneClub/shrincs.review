@@ -684,7 +684,8 @@
       const meta = document.createElement("div");
       meta.className = "lv-item-meta";
       const isSystem = !PROFILE_SLUG_RE.test(ev.actor) || /^u\d+$/.test(ev.actor);
-      meta.append("Actor: ", isSystem ? ev.actor : makeLink(`/people/${encodeURIComponent(ev.actor)}/`, ev.actor));
+      // An anonymous question is logged by "anonymous", which is nobody's login.
+      meta.append("Actor: ", ev.actor === "anonymous" ? "Anonymous contributor" : isSystem ? ev.actor : makeLink(`/people/${encodeURIComponent(ev.actor)}/`, ev.actor));
       if (ev.new_state) meta.append(` · state ${ev.new_state}`);
       li.append(top, meta);
       ul.append(li);

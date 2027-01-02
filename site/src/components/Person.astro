@@ -1,7 +1,8 @@
 ---
-// Credit always names the person by GitHub login, linked (REQ-1213).
-import { loginOf, personHref } from "../lib/data.ts";
-interface Props { id: number }
+// Credit always names the person by GitHub login, linked (REQ-1213). `id` is null only for the asker of an anonymous
+// question, who has no account to name or link.
+import { askerName, personHref } from "../lib/data.ts";
+interface Props { id: number | null }
 const { id } = Astro.props;
 ---
-<a href={personHref(id)} data-person={id}>{loginOf(id)}</a>
+{id === null ? <span data-anonymous>{askerName(id)}</span> : <a href={personHref(id)} data-person={id}>{askerName(id)}</a>}

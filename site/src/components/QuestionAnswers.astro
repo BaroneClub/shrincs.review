@@ -1,0 +1,33 @@
+---
+// The merged records filed under a question's task: findings with their state, graveyard records with their kind and
+// reason as /graveyard/ prints them. A graveyard record is not "no problem found" by itself, so nothing here says so.
+// `compact` is the one-line form for a table cell; it prints nothing when there is no answer.
+import Ref from "./Ref.astro";
+import StateLabel from "./StateLabel.astro";
+import type { QuestionAnswer } from "../lib/data.ts";
+
+interface Props { answers: QuestionAnswer[]; compact?: boolean }
+const { answers, compact = false } = Astro.props;
+const nullResults = answers.some((a) => a.type === "graveyard" && a.kind === "null-result");
+---
+{compact ? answers.length > 0 && (
+  <span class="cell-note" data-question-answers>{answers.length === 1 ? "Answer" : "Answers"}: {answers.map((a, i) => <>{i > 0 && ", "}<Ref id={a.id} /> ({a.type === "finding" ? a.state : [a.kind, a.status].filter(Boolean).join(", ")})</>)}</span>
+) : (
+  <>
+    <ul class="link-list" data-question-answers>
+      {answers.map((a) => (
+        <li data-answer={a.id}>
+          <Ref id={a.id} withTitle />{" "}
+          {a.type === "finding" ? <StateLabel state={a.state} /> : (
+            <>
+              <StateLabel state={a.kind} prefix="Kind" /> reason <code>{a.reason}</code>
+              {a.status && <>{" "}<StateLabel state={a.status} prefix="Status" /></>}
+              {a.rechecks.map((f) => <span data-answer-recheck>. A later check disagreed: <Ref id={f.id} /> <StateLabel state={f.state} /></span>)}
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+    {nullResults && <p class="note">A null result is one contributor's report of what they checked. It is not proof that nothing is wrong.</p>}
+  </>
+)}

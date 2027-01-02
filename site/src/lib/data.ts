@@ -6,7 +6,7 @@ import { join } from "node:path";
 import {
   STRATA, buildLocusIndex, classifyRecordMission, deriveFinding, deriveFollowUps, hasUnverifiedExecutionCaveat, isReversalEvent, missionMultiplier, normalizeModelCompany, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot, reviewRecordedAtFromSnapshot, supersessions,
   type ApiSnapshot, type DecisionFrontMatter, type DerivedLead, type CommonFrontMatter, type DeriveContext, type DerivedGraveyardEntry, type FindingBundle,
-  type FindingOutcome, type FindingState, type Link, type MisalignmentOrigin, type MissionTier, type NodeStatus, type PinRef, type PointsPolicy, type Policy, type RecordFile, type RepoContent,
+  type FindingOutcome, type FindingState, type GraveyardFrontMatter, type Link, type MisalignmentOrigin, type MissionTier, type NodeStatus, type PinRef, type PointsPolicy, type Policy, type RecordFile, type RepoContent,
   type ReviewFrontMatter, type ReviewerInfo, type Severity, type SnapshotDesignation, type SnapshotExecutionAttestation, type SnapshotImplementerEntry, type SnapshotIntake, type SnapshotPerson, type SnapshotQuestion, type SnapshotTaskLive, type Stratum, type TaskFrontMatter,
   type TaskState, type Tier,
 } from "@shrincs/checker";
@@ -201,6 +201,12 @@ export function personInfo(id: number): PersonInfo {
 }
 export function loginOf(id: number): string {
   return person(id).login ?? `u${id}`;
+}
+/** Printed, never linked, where a question's asker chose not to be named. */
+export const ANONYMOUS_ASKER = "Anonymous contributor";
+/** The name to print for a question's asker; `id` is null for an anonymous one. */
+export function askerName(id: number | null): string {
+  return id === null ? ANONYMOUS_ASKER : loginOf(id);
 }
 /** Keep profile links and finder filters on the same unique key for each account. */
 export function personKey(id: number): string {
@@ -771,14 +777,18 @@ export const implementerFocus = implementerEntries
 /**
  * Questions asked through POST /api/v1/questions, from the snapshot (absent in older snapshots), newest first. Each
  * opened a lead-research task the asker cannot claim. Text fields are untrusted envelopes, unwrapped here to plain
- * text for UntrustedText; an envelope that is not well formed shows as empty.
+ * text for UntrustedText; an envelope that is not well formed shows as empty. `asker` is the asker's account, or null
+ * for an anonymous question: the API stores those under author 0, which is nobody's account, and sends null.
  */
 export const askedQuestions = ((snapshot as { questions?: SnapshotQuestion[] }).questions ?? [])
   .filter((q) => q && isSafeSegment(q.id))
-  .map((q) => ({ q, title: envelopeText(q.title) ?? "", question: envelopeText(q.question) ?? "", why: q.why ? envelopeText(q.why) : null }))
+  .map((q) => ({
+    q, asker: typeof q.asker === "number" && q.asker > 0 ? q.asker : null,
+    title: envelopeText(q.title) ?? "", question: envelopeText(q.question) ?? "", why: q.why ? envelopeText(q.why) : null,
+  }))
   .sort((a, b) => (a.q.at < b.q.at ? 1 : a.q.at > b.q.at ? -1 : b.q.id.localeCompare(a.q.id)));
 export type AskedQuestionView = (typeof askedQuestions)[number];
-for (const x of askedQuestions) noteLogin(x.q.asker, x.q.asker_login);
+for (const x of askedQuestions) noteLogin(x.asker, x.q.asker_login);
 /** Lookup of API-asked questions (`ASK-*`) by ID. */
 export const askedById = new Map<string, AskedQuestionView>(askedQuestions.map((x) => [x.q.id, x]));
 /** Questions whose task is not done or retired yet. */
@@ -787,10 +797,11 @@ export const openAskedQuestions = askedQuestions.filter((x) => x.q.state === "op
 export const askedByTask = new Map(askedQuestions.filter((x) => x.q.task).map((x) => [x.q.task as string, x]));
 export const askedByAsker = new Map<number, AskedQuestionView[]>();
 for (const x of askedQuestions) {
-  let list = askedByAsker.get(x.q.asker);
+  if (x.asker === null) continue;
+  let list = askedByAsker.get(x.asker);
   if (!list) {
     list = [];
-    askedByAsker.set(x.q.asker, list);
+    askedByAsker.set(x.asker, list);
   }
   list.push(x);
 }
@@ -815,6 +826,77 @@ for (const list of findingsByTask.values()) list.sort();
 /** IDs of the merged findings written under a question's task, oldest first. */
 export const findingsOfQuestion = (task: string | null): string[] =>
   task ? (findingsByTask.get(task) ?? []) : [];
+
+/** A summary that opens with the question it answers: "Answer to TASK-901077 (ASK-000002): ...", "ASK-000296. ...". */
+const ANSWERS_ID = /^(?:answer(?:s|ed|ing)?(?: to)?(?: the)?(?: question)? |null result for )?((?:ASK|TASK)-\d{6,})\b/i;
+/**
+ * The task a graveyard record was written under. Most records from before 2026-12-15 have no `task`. Their lease tells it,
+ * but most old leases are not in the snapshot; then the question named at the start of the summary does. An ID further
+ * on in the text is only a mention, which the page lists as a related record.
+ */
+function taskOfGraveyard({ task, lease, summary }: GraveyardFrontMatter): string | null {
+  const known = task ?? (lease ? leaseTaskById.get(lease) : undefined);
+  if (known) return known;
+  const id = ANSWERS_ID.exec(summary ?? "")?.[1]?.toUpperCase();
+  return id ? (askedById.get(id)?.q.task ?? id) : null;
+}
+/** Graveyard records by the question task they answer. Built on first use, in one pass, for question tasks only. */
+let graveyardByQuestionTask: Map<string, RecordFile<GraveyardFrontMatter>[]> | undefined;
+function graveyardOfQuestion(task: string): RecordFile<GraveyardFrontMatter>[] {
+  if (!graveyardByQuestionTask) {
+    graveyardByQuestionTask = new Map();
+    for (const g of repo.graveyard) {
+      const t = taskOfGraveyard(g.data);
+      if (!t || !askedByTask.has(t) || !isSafeSegment(g.data.id)) continue;
+      const list = graveyardByQuestionTask.get(t);
+      if (list) list.push(g);
+      else graveyardByQuestionTask.set(t, [g]);
+    }
+    for (const list of graveyardByQuestionTask.values()) list.sort((a, b) => a.data.id.localeCompare(b.data.id));
+  }
+  return graveyardByQuestionTask.get(task) ?? [];
+}
+
+/** Findings that re-examined a graveyard record and disagree with it, by that record's ID. */
+let recheckFindings: Map<string, FindingRow[]> | undefined;
+function recheckFindingsOf(id: string): FindingRow[] {
+  if (!recheckFindings) {
+    recheckFindings = new Map();
+    for (const f of misalignmentFindings) {
+      const grv = f.misalignment_origin!.graveyard_id;
+      recheckFindings.set(grv, [...(recheckFindings.get(grv) ?? []), f]);
+    }
+  }
+  return recheckFindings.get(id) ?? [];
+}
+
+/** One merged record filed under a question's task. It says what was filed, never that the question is settled. */
+export type QuestionAnswer =
+  | { type: "finding"; id: string; state: FindingState }
+  | {
+      type: "graveyard"; id: string;
+      /** How the record closed. Only its text says what was found: no kind means "no problem" by itself. */
+      kind: GraveyardFrontMatter["kind"]; reason: GraveyardFrontMatter["reason_code"];
+      /** Set when the record no longer stands. */
+      status: "rejected" | "deprecated" | null;
+      rechecks: { id: string; state: FindingState }[];
+    };
+
+/** The merged findings, then the graveyard records, filed under a question's task, each oldest first. */
+export function answersOfQuestion(task: string | null): QuestionAnswer[] {
+  if (!task) return [];
+  return [
+    ...findingsOfQuestion(task).map((id): QuestionAnswer => ({ type: "finding", id, state: findingRowById.get(id)?.state ?? "in-review" })),
+    ...graveyardOfQuestion(task).map(({ data: g }): QuestionAnswer => {
+      const status = nodeStatus(g.id);
+      return {
+        type: "graveyard", id: g.id, kind: g.kind, reason: g.reason_code,
+        status: status === "rejected" || status === "deprecated" ? status : null,
+        rechecks: recheckFindingsOf(g.id).map((f) => ({ id: f.id, state: f.state })),
+      };
+    }),
+  ];
+}
 
 export interface AskMentions {
   findings: string[];
@@ -1626,7 +1708,9 @@ export function objectTypeOf(id: string): string {
 
 const NEGATIVE = /refut|reject|withdraw|expire|revok|release|invalid|not-reproducible|trivial|fail|abandon/i;
 
-function actorText(actor: string): { text: string; id: number | null } {
+/** An audit entry's actor as text, with the account to link to. An anonymous question is logged by "anonymous". */
+export function actorText(actor: string): { text: string; id: number | null } {
+  if (actor === "anonymous") return { text: ANONYMOUS_ASKER, id: null };
   const m = /^u(\d+)$/.exec(actor);
   if (m) {
     const id = Number(m[1]);

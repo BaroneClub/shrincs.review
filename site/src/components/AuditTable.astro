@@ -6,7 +6,7 @@ import Ref from "./Ref.astro";
 import Time from "./Time.astro";
 import HashText from "./HashText.astro";
 import { auditOps } from "../lib/audit.ts";
-import { loginOf, personHref, snapshot } from "../lib/data.ts";
+import { actorText, personHref, snapshot } from "../lib/data.ts";
 import { plural } from "../lib/format.ts";
 
 interface Props { entries: SnapshotAuditEntry[]; page: number; pageCount: number; base: string; total: number; op?: string }
@@ -30,12 +30,12 @@ const roots = snapshot.status.audit_root ?? [];
         <thead><tr><th scope="col" class="num">Seq</th><th scope="col">Time</th><th scope="col">Actor</th><th scope="col">Operation</th><th scope="col">Object</th><th scope="col">Change</th><th scope="col">Reason</th><th scope="col">Hash</th></tr></thead>
         <tbody>
           {entries.map((a) => {
-            const m = /^u(\d+)$/.exec(a.actor);
+            const who = actorText(a.actor);
             return (
               <tr id={`seq-${a.seq}`} data-audit-seq={a.seq}>
                 <td class="num mono">{a.seq}</td>
                 <td><Time iso={a.at} /></td>
-                <td class="pi-keep">{m ? <a href={personHref(Number(m[1]))}>{loginOf(Number(m[1]))}</a> : a.actor}</td>
+                <td class="pi-keep">{who.id !== null ? <a href={personHref(who.id)}>{who.text}</a> : who.text}</td>
                 <td class="mono">{a.op}</td>
                 <td><Ref id={a.object} /></td>
                 <td class="pi-keep">{a.prior_state ?? "none"} → {a.new_state ?? "none"}</td>

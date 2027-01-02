@@ -194,6 +194,7 @@ function mockLivePayload(seq: number) {
         object: "TASK-000001",
         new_state: "active",
       },
+      { seq: 42149 + seq, at: nowIso, actor: "anonymous", op: "question.ask", object: "ASK-000004", new_state: "open" },
     ],
   };
 }
@@ -263,6 +264,12 @@ test.describe("live status and stuck-work triage monitor", () => {
     await expect(page.locator("[data-triage-card='stale-leases'] a[href='/node/TASK-000001/']")).toHaveText("TASK-000001");
     await expect(page.locator("[data-triage-card='auto-review'] a[href='/findings/FND-000002/']")).toHaveText("FND-000002");
     await expect(page.locator("[data-triage-card='aging-intake'] a[href='/findings/FND-000090/']")).toHaveText("FND-000090");
+
+    // The asker of an anonymous question has no profile to link to.
+    const events = page.locator("[data-live-events]");
+    await expect(events.getByRole("link", { name: "alice-fixture" })).toHaveAttribute("href", "/people/alice-fixture/");
+    await expect(events).toContainText("Actor: Anonymous contributor");
+    await expect(events.locator("a[href='/people/anonymous/']")).toHaveCount(0);
 
     // Manual Refresh now triggers poll #2 and appends a second latency bar
     await page.locator("[data-live-refresh]").click();

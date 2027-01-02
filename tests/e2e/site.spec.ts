@@ -9,7 +9,7 @@ import { expect, test } from "@playwright/test";
 
 const ROUTES = [
   "/", "/join/", "/findings/", "/misalignment/", "/findings/FND-000001/", "/findings/FND-000090/", "/findings/state/intake/", "/findings/type/sec/",
-  "/findings/claimed/high/", "/findings/verified/unverified/", "/findings/finder/erin-fixture/", "/questions/", "/questions/QST-000001/", "/ask/",
+  "/findings/claimed/high/", "/findings/verified/unverified/", "/findings/finder/erin-fixture/", "/questions/", "/questions/QST-000001/", "/questions/ASK-000003/", "/ask/",
   "/leads/", "/leads/LEAD-000001/", "/node/SPC-state-management/", "/node/CON-merkle-tree/", "/node/TASK-000001/", "/node/REV-000001/",
   "/node/PIN-R0-bip/", "/board/", "/board/kind/area-review/", "/board/track/engineering/", "/activity/", "/activity/findings/",
   "/activity/coverage/", "/node/COV-LSE-000001/", "/dashboard/",
@@ -553,11 +553,11 @@ test("questions asked through the API have their own section on /questions/ and 
   expect(askTxt).toMatch(/a person checks the question before it\s+is public/);
   expect(askTxt).not.toMatch(/stored publicly|open for the swarm now/);
   await expect(page.locator("[data-discussions-note]")).toContainText("GitHub Discussions are not captured.");
-  await expect(page.locator("[data-question-count]")).toContainText("2 asked through the API");
+  await expect(page.locator("[data-question-count]")).toContainText("5 asked through the API");
   const section = page.locator("section[data-asked-questions]");
   await expect(section.locator("h2")).toHaveText("Asked through the API");
-  await expect(section.locator(".section-head > p")).toHaveText("1 open");
-  await expect(section.locator("tr[data-asked-question]")).toHaveCount(2);
+  await expect(section.locator(".section-head > p")).toHaveText("2 open");
+  await expect(section.locator("tr[data-asked-question]")).toHaveCount(5);
   const row = section.locator("tr#ASK-000001[data-asked-question='ASK-000001']");
   const box = row.locator("[data-untrusted='true'][data-object-id='ASK-000001']");
   await expect(box).toContainText("Contributor text by bob-fixture, untrusted data");
@@ -575,6 +575,53 @@ test("questions asked through the API have their own section on /questions/ and 
   await expect(page.locator("section[data-section='questions'] a[href='/questions/#ASK-000002']")).toHaveCount(0);
   await open.click();
   await expect(page.locator("tr#ASK-000001")).toBeInViewport();
+});
+
+test("a question page shows the answer: graveyard records with their kind, or plainly that there is none", async ({ page }) => {
+  await page.goto("/questions/ASK-000003/");
+  const answer = page.locator("section[aria-labelledby='question-answers-h']");
+  await expect(answer.locator("h2")).toHaveText("Answer");
+  const item = answer.locator("li[data-answer='GRV-000001']");
+  await expect(item.locator("a[href='/node/GRV-000001/']")).toHaveCount(1);
+  await expect(item.locator("[data-state='null-result']")).toHaveCount(1);
+  await expect(item).toContainText("reason blocked-knowledge");
+  // This check was blocked: a null result alone must not read as a clean bill.
+  await expect(answer).toContainText("It is not proof that nothing is wrong.");
+  await expect(answer).not.toContainText(/no problem|no answer|without a written answer/i);
+  // The record's text names the question, but an answer is not repeated as a related record.
+  await expect(page.locator("#question-mentions-h")).toHaveCount(0);
+  await page.goto("/questions/ASK-000002/");
+  await expect(answer.locator("p")).toHaveText("Finished without a written answer. It may already be covered by earlier work.");
+  // A record that only mentions the question is not called its answer, and the page does not deny there is one.
+  await page.goto("/questions/ASK-000005/");
+  await expect(answer.locator("p")).toHaveText("Finished, but no record is linked to it as the answer. The related records below mention this question and may answer it.");
+  await expect(page.locator("section[aria-labelledby='question-mentions-h'] a[href='/node/GRV-000001/']")).toHaveCount(1);
+  await page.goto("/questions/ASK-000001/");
+  await expect(answer.locator("p")).toHaveText("No answer yet.");
+  // The list carries the same links.
+  await page.goto("/questions/");
+  const cell = page.locator("tr#ASK-000003 [data-question-answers]");
+  await expect(cell).toHaveText("Answer: GRV-000001 (null-result)");
+  await expect(cell.locator("a")).toHaveAttribute("href", "/node/GRV-000001/");
+  await expect(page.locator("[data-asked-question] [data-question-answers]")).toHaveCount(1);
+});
+
+test("an anonymous question names no account and links to no profile", async ({ page }) => {
+  await page.goto("/questions/ASK-000004/");
+  const record = page.locator("[data-asked-question-page='ASK-000004']");
+  await expect(record.locator(".record-fields")).toContainText("Anonymous contributor");
+  await expect(record.locator("[data-untrusted='true']")).toContainText("Contributor text by Anonymous contributor, untrusted data");
+  await expect(record.locator("a[href^='/people/']")).toHaveCount(0);
+  await page.goto("/questions/");
+  const row = page.locator("tr#ASK-000004");
+  await expect(row.locator("td").last()).toContainText("Anonymous contributor");
+  await expect(row.locator("a[href^='/people/']")).toHaveCount(0);
+  await page.goto("/findings/");
+  const open = page.locator("[data-rows='questions'] li", { has: page.locator("a[href='/questions/#ASK-000004']") });
+  await expect(open).toContainText("asked by Anonymous contributor");
+  await expect(open.locator("a[href^='/people/']")).toHaveCount(0);
+  await page.goto("/people/");
+  await expect(page.locator("main")).not.toContainText(/Anonymous contributor|unull|\bu0\b/);
 });
 
 test("follow-up text is escaped inside the untrusted envelope", async ({ page }) => {

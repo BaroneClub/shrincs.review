@@ -1054,6 +1054,88 @@
         "content": "<<<UNTRUSTED_fedcba9876543210fedcba9876543210>>>\nMust every signer use the lowest valid WOTS+C grinding counter?\n<<<END_UNTRUSTED_fedcba9876543210fedcba9876543210>>>"
       },
       "why": null
+    },
+    {
+      "id": "ASK-000003",
+      "label": "Question",
+      "asker": 9000004,
+      "asker_login": "dave-fixture",
+      "at": "2026-12-07T09:00:00Z",
+      "targets": [],
+      "task": "TASK-000103",
+      "task_state": "done",
+      "state": "closed",
+      "priority": 5,
+      "title": {
+        "_untrusted": true,
+        "boundary": "fedcba9876543210fedcba9876543210",
+        "object_id": "ASK-000003",
+        "author_id": 9000004,
+        "content": "<<<UNTRUSTED_fedcba9876543210fedcba9876543210>>>\nDoes any restore path in the reference code rewind the counter?\n<<<END_UNTRUSTED_fedcba9876543210fedcba9876543210>>>"
+      },
+      "question": {
+        "_untrusted": true,
+        "boundary": "fedcba9876543210fedcba9876543210",
+        "object_id": "ASK-000003",
+        "author_id": 9000004,
+        "content": "<<<UNTRUSTED_fedcba9876543210fedcba9876543210>>>\nCan a caller of the reference signing routine restore an older counter value?\n<<<END_UNTRUSTED_fedcba9876543210fedcba9876543210>>>"
+      },
+      "why": null
+    },
+    {
+      "id": "ASK-000004",
+      "label": "Question",
+      "asker": null,
+      "asker_login": "Anonymous contributor",
+      "at": "2026-12-06T09:00:00Z",
+      "targets": [],
+      "task": "TASK-000104",
+      "task_state": "open",
+      "state": "open",
+      "priority": 70,
+      "title": {
+        "_untrusted": true,
+        "boundary": "fedcba9876543210fedcba9876543210",
+        "object_id": "ASK-000004",
+        "author_id": null,
+        "content": "<<<UNTRUSTED_fedcba9876543210fedcba9876543210>>>\nWhich backup formats carry the signer state?\n<<<END_UNTRUSTED_fedcba9876543210fedcba9876543210>>>"
+      },
+      "question": {
+        "_untrusted": true,
+        "boundary": "fedcba9876543210fedcba9876543210",
+        "object_id": "ASK-000004",
+        "author_id": null,
+        "content": "<<<UNTRUSTED_fedcba9876543210fedcba9876543210>>>\nWhich wallet backup formats store the stateful counter next to the key?\n<<<END_UNTRUSTED_fedcba9876543210fedcba9876543210>>>"
+      },
+      "why": null,
+      "anonymous": true
+    },
+    {
+      "id": "ASK-000005",
+      "label": "Question",
+      "asker": 9000004,
+      "asker_login": "dave-fixture",
+      "at": "2026-12-05T09:00:00Z",
+      "targets": [],
+      "task": "TASK-000105",
+      "task_state": "done",
+      "state": "closed",
+      "priority": 5,
+      "title": {
+        "_untrusted": true,
+        "boundary": "fedcba9876543210fedcba9876543210",
+        "object_id": "ASK-000005",
+        "author_id": 9000004,
+        "content": "<<<UNTRUSTED_fedcba9876543210fedcba9876543210>>>\nWho calls the reference signing routine?\n<<<END_UNTRUSTED_fedcba9876543210fedcba9876543210>>>"
+      },
+      "question": {
+        "_untrusted": true,
+        "boundary": "fedcba9876543210fedcba9876543210",
+        "object_id": "ASK-000005",
+        "author_id": 9000004,
+        "content": "<<<UNTRUSTED_fedcba9876543210fedcba9876543210>>>\nWhich callers of the reference signing routine keep the counter on disk?\n<<<END_UNTRUSTED_fedcba9876543210fedcba9876543210>>>"
+      },
+      "why": null
     }
   ]
 }

@@ -25,7 +25,7 @@ const openTotal = openAskedQuestions.length + openCaptured.length + openFollowUp
 const num = (v: unknown) => (typeof v === "number" ? v : null);
 const openRows = newest(
   [
-    ...openAskedQuestions.map((x) => ({ id: x.q.id, href: `/questions/#${x.q.id}`, when: x.q.at, title: x.title, followUp: null, asker: x.q.asker, asked: true })),
+    ...openAskedQuestions.map((x) => ({ id: x.q.id, href: `/questions/#${x.q.id}`, when: x.q.at, title: x.title, followUp: null, asker: x.asker, asked: true })),
     ...openCaptured.map((q) => ({ id: q.id, href: `/questions/${q.id}/`, when: q.created, title: q.title, followUp: null, asker: num(q.data.asker), asked: false })),
     ...openFollowUps.map((f) => ({ id: f.id, href: hrefFor(f.id) ?? hrefFor(f.source) ?? "/leads/", when: f.created, title: f.title, followUp: f, asker: null, asked: false })),
   ],
@@ -114,7 +114,7 @@ const shown = (rows: number, total: number, noun: string, many?: string) => (tot
           <li>
             <span class="row-id"><WrapId id={r.id} href={r.href} /></span>
             <span class="row-title">{r.followUp ? <UntrustedText inline text={r.title} objectId={r.id} authorId={r.followUp.credited[0] ?? null} /> : r.asked ? <UntrustedText inline text={r.title} objectId={r.id} authorId={r.asker} /> : r.title}</span>
-            <span class="row-meta">{r.followUp ? <>raised in <Ref id={r.followUp.source} /></> : r.asker !== null ? <>asked by <Person id={r.asker} /></> : "captured question"}</span>
+            <span class="row-meta">{r.followUp ? <>raised in <Ref id={r.followUp.source} /></> : r.asked || r.asker !== null ? <>asked by <Person id={r.asker} /></> : "captured question"}</span>
             <span class="row-date">{r.when ? <Time iso={dateOnly(r.when)} /> : ""}</span>
           </li>
         ))}

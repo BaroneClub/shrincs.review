@@ -409,14 +409,17 @@ export interface SnapshotDesignation {
 }
 
 /**
- * A question put to the swarm by a signed-in person at T1 or above (ADR 0039). `title`, `question` and `why` are
- * untrusted envelopes (protocol Part 8). Each one opened a lead-research task (`task`) that the asker cannot claim.
+ * A question put to the swarm by a signed-in person (ADR 0039). `title`, `question` and `why` are untrusted
+ * envelopes (protocol Part 8). Each one opened a lead-research task (`task`) that the asker cannot claim.
  */
 export interface SnapshotQuestion {
   id: string;
   label: "Question";
-  asker: number;
+  /** Null when the asker chose not to be named; `asker_login` is then "Anonymous contributor", which is no login. */
+  asker: number | null;
   asker_login: string | null;
+  /** Present (true) only on an anonymous question. */
+  anonymous?: true;
   at: string;
   targets: string[];
   /** The lead-research task the question opened (subject `<id>#question`). */

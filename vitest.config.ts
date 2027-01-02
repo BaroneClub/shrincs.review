@@ -33,6 +33,7 @@ const ISOLATED_SUITES = [
   "site/test/agent-attribution.test.ts",
   "site/test/prizes.test.ts",
   "site/test/graph-data.test.ts",
+  "site/test/question-answers.test.ts",
   "site/test/receipt-parity.test.ts",
   "site/test/results-txt.test.ts",
   "site/test/review-match.test.ts",

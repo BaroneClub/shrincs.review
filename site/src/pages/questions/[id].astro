@@ -4,14 +4,15 @@ import type { GetStaticPaths } from "astro";
 import Base from "../../layouts/Base.astro";
 import NodeView from "../../components/NodeView.astro";
 import Person from "../../components/Person.astro";
+import QuestionAnswers from "../../components/QuestionAnswers.astro";
 import Ref from "../../components/Ref.astro";
 import StateLabel from "../../components/StateLabel.astro";
 import Time from "../../components/Time.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
 import {
+  answersOfQuestion,
   askedQuestions,
-  findingsOfQuestion,
-  loginOf,
+  askerName,
   mentionsOfAsk,
   nodeIndex,
   type AskedQuestionView,
@@ -41,9 +42,11 @@ const props = Astro.props as QuestionRouteProps;
 const qstNode = props.kind === "qst" ? props.node : null;
 const qstAsker = qstNode && typeof qstNode.data.asker === "number" ? qstNode.data.asker : null;
 const asked = props.kind === "ask" ? props.asked : null;
-const directFindings = asked ? findingsOfQuestion(asked.q.task) : [];
+const answers = asked ? answersOfQuestion(asked.q.task) : [];
+const answerIds = new Set(answers.map((a) => a.id));
 const mentions = asked ? mentionsOfAsk(asked.q.id) : { findings: [], tasks: [], graveyard: [] };
-const otherFindings = mentions.findings.filter((id) => !directFindings.includes(id));
+const otherFindings = mentions.findings.filter((id) => !answerIds.has(id));
+const otherGraveyard = mentions.graveyard.filter((id) => !answerIds.has(id));
 const askedFullText = asked
   ? [asked.title, asked.question, asked.why ? `Why it matters: ${asked.why}` : ""].filter(Boolean).join("\n\n")
   : "";
@@ -68,7 +71,7 @@ const pageTitle = qstNode
 
       <dl class="record-fields">
         <div><dt>State</dt><dd><StateLabel state={asked.q.task_state ?? asked.q.state} /></dd></div>
-        <div><dt>Asked by</dt><dd><Person id={asked.q.asker} /></dd></div>
+        <div><dt>Asked by</dt><dd><Person id={asked.asker} /></dd></div>
         <div><dt>Asked on</dt><dd><Time iso={asked.q.at} /></dd></div>
         {asked.q.task && (
           <div>
@@ -86,21 +89,18 @@ const pageTitle = qstNode
 
       <section aria-labelledby="question-body-h">
         <h2 id="question-body-h">Question</h2>
-        <UntrustedText plain text={askedFullText} objectId={asked.q.id} authorId={asked.q.asker} by={loginOf(asked.q.asker)} />
+        <UntrustedText plain text={askedFullText} objectId={asked.q.id} authorId={asked.asker} by={askerName(asked.asker)} />
       </section>
 
       <section aria-labelledby="question-answers-h">
-        <h2 id="question-answers-h">Findings answering this question</h2>
-        {directFindings.length === 0 ? (
-          <p class="muted">No merged findings have been filed directly under this question's task yet.</p>
-        ) : (
-          <ul class="link-list">
-            {directFindings.map((id) => <li><Ref id={id} withTitle /></li>)}
-          </ul>
-        )}
+        <h2 id="question-answers-h">Answer</h2>
+        {answers.length > 0 ? <QuestionAnswers answers={answers} />
+          : asked.q.state !== "closed" ? <p class="muted" data-no-answer="open">No answer yet.</p>
+          : otherFindings.length > 0 || otherGraveyard.length > 0 ? <p class="muted" data-no-answer="unlinked">Finished, but no record is linked to it as the answer. The related records below mention this question and may answer it.</p>
+          : <p class="muted" data-no-answer="finished">Finished without a written answer. It may already be covered by earlier work.</p>}
       </section>
 
-      {(otherFindings.length > 0 || mentions.tasks.length > 0 || mentions.graveyard.length > 0) && (
+      {(otherFindings.length > 0 || mentions.tasks.length > 0 || otherGraveyard.length > 0) && (
         <section aria-labelledby="question-mentions-h">
           <h2 id="question-mentions-h">Related records mentioning {asked.q.id}</h2>
           {otherFindings.length > 0 && (
@@ -115,10 +115,10 @@ const pageTitle = qstNode
               <ul class="link-list">{mentions.tasks.map((id) => <li><Ref id={id} withTitle /></li>)}</ul>
             </>
           )}
-          {mentions.graveyard.length > 0 && (
+          {otherGraveyard.length > 0 && (
             <>
               <h3>Checked &amp; dismissed notes</h3>
-              <ul class="link-list">{mentions.graveyard.map((id) => <li><Ref id={id} withTitle /></li>)}</ul>
+              <ul class="link-list">{otherGraveyard.map((id) => <li><Ref id={id} withTitle /></li>)}</ul>
             </>
           )}
         </section>

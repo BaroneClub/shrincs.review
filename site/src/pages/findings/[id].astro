@@ -121,7 +121,7 @@ const pendingHumanReview = isMisalignmentPendingReview(f);
       {subjects.length > 0 && <div data-field="about"><dt>About</dt><dd>{subjects.map((k, i) => <>{i > 0 && ", "}<a href={`/findings/about/${k}/`}>{SUBJECTS[k].label}</a></>)}</dd></div>}
       {targets.length > 0 && <div data-field="targets" class:list={[targets.length > 1 && "field-wide"]}><dt>{targets.length === 1 ? "Target" : "Targets"}</dt><dd>{targets.map((t, i) => <>{i > 0 && ", "}<Ref id={t} /></>)}</dd></div>}
       <div data-field="finder"><dt>Found by</dt><dd>{f.authors.length === 0 ? <span class="muted">not recorded</span> : f.authors.map((a, i) => <>{i > 0 && (i === f.authors.length - 1 ? " and " : ", ")}<Person id={a} /></>)}</dd></div>
-      {question && <div data-field="question"><dt>Answers a question from</dt><dd><Person id={question.q.asker} /> (<a class="mono" href={`/questions/${question.q.id}/`}>{question.q.id}</a>)</dd></div>}
+      {question && <div data-field="question"><dt>Answers a question from</dt><dd><Person id={question.asker} /> (<a class="mono" href={`/questions/${question.q.id}/`}>{question.q.id}</a>)</dd></div>}
       <div data-field="date"><dt>{f.source === "intake" ? "Received" : "Reported"}</dt><dd>{f.created ? <Time iso={f.created} /> : <span class="muted">not recorded</span>}</dd></div>
     </dl>
 
