@@ -289,6 +289,7 @@
   .btn:is([aria-disabled="true"], :disabled) { border-color: var(--color-line); color: var(--color-muted); cursor: default; pointer-events: none; }
   /* The outline is the darker amber in the light theme, so the button edge keeps 3:1 against a white panel. */
   .btn-primary { background: var(--color-primary); border-color: var(--color-accent); color: var(--color-on-accent); font-weight: 600; }
+  .btn-primary:is([aria-disabled="true"], :disabled) { background: var(--color-panel); border-color: var(--color-line-strong); color: var(--color-muted); }
   .btn-primary:hover { background: var(--color-primary-hover); border-color: var(--color-accent); color: var(--color-on-accent); }
   .btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 

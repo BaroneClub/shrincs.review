@@ -150,7 +150,7 @@ const statusUrlParts = `${config.apiBase}/status`.split(/(?<=:\/\/)|(?<=[^:/]\/)
         <summary>{g.title}: {plural(g.rows.length, "value")}</summary>
         {g.key === "rates" && hasAdvisoryRates(g.rows) && (
           <p class="note" data-advisory-rates-note>
-            <code>questions_per_day</code> and <code>pushes_per_hour</code> are advisory only (not enforced); <code>POST /api/v1/questions</code> is enforced by <code>questions.auto_tasks_per_person_per_day</code>, <code>questions.queue_per_person_per_day</code> and <code>questions.queue_max_pending</code> below.
+            <code>questions_per_day</code> and <code>pushes_per_hour</code> are advisory only (not enforced); <code>POST /api/v1/questions</code> is enforced by the <code>question_intake</code> values below: <code>community_</code> for most accounts, <code>trusted_</code> for Bitcoin contributors and invited people.
           </p>
         )}
         <div class="table-scroll" tabindex="0" role="region" aria-label={g.title}>

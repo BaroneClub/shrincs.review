@@ -1,0 +1,116 @@
+@layer theme, base, components, utilities;
+
+@layer components {
+  /* ---- /ask/: one box, one button, one list ------------------------------------------------------------------
+     One column. What shows depends on the root: data-state (out, checking, in), data-mode (box, list) and data-lane
+     (trusted, community), which /js/ask.js sets. Without scripts the form takes no room and one line says why. */
+  @media (scripting: none) { .needs-js { display: none !important; } }
+  @media (scripting: enabled) { .ask-nojs { display: none; } }
+
+  .ask:not([data-state="out"]) .only-out,
+  .ask[data-state="out"] .not-out,
+  .ask:not([data-state="in"]) .only-in,
+  .ask:not([data-lane="trusted"]) .only-trusted,
+  .ask:not([data-lane="community"]) .only-community,
+  .ask:not([data-mode="box"]) .only-box,
+  .ask:not([data-mode="list"]) .only-list { display: none; }
+
+  .ask { max-width: var(--measure-wide); }
+  .ask .page-head { margin-bottom: 20px; }
+  .ask p { max-width: none; }
+  .ask :is(.note, .ask-status, .ask-fold > p, .ask-fold > div > p, .ask-fold li, .ask-part > p, .ask-part > ol) { max-width: 72ch; }
+  .ask .note { margin: 8px 0 0; }
+  .ask .copyline-text { max-width: none; }
+
+  /* A button that reads as a link: the small actions beside text. Its target is 44px tall. */
+  .ask-link { display: inline-flex; align-items: center; min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--color-ink); font: inherit; text-align: left;
+    text-decoration: underline; text-decoration-color: var(--color-line-strong); text-decoration-thickness: 1px; text-underline-offset: 3px; cursor: pointer; }
+  .ask-link:hover { text-decoration-color: currentColor; }
+  .ask-link[hidden] { display: none; }
+
+  /* Who is signed in, what is left today, and the way out. */
+  .ask .ask-who { display: flex; flex-wrap: wrap; align-items: center; gap: 0 18px; margin: 0 0 8px; font-size: 15px; line-height: 1.5; color: var(--color-muted); }
+  .ask-who > * { min-width: 0; overflow-wrap: anywhere; }
+  .ask-who strong { font-weight: 600; color: var(--color-ink); }
+  .ask-who > a:not([hidden]) { display: inline-flex; align-items: center; min-height: 44px; color: var(--color-ink); }
+  .ask .ask-greeting { margin: 0 0 12px; }
+  .ask .ask-about:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; margin: 0 0 4px; overflow-wrap: anywhere; }
+  /* Empty but there: a screen reader announces only what changes inside a status line it already knows. */
+  .ask :is(.ask-greeting, .ask-status, .ask-summary):empty { margin: 0; }
+
+  .ask-label { display: block; margin: 0 0 8px; font-weight: 600; }
+  .ask-box, .ask-edit textarea, .ask-edit input, .ask-invite input { box-sizing: border-box; display: block; width: 100%; padding: 10px 12px; font: inherit; font-size: 17px; line-height: 1.5; }
+  .ask-box { min-height: 9.5rem; padding: 12px 14px; resize: vertical; }
+  .ask[data-lane="trusted"] .ask-box { min-height: 13rem; }
+  .ask .ask-count { margin: 6px 0 0; font-size: 15px; }
+
+  .ask .ask-names { display: flex; flex-wrap: wrap; align-items: center; gap: 0 22px; margin: 10px 0 0; padding: 0; border: 0; min-width: 0; font-size: 15px; }
+  .ask-names legend { float: left; margin-right: 22px; padding: 11px 0; color: var(--color-muted); }
+  .ask-names label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; overflow-wrap: anywhere; }
+  .ask-names input { flex: none; width: 18px; height: 18px; accent-color: var(--color-accent); }
+  .ask[data-state="checking"] .ask-names { visibility: hidden; }
+  .ask-go { margin-top: 12px; }
+  .ask-go .btn { max-width: 100%; overflow-wrap: anywhere; }
+
+  /* The one line that answers a press. A problem is marked by its words first, and by colour. */
+  .ask .ask-status { margin: 12px 0 0; overflow-wrap: anywhere; }
+  .ask-status[data-tone="bad"], .ask-row-problem, .ask-count[data-tone="bad"] { color: var(--color-bad); }
+  .ask-status[data-tone="good"] { color: var(--color-good); }
+  .ask-status .ask-link { margin-left: 10px; }
+
+  /* The list of questions before they are sent. */
+  .ask-list-links { display: flex; flex-wrap: wrap; gap: 0 24px; margin: 4px 0; font-size: 15px; }
+  .ask [data-ask-list-title] { margin: 0; font-size: 20px; }
+  .ask-rows { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--color-line); max-width: none; }
+  .ask-row { display: flex; align-items: flex-start; gap: 4px 20px; margin: 0; padding: 12px 0; border-bottom: 1px solid var(--color-line); }
+  .ask-row-n { flex: none; min-width: 27px; color: var(--color-muted); font-variant-numeric: tabular-nums; }
+  .ask-row-main { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .ask-row-main > p { margin: 0; }
+  .ask-row-main > p:not([hidden]) + p { margin-top: 4px; }
+  .ask-row-title { font-weight: 600; }
+  .ask-row-text { white-space: pre-line; }
+  .ask-row-more { font-size: 15px; color: var(--color-muted); }
+  .ask-row-acts { flex: none; display: flex; gap: 18px; margin-top: -10px; font-size: 15px; }
+  .ask-edit { display: grid; gap: 6px; }
+  .ask-edit label { font-size: 15px; font-weight: 600; }
+  .ask-edit .fold { margin: 4px 0; }
+  .ask-edit .fold > div { display: grid; gap: 6px; padding: 6px 0; }
+  .ask-edit .btn { justify-self: start; }
+  .ask .ask-summary { margin: 14px 0 0; }
+  /* Inside a sentence the link keeps the line height: its 44px target reaches over the lines next to it. */
+  .ask-summary .ask-link { display: inline; min-height: 0; padding-block: calc(22px - 0.75em); margin-block: calc(0.75em - 22px); }
+
+  /* The parts under the form. */
+  .ask-part { margin-top: 32px; padding-top: 22px; border-top: 1px solid var(--color-line); }
+  .ask-part > h2 { margin: 0 0 10px; font-size: 20px; }
+  .ask-part > ol { margin: 0; padding-left: 1.4rem; list-style: decimal; }
+  .ask-part > ol > li { margin: 6px 0; }
+  .ask-part > p { margin: 6px 0 0; }
+  .ask-part > .rows { margin-top: 14px; }
+  .ask-part > .rows > li:last-child { border-bottom: 0; }
+  .ask-part > .btn { margin-top: 14px; }
+  .ask-example-q { font-weight: 600; }
+  .ask-note-quote { flex-basis: 100%; color: var(--color-ink); overflow-wrap: anywhere; }
+
+  .ask-main > .fold { margin-top: 14px; }
+  .ask-fold { padding: 6px 0 14px; }
+  .ask-fold > :first-child { margin-top: 0; }
+  .ask-fold :is(p, ul) { margin: 10px 0; }
+  .ask-fold ul { padding-left: 1.2rem; list-style: disc; }
+  .ask-fold li { margin: 6px 0; }
+  .ask-invite { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 16px; }
+  .ask-invite input { flex: 0 1 22rem; width: auto; min-width: 0; min-height: 44px; }
+
+  @media (max-width: 699px) {
+    .ask-box, .ask[data-lane="trusted"] .ask-box { min-height: 8.5rem; }
+    .ask .ask-who { gap: 0 14px; }
+    .ask .ask-names { gap: 0 16px; }
+    .ask-names legend { margin-right: 16px; }
+    .ask-go .btn, .ask-invite input, .ask-invite .btn { flex: 1 1 100%; }
+    .ask-part { margin-top: 26px; }
+    .ask-row { flex-wrap: wrap; }
+    .ask-row-main { flex-basis: 0; }
+    .ask-row-acts { flex-basis: 100%; margin: -4px 0 -8px; padding-left: 47px; }
+    .ask-row.is-open .ask-row-n { display: none; }
+  }
+}

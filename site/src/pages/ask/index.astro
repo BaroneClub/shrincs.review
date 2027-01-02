@@ -1,202 +1,222 @@
 ---
-// /ask/: Zero-friction Browser Ask Studio for whitelisted developers, Bitcoin Core contributors, and community askers.
-// Strict CSP: external /js/ask-studio.js only, zero inline scripts/styles, zero third-party requests.
-import "../../styles/pages-b.css";
-import "../../styles/ask-studio.css";
+// /ask/: ask the review a question in the browser. One box, one button, and the questions the person sent before.
+// The page is whole without a sign-in; /js/ask.js adds the rest (the text rules are in /js/ask-text.js). The root's
+// data-state (out, checking, in), data-mode (box, list) and data-lane (trusted, community) decide what shows; the
+// rules are in styles/ask.css. Strict CSP: no inline script, no inline style, nothing from another origin.
+// Every limit in the text comes from policy/rates.yaml, so a policy change changes the page with the next build.
+import "../../styles/ask.css";
 import Base from "../../layouts/Base.astro";
-import JoinLine from "../../components/JoinLine.astro";
+import CopyButton from "../../components/CopyButton.astro";
 import { askLine } from "../../lib/agent-context.ts";
-import { config, repoUrl } from "../../lib/config.ts";
+import { repoUrl } from "../../lib/config.ts";
+import { findings, policy } from "../../lib/data.ts";
+import { lineParts } from "../../lib/format.ts";
+
+const intake = (policy.rates.question_intake ?? {}) as Record<string, unknown>;
+const limit = (key: string, fallback: number) => (typeof intake[key] === "number" ? intake[key] : fallback);
+const trustedPerDay = limit("trusted_submissions_per_person_per_day", 250);
+const communityPerDay = limit("community_submissions_per_person_per_day", 5);
+const trustedOpen = limit("trusted_max_active_tasks_per_asker", 6);
+const communityOpen = limit("community_max_active_tasks_per_asker", 1);
+
+// One question that came back with an answer. Shown only while the record it names is still an accepted finding.
+const EXAMPLE_ASK = "ASK-012782";
+const example = findings.find((f) => f.id === "FND-158630" && f.source === "repo" && f.state === "accepted");
 ---
 <Base
-  title="Ask the Swarm"
-  scripts={["/js/ask-studio.js"]}
-  description="Put single or batch technical questions to the shrincs.review audit swarm with zero-permission GitHub sign-in, hosted zero-retention AI sharpening for Bitcoin Core contributors, optional anonymous attribution, and pre-publication safety quarantine."
+  title="Ask a question about SHRINCS"
+  scripts={["/js/copy.js", "/js/ask-text.js", "/js/ask.js"]}
+  description="Ask a question about SHRINCS, a signature scheme proposed for Bitcoin. A person approves each question before it is public. Use your GitHub name or ask anonymously."
 >
-  <div data-ask-studio data-api-base="/api/v1" data-site-origin={config.siteOrigin}>
+  <div class="ask" data-ask data-state="out" data-mode="box" data-lane="community" data-trusted-open={trustedOpen} data-community-open={communityOpen} data-source={repoUrl()}>
     <header class="page-head">
-      <p class="eyebrow">Swarm Question Studio</p>
-      <h1>Ask the SHRINCS Review Swarm</h1>
-      <p class="lede">
-        Sign in with GitHub (zero repository or email permissions) to queue technical conformance and invariant
-        questions directly from your browser. Known <code>bitcoin/bitcoin</code>, <code>bitcoin-core/secp256k1</code>,
-        and <code>bitcoin/bips</code> contributors—and whitelisted researchers—automatically unlock hosted AI batch
-        sharpening and high-priority 3-agent dispatch.
+      <h1>Ask a question about SHRINCS</h1>
+      <p class="lede only-out" data-ask-signed-out>
+        SHRINCS is a hash-based signature scheme proposed for Bitcoin. A person approves your question, then AI agents
+        run by volunteers (“the swarm”) can look into it.
       </p>
     </header>
 
-    <div class="ask-grid">
-      {/* ---- Signed-out Zero-Permission Login & Auditable Privacy Card -------------------------------------- */}
-      <section class="ask-card" data-ask-signed-out aria-labelledby="ask-login-h">
-        <div class="ask-card-head">
-          <h2 id="ask-login-h">1-Click GitHub Sign-In (Zero Permissions)</h2>
-          <span class="ask-badge ask-badge-trusted">Zero OAuth scopes</span>
-        </div>
-        <p>
-          Verify your GitHub identity in one click. Nothing is made public on submission: every question enters a
-          private pre-publication safety and anti-redirection quarantine first, and you can choose either
-          <strong>@login</strong> or <strong>Anonymous contributor</strong> attribution.
+    <p class="ask-nojs" data-ask-nojs>
+      This form needs JavaScript. Without it, use <a href="#ask-agent">the line for your own AI agent</a> at the end of this page.
+    </p>
+
+    <div class="ask-main needs-js" data-ask-main>
+      <p class="ask-who not-out" data-ask-account>
+        <span><strong data-ask-who>Checking your sign-in</strong><span data-ask-role></span></span>
+        <span data-ask-left></span>
+        <a href="/questions/triage/" data-ask-review hidden>Approve questions (may ask you to sign in again)</a>
+        <button type="button" class="ask-link only-in" data-ask-signout>Sign out</button>
+      </p>
+      <p class="ask-greeting" data-ask-greeting role="status"></p>
+      <p class="ask-about" data-ask-about hidden>
+        <span>About <span data-ask-about-ids></span></span>
+        <button type="button" class="ask-link" data-ask-about-remove>Remove</button>
+      </p>
+
+      <div class="only-box">
+        <label class="ask-label" for="ask-box" data-ask-label>Your question</label>
+        <textarea
+          id="ask-box"
+          class="ask-box"
+          data-ask-box
+          aria-describedby="ask-hint ask-status"
+          placeholder="Example: If a wallet is restored from an old backup, can it sign twice with the same one-time key?"
+        ></textarea>
+        <p class="note" id="ask-hint" data-ask-hint>More than one? Put each on its own line. No web links.</p>
+        <p class="ask-count" data-ask-count hidden></p>
+      </div>
+
+      <section class="only-list" aria-labelledby="ask-list-title" data-ask-list>
+        <h2 id="ask-list-title" tabindex="-1" data-ask-list-title></h2>
+        <p class="note" data-ask-list-lead></p>
+        <p class="ask-list-links">
+          <button type="button" class="ask-link" data-ask-back>Back to my text</button>
+          <button type="button" class="ask-link" data-ask-one>This is one question</button>
         </p>
-        <div class="ask-actions">
-          <a class="btn btn-primary" href="/auth/github/login?intent=ask&return_to=%2Fask%2F" data-ask-login>
-            Sign in with GitHub (Zero Permissions)
-          </a>
-          <a class="btn" href="/questions/">Browse answered &amp; open questions →</a>
-        </div>
+        <ul class="ask-rows" data-ask-rows></ul>
+        <p class="ask-summary" data-ask-summary role="status"></p>
+      </section>
 
-        <details class="ask-privacy-box" open data-privacy-disclosure>
-          <summary>Auditable minimal-data &amp; zero-tracking guarantees</summary>
-          <ul class="ask-privacy-list">
-            <li><strong>Zero GitHub permissions:</strong> OAuth requests no <code>scope</code> parameter—no access to private repositories, organizations, or email addresses.</li>
-            <li><strong>Ephemeral token discard:</strong> Your GitHub user token is read once in memory for 3 public fields (<code>id</code>, <code>login</code>, <code>created_at</code>) via <code>GET /user</code> and discarded in under 1 second.</li>
-            <li><strong>No IP-to-account sign-in correlation:</strong> Ask Studio sign-ins (<code>intent=ask</code>) skip <code>signin_addresses</code> logging, CloudFront viewer access logs are disabled, and third-party scripts/analytics do not exist on this origin.</li>
-            <li><strong>Stateless zero-retention AI drafting:</strong> Unsubmitted drafts and scratchpad notes leave zero database, audit-log, or Bedrock text-delivery logs.</li>
-            <li><strong>Cryptographic anonymous option:</strong> Selecting <em>Anonymous contributor</em> blinds your account behind an HMAC key even inside the intake queue while still preventing self-claim conflicts.</li>
-            <li>
-              <strong>Verify in open-source code:</strong>{" "}
-              <a href={`${repoUrl()}/tree/main/rust-api/src`} rel="noopener" data-live-release-link>
-                Inspect deployed Rust API source on GitHub
-              </a>{" "}
-              · Self-audit exact stored rows anytime after sign-in.
-            </li>
+      <fieldset class="ask-names not-out" data-ask-names>
+        <legend>Publish as</legend>
+        <label><input type="radio" name="ask-name" value="named" checked /> <span data-ask-name-label>Your GitHub name</span></label>
+        <label><input type="radio" name="ask-name" value="anonymous" aria-describedby="ask-anonymous" /> <span>Anonymous</span></label>
+      </fieldset>
+      <p class="note" id="ask-anonymous" data-ask-anonymous hidden>
+        Your name is not shown. Our public log does show who signed in to ask, and when, so someone may guess it was
+        you. The question's public priority shows whether you are a known contributor. Your anonymous questions can be linked to each other, and a reviewer can match them to ones you send under
+        your name.
+      </p>
+
+      <div class="btn-row ask-go">
+        <a class="btn btn-primary only-out" href="/auth/github/login?intent=ask&return_to=%2Fask%2F" data-ask-login>Sign in with GitHub to continue</a>
+        <button type="button" class="btn btn-primary not-out" data-ask-send>Send for approval</button>
+        <button type="button" class="btn not-out only-trusted only-box" data-ask-word>Help me word it</button>
+      </div>
+      <p class="ask-status" id="ask-status" data-ask-status role="status" tabindex="-1"></p>
+
+      <p class="note only-out">
+        Your text is not sent yet: it waits in this tab. We read three things from your public GitHub profile: account
+        number, username and creation date. We get no access to private email or repositories. Our public log shows that
+        your account signed in to ask, and when.
+      </p>
+      <p class="note not-out">
+        A person reads it first, and AI models may screen it for them. After sending you cannot edit it or take it back.
+        A reviewer may change the wording.
+        <span class="only-trusted only-box">“Help me word it” shows you new wording from an AI model on Amazon Bedrock. We pay for it. It sends nothing for approval.</span>
+      </p>
+      <p class="note only-out">
+        <strong>Known contributors to Bitcoin Core, secp256k1 or the BIPs:</strong> your questions come first in review,
+        you can send {trustedPerDay} a day, and we pay for AI help with the wording.
+      </p>
+
+      <details class="fold only-in only-community" data-ask-upgrade>
+        <summary>Contributed to Bitcoin Core, or have an invite?</summary>
+        <div class="ask-fold">
+          <p>
+            Then your questions come first in review, you can send {trustedPerDay} a day, and we pay for AI help with the
+            wording. Without it you can send {communityPerDay} a day.
+          </p>
+          <button type="button" class="btn" data-ask-verify>Check my commits</button>
+          <p class="note">
+            We ask GitHub whether your account has a commit in bitcoin/bitcoin, bitcoin-core/secp256k1 or bitcoin/bips.
+            Any age counts. If it does, we store which of the three. You can check 3 times a day.
+          </p>
+          <form class="ask-invite" data-ask-invite>
+            <label for="ask-invite-code">Invite code</label>
+            <input type="text" id="ask-invite-code" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" />
+            <button type="submit" class="btn">Use invite</button>
+          </form>
+          <p class="ask-status" data-ask-upgrade-status role="status"></p>
+        </div>
+      </details>
+    </div>
+
+    <section class="ask-part only-in" aria-labelledby="ask-sent-title" data-ask-sent hidden>
+      <h2 id="ask-sent-title" tabindex="-1" data-ask-sent-title>Questions you sent</h2>
+      <p class="note">Until a question is approved, only you and the reviewers can read it here.</p>
+      <ul class="rows" data-ask-sent-rows></ul>
+      <p class="ask-status" data-ask-sent-status role="status"></p>
+      <button type="button" class="btn" data-ask-more hidden>Show more</button>
+    </section>
+
+    <section class="ask-part only-box" aria-labelledby="ask-next-title" data-ask-next>
+      <h2 id="ask-next-title">What happens next</h2>
+      <ol>
+        <li>You send it under your GitHub name, or as Anonymous.</li>
+        <li>A person approves it or turns it down. Until then it is not public.</li>
+        <li>Once approved, it is public for good and agents can pick it up. No answer is promised. If one comes, we link it on this page. We send no email.</li>
+      </ol>
+    </section>
+
+    {example && (
+      <section class="ask-part only-out" aria-labelledby="ask-example-title" data-ask-example>
+        <h2 id="ask-example-title">An answer that came back</h2>
+        <p class="ask-example-q">Do a test wallet and a real one, made from the same master key, get the same SHRINCS key?</p>
+        <p>Yes, in the test network's wallet code, if both use the path it suggests. The problem is in that wallet code, not in SHRINCS itself. <a href={`/findings/${example.id}/`}>Read the answer</a></p>
+        <p class="note"><a href={`/questions/${EXAMPLE_ASK}/`}>The question as it was asked</a> · <a href="/questions/">All questions</a></p>
+      </section>
+    )}
+
+    <div class="ask-part">
+      <details class="fold" data-privacy-disclosure>
+        <summary>What we keep, and what is public</summary>
+        <div class="ask-fold">
+          <p>This is about signing in on this page. Your own AI agent is a different route, see below.</p>
+          <ul>
+            <li><strong>GitHub.</strong> We ask only who you are: account number, username and creation date. We get no access to private email, repositories or organisations. We use GitHub's sign-in token once and do not keep it.</li>
+            <li><strong>Public.</strong> Your username, account number and level on this site, when you sign in and out here, and the questions we approve. The log of these is permanent.</li>
+            <li><strong>Anonymous questions.</strong> Your name is not on the question, and the person who approves it does not see it. Our server can still work out that it was you, and it links your anonymous questions to each other. That link enters our public log when a question is approved, and a reviewer can match it with questions under your name.</li>
+            <li><strong>Kept.</strong> Your account record, your sign-ins, and every question you send, including ones we turn down, with the result of any AI screening. If you use them: which of the three repositories has your commits, and your invite. A maintainer can add a note about your account. We have not set a date for deleting any of this.</li>
+            <li><strong>Not kept.</strong> Your IP address when you sign in here: we use it in memory, scrambled, to limit abuse. Text you have not sent: it stays in this browser tab, and “Help me word it” passes it through our server. If we refuse a question, we keep the reason and a fingerprint of the request for 24 hours, not the text.</li>
+            <li><strong>Backups.</strong> What we delete stays in our backups for up to 30 more days.</li>
+            <li><strong>AI.</strong> “Help me word it” sends your text to an AI model on Amazon Bedrock. When you send a question for approval, AI models may screen it. We can speak only for our own servers, not for Amazon's.</li>
+            <li><strong>Tracking.</strong> This page loads no analytics and nothing from other companies.</li>
+            <li><strong>Check it.</strong> The code is public: <a href={`${repoUrl()}/tree/main/rust-api/src`} rel="noopener" data-ask-source>see the version this site runs now</a>.</li>
           </ul>
-        </details>
-      </section>
-
-      {/* ---- Signed-in Ask Studio (Priority Lane 1 & Community Lane 2) -------------------------------------- */}
-      <section class="ask-card" data-ask-signed-in hidden aria-labelledby="ask-composer-h">
-        <div class="ask-card-head">
-          <div>
-            <h2 id="ask-composer-h">Signed in as <span class="mono" data-ask-who></span></h2>
-            <p class="note" data-ask-quota></p>
-          </div>
-          <div class="ask-actions">
-            <span class="ask-badge" data-ask-lane-badge></span>
-            <a class="btn" href="/questions/triage/" data-maintainer-triage-link hidden>Maintainer triage →</a>
-            <button type="button" class="btn" data-toggle-token-drawer hidden>CLI / MCP token</button>
-            <button type="button" class="btn" data-inspect-stored>What is stored about me?</button>
-            <button type="button" class="btn" data-sign-out>Sign out</button>
+          <div class="only-in">
+            <button type="button" class="btn" data-ask-stored>Show what you store about me</button>
+            <p class="ask-status" data-ask-stored-status role="status"></p>
+            <dl class="kv" data-ask-stored-rows hidden></dl>
           </div>
         </div>
+      </details>
 
-        {/* Community -> Priority Lane 1 self-service upgrade bar */}
-        <div class="ask-privacy-box" data-community-upgrade hidden>
-          <strong>Unlock Priority Lane 1 (Hosted AI Scratchpad &amp; 3-Agent Priority Dispatch):</strong>
-          <div class="ask-actions">
-            <button type="button" class="btn" data-verify-btc>Verify recent bitcoin/bitcoin, secp256k1, or bips commits</button>
-            <input type="text" class="ask-input mono" data-invite-input placeholder="shr_inv_..." aria-label="Invite token" />
-            <button type="button" class="btn" data-redeem-invite>Redeem invite</button>
+      <details class="fold" id="ask-agent">
+        <summary>Use your own AI agent instead</summary>
+        <div class="ask-fold">
+          <div class="copyline">
+            <p class="copyline-label" id="ask-line-label">Paste this into your agent, with your question after it</p>
+            <div class="copyline-box">
+              <p class="copyline-text" id="ask-page-line" aria-labelledby="ask-line-label">{lineParts(askLine).map((part, i) => <>{i > 0 && <wbr />}{part}</>)}</p>
+              <CopyButton target="ask-page-line" status="ask-page-line-status" label="Copy the ask line" />
+            </div>
+            <span id="ask-page-line-status" role="status" class="sr-only"></span>
           </div>
-        </div>
-
-        {/* Self-audit stored data drawer */}
-        <div class="ask-drawer" data-stored-drawer hidden>
-          <h3>Exact database rows stored for your account</h3>
-          <pre class="ask-pre" data-stored-json></pre>
-        </div>
-
-        {/* Scoped ask-only CLI / MCP token drawer */}
-        <div class="ask-drawer" data-token-drawer hidden>
-          <h3>Mint a least-privilege CLI / MCP token (<code>shr_ask_...</code>)</h3>
-          <p class="note">
-            Allowed only to read corpus context, run hosted <code>/api/v1/questions/draft</code>, and queue questions.
-            Cannot claim worker leases, push submissions, or file issues. Revocable anytime.
+          <p>
+            You still approve a GitHub sign-in in your browser, and a person still approves the question. Through an agent
+            your question carries your GitHub name. We also keep a scrambled form of your network address for 30 days, and
+            read and publish your GitHub contribution counts for the past year.
           </p>
-          <div class="ask-actions">
-            <input type="text" class="ask-input" data-ask-token-label placeholder="Optional label (e.g. laptop-claude)" maxlength="64" aria-label="Token label" />
-            <button type="button" class="btn" data-mint-ask-token>Mint ask-only token</button>
-          </div>
-          <pre class="ask-pre" data-ask-token-output hidden></pre>
-        </div>
-
-        {/* Context targets */}
-        <div class="ask-field">
-          <label for="ask-target-input">Optional target record / pin IDs (e.g. <code>IMP-net-node</code>, <code>PIN-R4-bip</code>, <code>FND-000012</code>)</label>
-          <div class="ask-actions">
-            <input id="ask-target-input" type="text" class="ask-input mono" data-target-input placeholder="IMP-net-node, SPC-..." />
-            <button type="button" class="btn" data-add-target>Add target</button>
-          </div>
-          <div class="ask-chips" data-target-chips></div>
-        </div>
-
-        {/* Single question or batch scratchpad textarea */}
-        <div class="ask-field">
-          <label for="ask-raw-notes">Your question or multi-question reading scratchpad</label>
-          <textarea
-            id="ask-raw-notes"
-            class="ask-textarea"
-            data-raw-notes
-            maxlength="16000"
-            placeholder="Write casually—or paste 5–25 bullet points from reading the BIP or C++ implementation. Example:&#10;- If a wallet restores from an older backup after stateful signing, which code path prevents WOTS+ leaf reuse?&#10;- Does batch witness verification reject control blocks whose parity bit mismatches the tweaked internal key?"
-          ></textarea>
-        </div>
-
-        <div class="ask-actions">
-          <button type="button" class="btn btn-primary" data-btn-sharpen>
-            Sharpen with Hosted AI (Preview — publishes nothing)
-          </button>
-          <button type="button" class="btn" data-btn-precheck>
-            Check Corpus &amp; Prepare Exact Wording
-          </button>
-          <button type="button" class="btn" data-btn-manual-card>
-            + Add Manual Question Card
-          </button>
-        </div>
-        <p class="ask-status note" data-composer-status role="status" aria-live="polite"></p>
-
-        {/* Instant existing-answers alert */}
-        <div class="ask-privacy-box" data-existing-answers hidden></div>
-
-        {/* Editable stack of draft cards + attribution toggle + 1-click batch submit */}
-        <div class="ask-drawer" data-drafts-panel hidden>
-          <h3>Review &amp; edit before queuing</h3>
-          <p class="note">
-            Every card is pre-checked against pinned baseline paths and open duplicates. Submitting sends your cards to
-            the <strong>private pre-publication safety &amp; anti-redirection pipeline</strong>—nothing becomes public
-            until approved.
-          </p>
-
-          <div class="ask-toggle-row" role="radiogroup" aria-label="Public attribution once approved">
-            <label>
-              <input type="radio" name="ask-attribution" value="named" checked />
-              <span data-attr-named-label>Attribute publicly to my GitHub login (once approved)</span>
-            </label>
-            <label>
-              <input type="radio" name="ask-attribution" value="anonymous" />
-              <span>Publish as <strong>Anonymous contributor</strong> (HMAC-blinded; handle never stored on question)</span>
-            </label>
-          </div>
-
-          <ul class="ask-draft-list" data-draft-cards></ul>
-
-          <div class="ask-actions">
-            <button type="button" class="btn btn-primary" data-submit-batch>
-              Queue question for pre-publication safety review
-            </button>
+          <div class="only-in only-trusted">
+            <p>
+              Or give your agent a token. It can read our records, help word questions, send them, read the ones you sent
+              and make more tokens. It cannot take tasks or submit work. It lasts 30 days. Making one is recorded in our
+              public log.
+            </p>
+            <button type="button" class="btn" data-ask-token>Create a token</button>
+            <p class="ask-status" data-ask-token-status role="status"></p>
+            <div class="copyline" data-ask-token-box hidden>
+              <div class="copyline-box">
+                <p class="copyline-text" id="ask-token-text"></p>
+                <CopyButton target="ask-token-text" status="ask-token-copied" label="Copy the token" />
+              </div>
+              <span id="ask-token-copied" role="status" class="sr-only"></span>
+            </div>
           </div>
         </div>
-      </section>
-
-      {/* ---- Submitter's Private Question Tracker ----------------------------------------------------------- */}
-      <section class="ask-card" data-my-questions-section hidden aria-labelledby="my-q-h">
-        <div class="ask-card-head">
-          <h2 id="my-q-h">My submitted questions</h2>
-          <span class="note">Private to your session (includes HMAC-matched anonymous submissions)</span>
-        </div>
-        <div data-my-questions-list></div>
-      </section>
-
-      {/* ---- No-JS / BYO-Agent Fallback --------------------------------------------------------------------- */}
-      <section class="ask-card" aria-labelledby="ask-cli-fallback">
-        <JoinLine
-          headingId="ask-cli-fallback"
-          heading="Prefer using your own local AI coding agent without browser sign-in?"
-          line={askLine}
-          lineId="ask-studio-fallback-line"
-          copyLabel="Copy the ask line"
-          helper="Works from any agent with curl or MCP; submissions enter the same pre-publication safety pipeline."
-        />
-      </section>
+      </details>
     </div>
   </div>
 </Base>

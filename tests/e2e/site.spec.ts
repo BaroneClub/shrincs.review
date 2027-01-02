@@ -540,8 +540,8 @@ test("questions asked through the API have their own section on /questions/ and 
   await expect(page.locator("[data-ask-line]")).toHaveText(/^Get https:\/\/\S+\/ask\.txt and help me ask the SHRINCS review this question:\s*$/);
   await expect(page.locator("[data-ask] button[data-copy-target='ask-line']")).toHaveText(/Copy the ask line/);
   await expect(page.locator("[data-ask-how]")).toContainText("POST /api/v1/questions");
-  await expect(page.locator("[data-ask-how]")).toContainText("T1 or above");
-  await expect(page.locator("[data-ask-how]")).toContainText("T0 observers");
+  await expect(page.locator("[data-ask-how]")).toContainText("A person checks your question first, whoever you are.");
+  await expect(page.locator("[data-ask-studio-banner] a")).toHaveAttribute("href", "/ask/");
   // The asker's own page lists the questions they put to the swarm.
   await page.goto("/people/bob-fixture/");
   await expect(page.locator("[data-asked-swarm] a[href='/questions/#ASK-000001']")).toHaveText("ASK-000001");
@@ -549,6 +549,9 @@ test("questions asked through the API have their own section on /questions/ and 
   const askTxt = await (await page.request.get("/ask.txt")).text();
   expect(askTxt).toContain("shrincs.review: ask the swarm a question");
   expect(askTxt).toMatch(/draft_question[\s\S]*REWORD IT[\s\S]*Wait for a yes[\s\S]*auth\/device\/start[\s\S]*ask_question[\s\S]*pending-review/);
+  // Nothing is public before a person approves it, whoever asks.
+  expect(askTxt).toMatch(/a person checks the question before it\s+is public/);
+  expect(askTxt).not.toMatch(/stored publicly|open for the swarm now/);
   await expect(page.locator("[data-discussions-note]")).toContainText("GitHub Discussions are not captured.");
   await expect(page.locator("[data-question-count]")).toContainText("2 asked through the API");
   const section = page.locator("section[data-asked-questions]");

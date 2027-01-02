@@ -894,6 +894,7 @@ test("ask the swarm: the ask line and the read line, each with its own note", as
   await expect(page.locator("#ask-line")).toHaveText("Get https://shrincs.review/ask.txt and help me ask the SHRINCS review this question:");
   await expect(page.locator("#read-line")).toHaveText("Get https://shrincs.review/results.txt and help me read the results of the SHRINCS review.");
   await expect(page.locator("[data-ask] .note")).toContainText("waits for your yes");
+  await expect(page.locator(".ask-intro a")).toHaveAttribute("href", "/ask/");
   await expect(page.locator("[data-read] .note")).toContainText("It sends nothing.");
   // The file the read line points at is served, as plain text.
   const res = await request.get("/results.txt");

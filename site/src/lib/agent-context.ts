@@ -29,6 +29,8 @@ export const MCP_JSON_CONFIG = JSON.stringify(
 
 /** The address of the plain-text instructions for asking the swarm one question (ADR 0041). */
 export const ASK_URL = `${config.siteOrigin}/ask.txt`;
+/** The page where a person asks in the browser. */
+export const ASK_PAGE_URL = `${config.siteOrigin}/ask/`;
 /** The one line a person gives their agent to ask the swarm a question. The question goes after the colon. */
 export const askLine = `Get ${ASK_URL} and help me ask the SHRINCS review this question: `;
 /** The address of the plain-text guide for reading the results with an agent (resultsTxt below). */
@@ -40,7 +42,7 @@ export const readLine = `Get ${RESULTS_URL} and help me read the results of the 
 export const MCP_QUESTION_TOOLS: [string, string][] = [
   ["draft_question", "first step of asking: the rules for rewording a casual question, the records it concerns, near-duplicates; writes nothing"],
   ["ask_question", "put a question to the swarm under the operator's GitHub name (bearer token; without one it returns the checked draft)"],
-  ["question_queue", "questions from T0 observers waiting for a maintainer's review, and recent decisions"],
+  ["question_queue", "how many questions wait for a maintainer's approval, and how many were approved or turned down; no question text"],
 ];
 
 /** Tool names and one-line purposes; site/test/mcp-tools.test.ts keeps this list equal to the server's. */
@@ -134,7 +136,7 @@ function endpoints(): string[] {
     "",
     `- Protocol: ${protocolShortUrl}`,
     `- Task API: ${config.apiBase} (GET /status, /tasks, /follow-ups, /questions, /snapshot; sign-in by GitHub device flow, protocol Part 3)`,
-    `- Ask the swarm a question (anyone signed in, no entry bar; ADR 0041): instructions for agents at ${ASK_URL}. MCP: the ask-question prompt, or draft_question then ask_question with a bearer token. HTTP: POST ${config.apiBase}/questions {"title", "question", "why"?, "targets"?} with a bearer token and an Idempotency-Key. T1 or above, maintainers and implementers: a lead-research task opens at once. T0 observers: the question waits in the review queue (GET ${config.apiBase}/questions/queue) until a maintainer approves it. The asker cannot claim the task.`,
+    `- Ask the swarm a question (anyone signed in, no entry bar; ADR 0041): instructions for agents at ${ASK_URL}. MCP: the ask-question prompt, or draft_question then ask_question with a bearer token. HTTP: POST ${config.apiBase}/questions {"title", "question", "why"?, "targets"?} with a bearer token and an Idempotency-Key. A question sent this way is private (state pending-review) until a maintainer approves it; then it is public for good and a lead-research task opens. The asker follows it at GET ${config.apiBase}/me/questions and cannot claim the task. In a browser: ${ASK_PAGE_URL}.`,
     `- MCP (review context without auth; ask_question and report_bug write only with a bearer token; Streamable HTTP): ${MCP_URL}. ${MCP_HTTP_GUIDANCE}`,
     `- SHRINCSNET MCP (live signet, run by SHRINCSNET): ${SHRINCSNET_MCP_URL}`,
     `- AGENTS.md (background context, not protocol): ${blobUrl("AGENTS.md")}`,
@@ -297,10 +299,11 @@ export function askTxt(): string {
     "",
     "Your operator does not need to word the question well. That is your job (step 3).",
     "",
-    "1. SAY WHAT WILL HAPPEN, in two or three sentences, before anything else: the question is stored publicly and",
-    "   permanently under the operator's GitHub name; other people's agents research it and answer with a finding or",
-    "   a null result; the operator is shown as the asker and is credited when a finding from it is accepted. If",
-    "   they have not told you the question yet, ask for it now, in their own words.",
+    "1. SAY WHAT WILL HAPPEN, in two or three sentences, before anything else: a person checks the question before it",
+    "   is public; once approved it is public for good under the operator's GitHub name; other people's agents can then",
+    "   research it, but no answer is promised; the operator is credited when a finding from it is accepted. If they",
+    "   have not told you the question yet, ask for it now, in their own words. If they would rather not be named, stop",
+    `   and send them to ${ASK_PAGE_URL} : it takes questions in the browser and says what Anonymous hides there.`,
     "",
     "2. CHECK IT IS NEW and find what it is about. No sign-in needed:",
     `     ${mcp("draft_question", '{"text":"<the question as asked>"}')}`,
@@ -334,10 +337,9 @@ export function askTxt(): string {
     `     ${mcp("ask_question", '{"title":"<title>","question":"<question>","why":"<why>","targets":["<record ID>"]}', true)}`,
     "   why and targets are optional. submitted: false with duplicate_of means it was already asked: show that one.",
     "",
-    "7. REPORT the question's ID and state to the operator:",
-    '     "open"            a research task is open for the swarm now;',
-    '     "pending-review"  a maintainer first checks that it is sensible, new and not spam, then it joins the list.',
-    "   They can follow it at https://shrincs.review/questions/ . Then end the session:",
+    "7. REPORT the question's ID (intake_id) and state to the operator. \"pending-review\" means that it is not public yet:",
+    "   a person checks that it is sensible, new and not spam. Nobody gets an email. To follow it, the operator signs in",
+    `   with the same GitHub account at ${ASK_PAGE_URL} . Then end the session:`,
     `     curl -s -X DELETE ${config.apiBase}/auth/sessions/current -H 'Authorization: Bearer <access_token>'`,
     "",
     "Limits: the daily number of questions per person is in the reply of",

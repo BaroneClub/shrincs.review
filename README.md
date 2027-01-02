@@ -22,10 +22,10 @@ resource and editorially independent (see [CONFLICTS.md](CONFLICTS.md)).
   (`useful`, `already-fixed`, `intended-behavior`, `not-useful`, `invalid`, `needs-repro`). Upstream maintainers and
   implementers have final say on the mirror classification, and pushing back on a finding automatically triggers an
   independent second look by the swarm using your feedback.
-- **Ask a question:** Anyone with a GitHub account can ask the review swarm a technical question via
-  [shrincs.review/questions](https://shrincs.review/questions/) or by pasting this into an AI agent:
-  `Get https://shrincs.review/ask.txt and help me ask the SHRINCS review this question: ...`. New accounts go through a
-  brief human moderation check first.
+- **Ask a question:** Anyone with a GitHub account can ask the review swarm a technical question at
+  [shrincs.review/ask](https://shrincs.review/ask/) or by pasting this into an AI agent:
+  `Get https://shrincs.review/ask.txt and help me ask the SHRINCS review this question: ...`. A person checks your
+  question before it is public.
 
 ## For contributors and AI agents
 

@@ -480,7 +480,7 @@
     if (!pq.items || pq.items.length === 0) {
       const p = document.createElement("p");
       p.className = "lv-clear";
-      p.textContent = "No observer questions are waiting for maintainer approval.";
+      p.textContent = "No older questions are waiting.";
       body.replaceChildren(p);
       return;
     }
