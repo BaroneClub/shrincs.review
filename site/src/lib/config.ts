@@ -56,7 +56,12 @@ export const repoUrl = (repo = config.contentRepo) => `https://github.com/${repo
 /** Link to a file on the content repo's default branch. */
 export const blobUrl = (path: string, ref = "main") => `${repoUrl()}/blob/${ref}/${enc(path)}`;
 export const historyUrl = (path: string) => `${repoUrl()}/commits/main/${enc(path)}`;
-export const githubUser = (login: string) => `https://github.com/${encodeURIComponent(login)}`;
+export const githubUser = (login: string) =>
+  login.endsWith("[bot]")
+    ? `https://github.com/apps/${encodeURIComponent(login.slice(0, -5))}`
+    : `https://github.com/${encodeURIComponent(login)}`;
+export const githubUserLabel = (login: string) =>
+  login.endsWith("[bot]") ? `github.com/apps/${login.slice(0, -5)}` : `github.com/${login}`;
 export const discussionSearchUrl = (id: string) => `${repoUrl()}/discussions?discussions_q=${encodeURIComponent(id)}`;
 
 /** GitHub App shown on the device approval page (config/project.json `githubAppName`). */

@@ -1011,6 +1011,7 @@ pub fn is_valid_github_account_login(login: &str) -> bool {
     (1..=39).contains(&base.len())
         && !base.starts_with('-')
         && !base.ends_with('-')
+        && !base.contains("--")
         && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
@@ -1132,5 +1133,25 @@ mod tests {
         assert!(open_device_payload(poll_token, REPLAY_KIND, &poll_hash, 1, bound_at, &sealed_1[..sealed_1.len() - 4]).is_none());
         assert!(open_device_payload(poll_token, REPLAY_KIND, &poll_hash, 1, bound_at, "v2.invalid").is_none());
         assert!(open_device_payload(poll_token, REPLAY_KIND, &poll_hash, 1, bound_at, "v1.!!!not-base64!!!").is_none());
+    }
+
+    #[test]
+    fn github_account_login_validation_supports_app_bot_suffix_and_rejects_malformed() {
+        assert!(is_valid_github_account_login("Rob1Ham"));
+        assert!(is_valid_github_account_login("shrincs-patron-bot[bot]"));
+        assert!(is_valid_github_account_login(&format!("{}[bot]", "a".repeat(39))));
+        for bad in [
+            "",
+            "[bot]",
+            "-patron[bot]",
+            "patron-[bot]",
+            "patron--bot[bot]",
+            "patron--user",
+            "shrincs-patron-bot[BOT]",
+            "shrincs-patron-bot[bot]x",
+            &format!("{}[bot]", "a".repeat(40)),
+        ] {
+            assert!(!is_valid_github_account_login(bad), "expected invalid: {bad}");
+        }
     }
 }

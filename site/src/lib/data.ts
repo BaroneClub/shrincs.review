@@ -1,6 +1,6 @@
 // Loads repo content, policy and the API snapshot once per build and derives everything pages need.
 // Derived status always comes from @shrincs/checker (REQ-311, REQ-5101); this module only joins and indexes.
-import { GITHUB_LOGIN_RE, profileKeys } from "./profile-urls.ts";
+import { GITHUB_ACCOUNT_LOGIN_RE, GITHUB_LOGIN_RE, profileKeys } from "./profile-urls.ts";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -127,13 +127,13 @@ function person(id: number): PersonInfo {
 function noteLogin(id: unknown, login: unknown) {
   if (typeof id !== "number" || !Number.isFinite(id)) return;
   const p = person(id);
-  if (!p.login && typeof login === "string" && GITHUB_LOGIN_RE.test(login)) p.login = login;
+  if (!p.login && typeof login === "string" && GITHUB_ACCOUNT_LOGIN_RE.test(login)) p.login = login;
 }
 export const snapshotPeopleById = new Map<number, SnapshotPerson>();
 for (const sp of snapshot.people) {
   if (!snapshotPeopleById.has(sp.id)) snapshotPeopleById.set(sp.id, sp);
   const p = person(sp.id);
-  if (typeof sp.login === "string" && GITHUB_LOGIN_RE.test(sp.login)) p.login = sp.login;
+  if (typeof sp.login === "string" && GITHUB_ACCOUNT_LOGIN_RE.test(sp.login)) p.login = sp.login;
   p.tier = sp.tier;
   p.badge = sp.badge;
   p.maintainer = sp.maintainer;

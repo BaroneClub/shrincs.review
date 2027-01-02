@@ -14,7 +14,7 @@ import Time from "../../components/Time.astro";
 import {
   activeLeasesByHolder, agentsOf, allPeopleIds, askedByAsker, findingsByPerson, findingsOfQuestion, formatPoints, ledgerEntriesOf, otherWorkOf, peopleFileByUid, personInfo, pointsOf, repo, reviewMatch, reviewMatchLabel, snapshotPeopleById, snapshotTime,
 } from "../../lib/data.ts";
-import { githubUser, repoUrl } from "../../lib/config.ts";
+import { githubUser, githubUserLabel, repoUrl } from "../../lib/config.ts";
 import { explainLedgerEntry } from "@shrincs/checker";
 import { partitionShardedRoute, samplePages } from "../../lib/route-partition.ts";
 const issueUrl = (n: number) => `${repoUrl()}/issues/${n}`;
@@ -82,7 +82,7 @@ const tp = tpLive
     <h1>{login}</h1>
   </div>
   <dl class="kv pp-facts" data-person-facts>
-    <div><dt>GitHub</dt><dd>{p.login ? <a href={githubUser(p.login)}>github.com/{p.login}</a> : "Login not known yet"}</dd></div>
+    <div><dt>GitHub</dt><dd>{p.login ? <a href={githubUser(p.login)}>{githubUserLabel(p.login)}</a> : "Login not known yet"}</dd></div>
     <div><dt>Numeric ID</dt><dd><span class="mono">{id}</span> (stable link: <a href={`/people/u${id}/`} class="mono">/people/u{id}/</a>)</dd></div>
     <div><dt>Tier</dt><dd data-tier>{p.tier ?? p.exception?.tier ?? "Not reported by the task API"}{p.tier_source === "exception" && <span data-tier-exception> (tier by exception{p.exception && <>, until <Time iso={p.exception.expires} />, <a href={issueUrl(p.exception.issue)}>request #{p.exception.issue}</a></>})</span>}{p.probation && " (on probation for finding leases)"}</dd></div>
     <div><dt>Tier inputs</dt><dd>{Object.keys(p.tier_inputs).length ? Object.entries(p.tier_inputs).map(([k, v], i) => <>{i > 0 && "; "}<span class="mono">{k}</span>: {String(v)}</>) : "Not reported"}</dd></div>

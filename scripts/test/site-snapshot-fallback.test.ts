@@ -107,6 +107,28 @@ describe("snapshot shape check", () => {
     expect(snapshotProblems({ ...blank, ledger: [{}] }, { contentHasTasks: false }, now)).toEqual(["people is empty but the project has people"]);
     expect(snapshotProblems(blank, { contentHasTasks: false, previous: { tasks: 0, people: 2 } }, now)).toEqual(["people is empty but the project has people"]);
   });
+  it("accepts GitHub App [bot] account logins (e.g. shrincs-patron-bot[bot]) in people while rejecting malformed logins", () => {
+    const basePeople = fresh.people as Record<string, unknown>[];
+    const patronBot = { id: 371287061, login: "shrincs-patron-bot[bot]", tier: "T1" };
+    const maxLenBot = { id: 371287062, login: `${"a".repeat(39)}[bot]`, tier: "T1" };
+    expect(snapshotProblems({ ...fresh, people: [...basePeople, patronBot, maxLenBot] }, ctx, now)).toEqual([]);
+    for (const badLogin of [
+      "[bot]",
+      "-patron[bot]",
+      "patron-[bot]",
+      "patron--bot[bot]",
+      "shrincs-patron-bot[BOT]",
+      "shrincs-patron-bot[bot]extra",
+      `${"a".repeat(40)}[bot]`,
+      "bad/login",
+      "",
+    ]) {
+      expect(
+        snapshotProblems({ ...fresh, people: [...basePeople, { id: 371287063, login: badLogin, tier: "T1" }] }, ctx, now),
+        badLogin,
+      ).toEqual(["invalid person"]);
+    }
+  });
   it("validates mirrors.publications[].github_url strictly when mirrors is present", () => {
     const validPub = { github_url: "https://github.com/shrincsnet/review-libshrincs/issues/12" };
     const validPull = { github_url: "https://github.com/shrincsnet/review-bitcoin-dev/pull/7" };

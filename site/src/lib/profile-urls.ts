@@ -1,4 +1,6 @@
 export const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+/** GitHub user/org login or GitHub App bot login (`<slug>[bot]`, ADR 5101); `[bot]` accounts still use `u<id>` profile URLs. */
+export const GITHUB_ACCOUNT_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\[bot\])?$/;
 
 /**
  * CODEOWNERS-protected maintainers and badge holders claim their named page ahead of unverified accounts; within each

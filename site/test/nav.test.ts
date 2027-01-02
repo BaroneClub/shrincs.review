@@ -3,7 +3,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { profileKeys } from "../src/lib/profile-urls.ts";
+import { GITHUB_ACCOUNT_LOGIN_RE, GITHUB_LOGIN_RE, profileKeys } from "../src/lib/profile-urls.ts";
+import { githubUser, githubUserLabel } from "../src/lib/config.ts";
 import { HEADER_LINKS, JOIN, NAV, backLinkFor, currentFor, entryFor, isEntryPage } from "../src/lib/nav.ts";
 
 // The e2e route list, read from the spec so a route added there is checked here too.
@@ -48,6 +49,23 @@ describe("profile routes", () => {
     expect(keys.get(6456095)).toBe("Rob1Ham");
     expect(keys.get(200)).toBe("u200");
     expect(keys.get(5000)).toBe("badged-dev");
+  });
+
+  it("recognizes GitHub App [bot] logins for attribution while keeping numeric u<id> profile slugs and /apps/ GitHub links", () => {
+    expect(GITHUB_ACCOUNT_LOGIN_RE.test("shrincs-patron-bot[bot]")).toBe(true);
+    expect(GITHUB_LOGIN_RE.test("shrincs-patron-bot[bot]")).toBe(false);
+    expect(GITHUB_ACCOUNT_LOGIN_RE.test("[bot]")).toBe(false);
+    expect(GITHUB_ACCOUNT_LOGIN_RE.test("bad--login[bot]")).toBe(false);
+    const keys = profileKeys([
+      { id: 371287061, login: "shrincs-patron-bot[bot]" },
+      { id: 6456095, login: "Rob1Ham", maintainer: true },
+    ]);
+    expect(keys.get(371287061)).toBe("u371287061");
+    expect(keys.get(6456095)).toBe("Rob1Ham");
+    expect(githubUser("shrincs-patron-bot[bot]")).toBe("https://github.com/apps/shrincs-patron-bot");
+    expect(githubUserLabel("shrincs-patron-bot[bot]")).toBe("github.com/apps/shrincs-patron-bot");
+    expect(githubUser("Rob1Ham")).toBe("https://github.com/Rob1Ham");
+    expect(githubUserLabel("Rob1Ham")).toBe("github.com/Rob1Ham");
   });
 });
 

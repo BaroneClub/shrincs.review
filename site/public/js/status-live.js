@@ -117,6 +117,8 @@
     return span;
   }
 
+  const PROFILE_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+
   function makeLink(href, text, cls = "") {
     if (!isSafeHref(href)) return makeSpan(cls, text);
     const a = document.createElement("a");
@@ -125,6 +127,12 @@
     if (/^https?:\/\//i.test(href)) a.rel = "noopener";
     a.textContent = text;
     return a;
+  }
+
+  function makePersonNode(login) {
+    return typeof login === "string" && PROFILE_SLUG_RE.test(login)
+      ? makeLink(`/people/${encodeURIComponent(login)}/`, login)
+      : String(login ?? "");
   }
 
   function objectHref(id) {
@@ -317,7 +325,7 @@
       const links = document.createElement("div");
       links.className = "lv-item-links";
       links.append(makeLink(item.pr_url, `PR #${item.pr}`));
-      links.append(" · ", makeLink(`/people/${encodeURIComponent(item.author_login)}/`, item.author_login));
+      links.append(" · ", makePersonNode(item.author_login));
       if (item.task) links.append(" · ", makeLink(`/node/${encodeURIComponent(item.task)}/`, item.task));
       top.append(
         links,
@@ -362,7 +370,7 @@
       const links = document.createElement("div");
       links.className = "lv-item-links";
       links.append(makeLink(`/node/${encodeURIComponent(item.task)}/`, item.task));
-      links.append(" · ", makeLink(`/people/${encodeURIComponent(item.holder_login)}/`, item.holder_login));
+      links.append(" · ", makePersonNode(item.holder_login));
       links.append(` · ${item.id}`);
       const tone = item.reason === "overdue" ? "bad" : "pending";
       top.append(links, makeTag(item.reason, tone, "Lease status"));
@@ -484,7 +492,7 @@
       top.className = "lv-item-top";
       const links = document.createElement("div");
       links.className = "lv-item-links";
-      links.append(makeLink("/questions/", q.id), " · ", makeLink(`/people/${encodeURIComponent(q.author_login)}/`, q.author_login));
+      links.append(makeLink("/questions/", q.id), " · ", makePersonNode(q.author_login));
       top.append(links, makeTag(`queued ${fmtAgeMinutes(q.age_minutes)}`, "pending", "Wait time"));
       const title = document.createElement("div");
       title.className = "lv-item-title";
@@ -527,7 +535,7 @@
         " · ",
         makeLink(item.pr_url, `PR #${item.pr}`),
         " · ",
-        makeLink(`/people/${encodeURIComponent(item.author_login)}/`, item.author_login),
+        makePersonNode(item.author_login),
       );
       top.append(
         links,
@@ -675,7 +683,7 @@
       top.append(left, makeTimeEl(ev.at, true));
       const meta = document.createElement("div");
       meta.className = "lv-item-meta";
-      const isSystem = ev.actor.startsWith("system:") || /^u\d+$/.test(ev.actor);
+      const isSystem = !PROFILE_SLUG_RE.test(ev.actor) || /^u\d+$/.test(ev.actor);
       meta.append("Actor: ", isSystem ? ev.actor : makeLink(`/people/${encodeURIComponent(ev.actor)}/`, ev.actor));
       if (ev.new_state) meta.append(` · state ${ev.new_state}`);
       li.append(top, meta);

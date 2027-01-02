@@ -269,6 +269,43 @@ test.describe("live hydration with JavaScript enabled", () => {
     await expect(page.locator('[data-leaderboard-empty] a[href="/join/"]')).toHaveCount(1);
   });
 
+  test("accepts GitHub App [bot] logins in board holders and leaderboard contributors without broken /people/[bot]/ links", async ({ page }) => {
+    await page.route("**/api/v1/board", (route) =>
+      route.fulfill({
+        json: {
+          schema: "shrincs-board/1",
+          generated_at: new Date(now),
+          tasks: [
+            { id: "TASK-000001", slots: 3, active: 2, fulfilled: 2, holders: ["alice-fixture", "shrincs-patron-bot[bot]"], state: "full" },
+            tasks[1],
+            tasks[2],
+          ],
+        },
+      }),
+    );
+    await page.goto("/board/");
+    const row = page.locator('[data-task="TASK-000001"]');
+    await expect(row.locator("[data-holders]")).toContainText("alice-fixture, shrincs-patron-bot[bot]");
+    await expect(row.locator("[data-holders] a")).toHaveCount(1);
+    await expect(row.locator("[data-holders] a")).toHaveAttribute("href", "/people/alice-fixture/");
+    await expect(row.locator("[data-holders] span[data-holder]")).toHaveText("shrincs-patron-bot[bot]");
+
+    const overview = sampleOverview(new Date(now).toISOString(), { entryCount: 16, maxSeq: 16 });
+    overview.contributors.total_count = 3;
+    overview.contributors.rows.push({
+      id: 371287061,
+      login: "shrincs-patron-bot[bot]",
+      profile_key: "u371287061",
+      tier: "T1",
+      centipoints: 0,
+    });
+    await page.route("**/api/v1/leaderboards", (route) => route.fulfill({ json: overview }));
+    await page.goto("/leaderboards/");
+    const botLink = page.locator('[data-contributors] a[data-person="371287061"]');
+    await expect(botLink).toHaveText("shrincs-patron-bot[bot]");
+    await expect(botLink).toHaveAttribute("href", "/people/u371287061/");
+  });
+
   test("leaderboards rejects stale timestamps, regressed watermarks, and 404s without touching static HTML", async ({ page }) => {
     let call = 0;
     await page.route("**/api/v1/leaderboards", (route) => {

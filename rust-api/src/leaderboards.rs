@@ -1120,7 +1120,7 @@ fn cmp_opt_i64_desc(a: Option<i64>, b: Option<i64>) -> Ordering {
 fn note_login(people: &mut BTreeMap<i64, PersonMeta>, id: i64, login: Option<&str>) {
     let p = people.entry(id).or_default();
     if p.login.is_none()
-        && let Some(l) = login.filter(|l| is_valid_github_login(l))
+        && let Some(l) = login.filter(|l| crate::auth::is_valid_github_account_login(l))
     {
         p.login = Some(l.to_owned());
     }
@@ -1352,7 +1352,7 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
     let mut people: BTreeMap<i64, PersonMeta> = BTreeMap::new();
     for (id, login, tier) in ctx.db.all::<(i64, String, String)>("SELECT id, login, tier FROM people ORDER BY id", [])? {
         let p = people.entry(id).or_default();
-        if is_valid_github_login(&login) {
+        if crate::auth::is_valid_github_account_login(&login) {
             p.login = Some(login);
         }
         p.tier = Some(tier);

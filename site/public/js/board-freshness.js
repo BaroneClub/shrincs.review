@@ -40,6 +40,8 @@
   const num = (n) => n.toLocaleString("en-US");
   const plural = (n, word, many) => `${num(n)} ${n === 1 ? word : (many ?? `${word}s`)}`;
   const fulfilledText = (n) => n ? `, ${num(n)} fulfilled` : "";
+  const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+  const ACCOUNT_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\[bot\])?$/;
 
   function updateRow(row, task) {
     const { active, slots, fulfilled, holders, state } = task;
@@ -49,16 +51,23 @@
 
     const names = row.querySelector("[data-holders]");
     // Preserve focus and the static person links when nobody has changed.
-    const previous = [...names.querySelectorAll("a")].map((a) => a.textContent);
+    const previous = [...names.querySelectorAll("a, [data-holder]")].map((a) => a.textContent);
     if (previous.join(",") === holders.join(",") && !names.hasAttribute("data-unknown") && holders.length === active) return;
     names.replaceChildren();
     names.toggleAttribute("data-unknown", holders.length < active);
     if (active && overview) names.append(" · held by ");
     for (const [i, login] of holders.entries()) {
-      const link = document.createElement("a");
-      link.href = `/people/${encodeURIComponent(login)}/`;
-      link.textContent = login;
-      names.append(i ? ", " : "", link);
+      if (LOGIN_RE.test(login)) {
+        const link = document.createElement("a");
+        link.href = `/people/${encodeURIComponent(login)}/`;
+        link.textContent = login;
+        names.append(i ? ", " : "", link);
+      } else {
+        const span = document.createElement("span");
+        span.dataset.holder = "";
+        span.textContent = login;
+        names.append(i ? ", " : "", span);
+      }
     }
     if (holders.length < active) names.append(holders.length ? ", others" : "unlisted contributor");
     if (!active && !overview) names.append("Nobody");
@@ -76,7 +85,7 @@
     for (const task of board.tasks) {
       if (typeof task.id !== "string" || !task.id || tasks.has(task.id) || typeof task.state !== "string" ||
           ![task.active, task.slots, task.fulfilled].every(validCount) || !Array.isArray(task.holders) ||
-          task.holders.length > task.active || !task.holders.every((login) => typeof login === "string" && /^[\w-]+$/.test(login))) {
+          task.holders.length > task.active || !task.holders.every((login) => typeof login === "string" && ACCOUNT_LOGIN_RE.test(login))) {
         throw Error("Invalid board task");
       }
       tasks.set(task.id, task);
@@ -129,7 +138,6 @@
   // ---- Leaderboards live hydration (ADR 2001 static-first, zero innerHTML, fail-closed) ----
 
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
   const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
   const SPAN_RE = /^(?:<1h|\d+h|\d+\.\dd|—)$/;
   const TIER_RE = /^T[0-5]$/;
@@ -167,7 +175,7 @@
   const validPersonBase = (r) =>
     isObj(r) &&
     validPosInt(r.id) &&
-    typeof r.login === "string" && LOGIN_RE.test(r.login) &&
+    typeof r.login === "string" && ACCOUNT_LOGIN_RE.test(r.login) &&
     typeof r.profile_key === "string" && LOGIN_RE.test(r.profile_key);
 
   const validUniqueRows = (list, check) => {
