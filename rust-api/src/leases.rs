@@ -2447,7 +2447,7 @@ pub fn next_task_for_channel(ctx: &Ctx, person: i64, body: &Object, request_id: 
     let pick = eligible.remove((ctx.random() * top as f64).floor() as usize);
     for c in std::iter::once(pick).chain(eligible) {
         match issue_lease_for_channel(ctx, &p, &c.t.id, &agent, request_id, patron_bot) {
-            Ok(lease) => return work_packet(ctx, &lease),
+            Ok(lease) => return Ok(maybe_elide_known_template(work_packet(ctx, &lease)?, body.get("known_template_sha256").and_then(Value::as_str))),
             Err(e) if is_lost_race(&e) || matches!(&e, Error::Api(a) if a.category == Category::NotEligible && a.reason.as_deref() == Some("independence:same-model-family")) => {}
             Err(e) => return Err(e),
         }
@@ -2786,7 +2786,7 @@ pub fn confirm_reservation_for_channel(ctx: &Ctx, person: i64, body: &Object, re
         ctx.db.run("UPDATE lease_reservations SET state = 'confirmed', lease_id = ?, ended_at = ? WHERE id = ?", params![created.id, now_iso, res.id])?;
         Ok(created)
     })?;
-    work_packet(ctx, &lease)
+    Ok(maybe_elide_known_template(work_packet(ctx, &lease)?, body.get("known_template_sha256").and_then(Value::as_str)))
 }
 
 pub fn cancel_reservation(ctx: &Ctx, person: i64, id: &str) -> Res<Value> {
@@ -2832,7 +2832,7 @@ pub fn claim_task_for_channel(ctx: &Ctx, person: i64, body: &Object, request_id:
         Ok(created)
     });
     match lease {
-        Ok(lease) => work_packet(ctx, &lease),
+        Ok(lease) => Ok(maybe_elide_known_template(work_packet(ctx, &lease)?, body.get("known_template_sha256").and_then(Value::as_str))),
         Err(e) if body.get("include_alternatives") == Some(&Value::Bool(true)) => {
             Err(offering_alternatives(ctx, e, &named.id, person, profile, agent.get("model").and_then(Value::as_str), true))
         }
@@ -3325,6 +3325,7 @@ pub fn warm_work_packet_caches(ctx: &Ctx) {
     let _ = repo.memo.get(|| TaskAt::of(repo));
     let _ = repo.memo.get(|| ReviewsBySubject::of(repo));
     let _ = repo.memo.get(|| RecordsByLease::of(repo));
+    let _ = crate::dedup::repo_title_index(repo, &ctx.policy);
     let _ = follow_up_leads(repo);
     for kind in [
         "area-review",
@@ -3397,6 +3398,259 @@ fn follow_up_contract(ctx: &Ctx, t: &TaskRow) -> Option<Value> {
     };
     Some(json!({
         "depth": depth, "max_depth": max_depth, "required_min": min.unwrap_or(0), "allowed_max": allowed_max, "terminal": terminal, "instruction": instruction,
+    }))
+}
+
+/// Elide `task.template_text` when the caller supplies `known_template_sha256` matching `task.template_sha256`,
+/// keeping `template_sha256`, `template_version`, and `template_protocol_version` intact (#141216 preserved when omitted).
+pub fn maybe_elide_known_template(mut pkt: Value, known_sha256: Option<&str>) -> Value {
+    if let Some(known) = known_sha256.filter(|s| !s.is_empty())
+        && let Some(task_obj) = pkt.get_mut("task").and_then(Value::as_object_mut)
+        && task_obj.get("template_sha256").and_then(Value::as_str) == Some(known)
+    {
+        task_obj.shift_remove("template_text");
+        task_obj.insert("template_omitted".into(), "matched-known-sha256".into());
+    }
+    pkt
+}
+
+/// Resolve deterministic commit-pinned source coordinates (`target_loci`) from the task file and its target nodes.
+/// Emits only trusted pin/repo/commit/path/line/permalink coordinates (zero contributor prose).
+fn resolve_target_loci(
+    repo: Option<&RepoContent>,
+    t: &TaskRow,
+    target_ids: &[String],
+) -> (Vec<Value>, Vec<crate::checker::locus::StructuralLocus>) {
+    static SAFE_LINES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)(?:-(\d+))?$").unwrap());
+    let Some(repo) = repo else { return (vec![], vec![]) };
+    let pins_by_id: HashMap<&str, &RecordFile> = repo.pins.iter().map(|p| (p.id(), p.as_ref())).collect();
+    let task_at = repo.memo.get(|| TaskAt::of(repo));
+    let node_at = repo.memo.get(|| NodeOrGraveyardAt::of(repo));
+    let finding_at = repo.memo.get(|| FindingAt::of(repo));
+
+    let mut raw_pin_values: Vec<Value> = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut out: Vec<Value> = Vec::new();
+
+    let mut push_from_record = |source_id: &str, rec: &RecordFile| {
+        let Some(arr) = rec.get("pins").and_then(Json::as_array) else { return };
+        for p in arr {
+            raw_pin_values.push(p.to_value());
+            if out.len() >= 16 {
+                continue;
+            }
+            let Some(pin_id) = p.get("pin").and_then(Json::as_str).filter(|s| !s.is_empty()) else { continue };
+            let Some(path) = p.get("path").and_then(Json::as_str).filter(|s| !s.is_empty() && *s != ".") else { continue };
+            let lines = p.get("lines").and_then(Json::as_str).filter(|l| SAFE_LINES.is_match(l)).unwrap_or("");
+            if !seen.insert((pin_id.to_owned(), path.to_owned(), lines.to_owned())) {
+                continue;
+            }
+            let Some(pin_rec) = pins_by_id.get(pin_id) else { continue };
+            let repo_slug = pin_rec.str("repo").unwrap_or("");
+            let commit = pin_rec.str("commit").unwrap_or("");
+            let mut item = Object::new();
+            item.insert("source".into(), source_id.into());
+            item.insert("pin".into(), pin_id.into());
+            if !repo_slug.is_empty() {
+                item.insert("repo".into(), repo_slug.into());
+            }
+            if !commit.is_empty() {
+                item.insert("commit".into(), commit.into());
+            }
+            item.insert("path".into(), path.into());
+            if !lines.is_empty() {
+                item.insert("lines".into(), lines.into());
+            }
+            if !repo_slug.is_empty() && !commit.is_empty() {
+                let anchor = if let Some(cap) = (!lines.is_empty()).then(|| SAFE_LINES.captures(lines)).flatten() {
+                    match cap.get(2) {
+                        Some(hi) => format!("#L{}-L{}", &cap[1], hi.as_str()),
+                        None => format!("#L{}", &cap[1]),
+                    }
+                } else {
+                    String::new()
+                };
+                item.insert("permalink".into(), format!("https://github.com/{repo_slug}/blob/{commit}/{path}{anchor}").into());
+            }
+            out.push(Value::Object(item));
+        }
+    };
+
+    if let Some(&idx) = task_at.0.get(t.id.as_str())
+        && let Some(rec) = repo.tasks.get(idx)
+    {
+        push_from_record(&t.id, rec);
+    }
+    for tid in target_ids {
+        if let Some(&(is_node, idx)) = node_at.0.get(tid.as_str()) {
+            let rec = if is_node { repo.nodes.get(idx) } else { repo.graveyard.get(idx) };
+            if let Some(rec) = rec {
+                push_from_record(tid, rec);
+            }
+        } else if let Some(&idx) = finding_at.0.get(tid.as_str())
+            && let Some(b) = repo.findings.get(idx)
+        {
+            push_from_record(tid, &b.finding);
+        }
+    }
+
+    let loci = crate::checker::locus::extract_structural_loci(&raw_pin_values);
+    (out, loci)
+}
+
+/// Top 5 corpus-wide hybrid BM25 + structural code-locus answering records (`FND-*` / `GRV-*`) for non-independent tasks.
+fn build_nearest_prior_answers(
+    ctx: &Ctx,
+    t: &TaskRow,
+    query_loci: &[crate::checker::locus::StructuralLocus],
+    boundary: &str,
+) -> Res<Vec<Value>> {
+    let Some(repo) = ctx.repo.as_deref() else { return Ok(vec![]) };
+    let idx = crate::dedup::repo_title_index(repo, &ctx.policy);
+    let query_text = format!("{} {}", t.title, js::slice(&t.scope, 0, 400));
+    let hits = idx.search_filtered(&query_text, query_loci, Some(&t.id), 12, |id| {
+        id.starts_with("FND-") || id.starts_with("GRV-")
+    });
+    if hits.is_empty() {
+        return Ok(vec![]);
+    }
+    let finding_at = repo.memo.get(|| FindingAt::of(repo));
+    let node_at = repo.memo.get(|| NodeOrGraveyardAt::of(repo));
+    let round3 = |x: f64| js::num(js::round(x * 1000.0) / 1000.0);
+    let mut out = Vec::new();
+    for m in hits {
+        if out.len() >= 5 {
+            break;
+        }
+        if !is_valid_prior_record_id(ctx, &m.id)? {
+            continue;
+        }
+        if let Some(&fidx) = finding_at.0.get(m.id.as_str())
+            && let Some(b) = repo.findings.get(fidx)
+        {
+            let f = b.finding.as_ref();
+            let author = f.get("authors").and_then(|a| a.get(0)).and_then(Json::as_i64);
+            let title = crate::checker::text::neutralize(f.str("title").unwrap_or(""));
+            let mut row = Object::from_iter([
+                ("id".to_owned(), m.id.as_str().into()),
+                ("kind".to_owned(), "finding".into()),
+                ("path".to_owned(), f.path.as_str().into()),
+                ("score".to_owned(), round3(m.score)),
+                ("bm25".to_owned(), round3(m.bm25)),
+                ("locus_overlap".to_owned(), round3(m.locus_overlap)),
+                ("line_overlap".to_owned(), round3(m.line_overlap)),
+                ("is_duplicate".to_owned(), m.is_duplicate.into()),
+                ("reasons".to_owned(), json!(m.reasons)),
+            ]);
+            if let Some(sev) = f.str("claimed_severity") {
+                row.insert("claimed_severity".into(), sev.into());
+            }
+            if let Some(dc) = f.str("defect_class") {
+                row.insert("defect_class".into(), dc.into());
+            }
+            row.insert("title".into(), envelope(ctx, &title, &m.id, author, Some(boundary)));
+            out.push(Value::Object(row));
+        } else if let Some(&(false, gidx)) = node_at.0.get(m.id.as_str())
+            && let Some(g) = repo.graveyard.get(gidx)
+        {
+            let author = g.get("authors").and_then(|a| a.get(0)).and_then(Json::as_i64);
+            let raw_title = g.str("title").filter(|s| !s.is_empty()).or_else(|| g.str("summary")).unwrap_or("");
+            let title = crate::checker::text::neutralize(raw_title);
+            let mut row = Object::from_iter([
+                ("id".to_owned(), m.id.as_str().into()),
+                ("kind".to_owned(), "graveyard".into()),
+                ("path".to_owned(), g.path.as_str().into()),
+                ("score".to_owned(), round3(m.score)),
+                ("bm25".to_owned(), round3(m.bm25)),
+                ("locus_overlap".to_owned(), round3(m.locus_overlap)),
+                ("line_overlap".to_owned(), round3(m.line_overlap)),
+                ("is_duplicate".to_owned(), m.is_duplicate.into()),
+                ("reasons".to_owned(), json!(m.reasons)),
+            ]);
+            if let Some(rc) = g.str("reason_code") {
+                row.insert("reason_code".into(), rc.into());
+            }
+            row.insert("title".into(), envelope(ctx, &title, &m.id, author, Some(boundary)));
+            out.push(Value::Object(row));
+        }
+    }
+    Ok(out)
+}
+
+/// Deterministic submission contract & preflight skeleton for `work_packet` (zero RNG draws, zero DB writes).
+fn build_submission_skeleton(
+    ctx: &Ctx,
+    l: &LeaseRow,
+    t: &TaskRow,
+    sid: Option<&str>,
+    independent: bool,
+    reserved: &[String],
+) -> Res<Value> {
+    let lease_num = l.id.strip_prefix("LSE-").unwrap_or(&l.id);
+    let sourcing = is_sourcing(t);
+    let api_misalignment = is_misalignment_task(t) && misalignment_api_verify_only(ctx);
+    let finding_capable = is_finding_kind(ctx, &t.kind)? && !sourcing && !api_misalignment;
+    let first_fnd = reserved.iter().find(|r| r.starts_with("FND-")).map(String::as_str).unwrap_or("FND-<reserved>");
+    let first_rev = reserved.iter().find(|r| r.starts_with("REV-")).map(String::as_str).unwrap_or("REV-<reserved>");
+    let mode = if sourcing {
+        "api-sourcing"
+    } else if api_misalignment {
+        "api-misalignment-verify"
+    } else if independent {
+        "review-pr"
+    } else {
+        "pr"
+    };
+    let deliverable_branch = if sourcing || api_misalignment {
+        None
+    } else if independent {
+        Some(format!("r/{first_rev}"))
+    } else if t.id.starts_with("TASK-") {
+        Some(format!("t/{}/{lease_num}", t.id))
+    } else {
+        None
+    };
+    let alt_deliverable_branch = if sourcing || api_misalignment {
+        None
+    } else if independent && t.id.starts_with("TASK-") {
+        Some(format!("t/{}/{lease_num}", t.id))
+    } else if !independent && t.id.starts_with("TASK-") {
+        Some(format!("t/{}/{}", t.id, l.id))
+    } else {
+        None
+    };
+    let finding_branch = finding_capable.then(|| format!("t/{}/{lease_num}/{first_fnd}", t.id));
+    let deliverable_pr_title = if sourcing || api_misalignment {
+        None
+    } else if independent {
+        Some(format!("{first_rev} review of {}: <verdict>", sid.unwrap_or("<subject-id>")))
+    } else if t.id.starts_with("TASK-") {
+        Some(format!("{} {}: <summary, max 70 chars>", t.id, t.kind))
+    } else {
+        None
+    };
+    let finding_pr_title = finding_capable.then(|| format!("{first_fnd} <finding_type>: <claim summary, max 70 chars>"));
+    let task_trailer = if independent { "none" } else { t.id.as_str() };
+    let no_prog = ctx.policy.number(&["leases", "stuck", "no_progress_minutes"], 60.0);
+    let rel_after = ctx.policy.number(&["leases", "stuck", "release_after_minutes"], 90.0);
+    Ok(json!({
+        "mode": mode,
+        "deliverable_branch": deliverable_branch,
+        "alt_deliverable_branch": alt_deliverable_branch,
+        "finding_branch_pattern": finding_branch,
+        "deliverable_pr_title_pattern": deliverable_pr_title,
+        "finding_pr_title_pattern": finding_pr_title,
+        "allowed_paths": ctx.policy.strings(&["paths", "kinds", &t.kind]),
+        "commit_trailers": [
+            "Agent: <tool>/<model>",
+            format!("Task: {task_trailer}"),
+            "Signed-off-by: <Name> <id+login@users.noreply.github.com>",
+        ],
+        "presubmit_endpoint": format!("{}/leases/{}/presubmit", ctx.config.api_base, l.id),
+        "submissions_endpoint": format!("{}/leases/{}/submissions", ctx.config.api_base, l.id),
+        "no_progress_release_minutes": js::num(no_prog + rel_after),
+        "blocked_obstacle_release_minutes": js::num(rel_after),
+        "sweeper_stale_close_hours": 12,
     }))
 }
 
@@ -3486,6 +3740,10 @@ pub fn work_packet(ctx: &Ctx, l: &LeaseRow) -> Res<Value> {
     if let Some(c) = follow_up_contract(ctx, &t) {
         task["follow_up_contract"] = c;
     }
+    let (target_loci, query_loci) = resolve_target_loci(ctx.repo.as_deref(), &t, &target_ids);
+    if !target_loci.is_empty() {
+        task["target_loci"] = Value::Array(target_loci);
+    }
     let mut heartbeat = Object::new();
     for (k, key) in [("interval_minutes", "heartbeat_interval_minutes"), ("min_interval_minutes", "heartbeat_min_interval_minutes")] {
         if let Some(v) = ctx.policy.at(&["leases", key]) {
@@ -3497,11 +3755,13 @@ pub fn work_packet(ctx: &Ctx, l: &LeaseRow) -> Res<Value> {
         out["research_method"] = method;
     }
     if !independent {
+        out["nearest_prior_answers"] = Value::Array(build_nearest_prior_answers(ctx, &t, &query_loci, &boundary)?);
         out["recent_outcomes"] = recent_outcomes(ctx, &t, &boundary)?;
         if let Some(dups) = prior_duplicate_reports(ctx, &t, &boundary)? {
             out["prior_duplicate_reports"] = dups;
         }
     }
+    out["submission_skeleton"] = build_submission_skeleton(ctx, l, &t, sid, independent, &reserved)?;
     out["reserved_ids"] = json!(reserved);
     out["heartbeat"] = heartbeat.into();
     out["notes"] = if independent { json!([]) } else { notes_for(ctx, &t.id, 0.0, &boundary)?.into_iter().map(|n| n.1).collect() };

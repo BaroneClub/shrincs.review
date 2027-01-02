@@ -97,8 +97,24 @@ export function extractMentionedPriorIds(data: Record<string, unknown> | null | 
         }
       }
     }
-    for (const k of ["prior_art", "summary", "claim", "what_was_tried", "where_it_broke", "reusable_parts", "subject"]) {
+    for (const k of ["prior_art", "summary", "claim", "what_was_tried", "where_it_broke", "reusable_parts", "subject", "variant_of"]) {
       scan(data[k]);
+    }
+    const bt = data.boundary_tested;
+    if (typeof bt === "string") {
+      scan(bt);
+    } else if (bt && typeof bt === "object" && !Array.isArray(bt)) {
+      const bto = bt as Record<string, unknown>;
+      scan(bto.condition);
+      scan(bto.held_under);
+      scan(bto.untested_beyond);
+    }
+    if (Array.isArray(data.reusable_claims)) {
+      for (const c of data.reusable_claims) {
+        if (c && typeof c === "object" && !Array.isArray(c)) {
+          scan((c as { fact?: unknown }).fact);
+        }
+      }
     }
   }
   scan(body);
@@ -253,6 +269,8 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("created");
       copy("title");
       copy("claim");
+      copy("defect_class");
+      copy("variant_of");
       copy("misalignment_origin");
       break;
     case "review":
@@ -293,6 +311,8 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("subject");
       copy("kind");
       copy("reason_code");
+      copy("boundary_tested");
+      copy("reusable_claims");
       copy("evidence_receipts");
       copy("targets");
       copy("pins");
@@ -345,13 +365,34 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
  */
 function lintRecordContent(rec: RecordFile<unknown>, contentLint: Policy["contentLint"]): Issue[] {
   const out = lintContent(rec.body, rec.path, contentLint);
-  const receipts = (rec.data as { evidence_receipts?: unknown } | undefined)?.evidence_receipts;
+  const d = rec.data as { evidence_receipts?: unknown; boundary_tested?: unknown; reusable_claims?: unknown } | undefined;
+  const receipts = d?.evidence_receipts;
   if (Array.isArray(receipts)) {
     receipts.forEach((entry, i) => {
       if (!entry || typeof entry !== "object") return;
       const e = entry as { claim?: unknown; limitations?: unknown };
       const text = [typeof e.claim === "string" ? e.claim : "", typeof e.limitations === "string" ? e.limitations : ""].filter(Boolean).join("\n");
       if (text) out.push(...lintContent(text, rec.path, contentLint).map((x) => ({ ...x, message: `evidence_receipts[${i}]: ${x.message}` })));
+    });
+  }
+  const bt = d?.boundary_tested;
+  if (typeof bt === "string" && bt) {
+    out.push(...lintContent(bt, rec.path, contentLint).map((x) => ({ ...x, message: `boundary_tested: ${x.message}` })));
+  } else if (bt && typeof bt === "object" && !Array.isArray(bt)) {
+    const bto = bt as Record<string, unknown>;
+    const text = ["condition", "held_under", "untested_beyond"]
+      .map((k) => (typeof bto[k] === "string" ? (bto[k] as string) : ""))
+      .filter(Boolean)
+      .join("\n");
+    if (text) out.push(...lintContent(text, rec.path, contentLint).map((x) => ({ ...x, message: `boundary_tested: ${x.message}` })));
+  }
+  if (Array.isArray(d?.reusable_claims)) {
+    d.reusable_claims.forEach((entry, i) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+      const fact = (entry as { fact?: unknown }).fact;
+      if (typeof fact === "string" && fact) {
+        out.push(...lintContent(fact, rec.path, contentLint).map((x) => ({ ...x, message: `reusable_claims[${i}]: ${x.message}` })));
+      }
     });
   }
   return out;
@@ -881,6 +922,13 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
     ));
   }
   appendIssues(issues, checkImplementerContext(repo, opts.implementerContext, scoped ? onlyPaths : undefined));
+  for (const b of repo.findings) {
+    if (scoped && !onlyPaths.has(b.finding.path)) continue;
+    const vo = (b.finding.data as { variant_of?: unknown }).variant_of;
+    if (typeof vo === "string" && vo.length > 0 && vo !== b.finding.data.id && !followUpIndex.nodes.has(vo)) {
+      issues.push(err(b.finding.path, "finding.variant-unknown", `variant_of ${vo} does not exist`));
+    }
+  }
   const designation = opts.designations ? (id: string) => opts.designations!.get(id) : undefined;
   report(`checking knowledge web (${repo.nodes.length} nodes)`);
   appendIssues(issues, validateKnowledgeWeb(repo, policy, {

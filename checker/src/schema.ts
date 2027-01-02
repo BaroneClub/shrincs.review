@@ -8,7 +8,7 @@ import {
 import { CAMPAIGN_SLUG, COV_ID, DIG_ID, DOS_ID, EXP_ID, HEX_OID, PIN_ID, PIN_KEY_SRC, SLUG_ID, TOP_ID, isUrl, seqId } from "./ids.ts";
 import { err, flag, type Issue } from "./issues.ts";
 import {
-  AUTONOMY, MAX_SUBAGENTS, type DecisionFrontMatter, FINDING_TYPES, GRAVEYARD_KINDS, GRAVEYARD_REASONS, REPRODUCTION, SEVERITIES, SKILL_TRACKS, STRATA, TASK_KINDS, TIERS,
+  AUTONOMY, MAX_SUBAGENTS, type DecisionFrontMatter, FINDING_TYPES, GRAVEYARD_KINDS, GRAVEYARD_REASONS, REPRODUCTION, REUSABLE_CLAIM_KINDS, SEVERITIES, SKILL_TRACKS, STRATA, TASK_KINDS, TIERS,
   EVIDENCE_METHODS, EVIDENCE_RESULTS, VERDICTS, type NodeType, type RecordFile,
 } from "./model.ts";
 
@@ -177,6 +177,37 @@ const PATRON_FUNDING = opt(object({
   }, { closed: true }), { min: 1, max: 32 })),
 }, { closed: true }));
 
+const DEFECT_CLASS_SLUG = pattern(
+  /^[a-z0-9][a-z0-9-]{0,63}(?:\/[a-z0-9][a-z0-9._-]{1,95})?$/,
+  "a lowercase defect-class slug",
+);
+
+const BOUNDARY_TESTED = opt(
+  anyOf(
+    "a string (<=500 chars) or {condition, held_under, untested_beyond}",
+    maxLen(500),
+    object(
+      {
+        condition: req(maxLen(300)),
+        held_under: req(maxLen(300)),
+        untested_beyond: req(maxLen(300)),
+      },
+      { closed: true },
+    ),
+  ),
+);
+
+const REUSABLE_CLAIM = object(
+  {
+    pin_index: req(int(0)),
+    lines: opt(pattern(/^\d+(?:-\d+)?$/, "a line or line range such as 10-20")),
+    symbol: opt(line),
+    kind: req(oneOf(REUSABLE_CLAIM_KINDS)),
+    fact: req(maxLen(240)),
+  },
+  { closed: true },
+);
+
 const FINDING: Record<string, FieldSpec> = {
   ...common("finding", ids("FND")),
   baseline: req(BASELINE),
@@ -198,6 +229,8 @@ const FINDING: Record<string, FieldSpec> = {
   author_response: opt(str),
   // ADR-1002: the finder's one pre-quorum amendment (a/<FND-id>) bumps this input from 1 to 2.
   review_round: opt(int(1, 2)),
+  defect_class: opt(DEFECT_CLASS_SLUG),
+  variant_of: opt(ids("FND")),
   misalignment_origin: MISALIGNMENT_ORIGIN,
   patron_funding: PATRON_FUNDING,
   ...FOLLOW_UPS,
@@ -314,6 +347,8 @@ const GRAVEYARD: Record<string, FieldSpec> = {
   what_was_tried: req(str),
   where_it_broke: req(str),
   reusable_parts: opt(str),
+  boundary_tested: BOUNDARY_TESTED,
+  reusable_claims: opt(array(REUSABLE_CLAIM, { min: 1, max: 5 })),
   evidence_receipts: receipts(false),
   lease: opt(ids("LSE")),
   task: opt(ids("TASK")),
@@ -603,10 +638,22 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
       }
     }
   }
+  if (kind === "graveyard" && Array.isArray(d.reusable_claims)) {
+    const pinCount = Array.isArray(d.pins) ? d.pins.length : 0;
+    for (const [i, claim] of d.reusable_claims.entries()) {
+      if (!claim || typeof claim !== "object" || Array.isArray(claim)) continue;
+      if (typeof claim.pin_index === "number" && claim.pin_index >= pinCount) {
+        out.push(err(path, "reusable_claim.pin-index", `reusable_claims[${i}].pin_index must refer to this record's pins, starting at 0`));
+      }
+    }
+  }
   if (kind === "finding") {
     const sev = d.claimed_severity;
     if (typeof sev === "string" && sev !== "informational" && (typeof d.severity_argument !== "string" || !d.severity_argument.trim())) {
       out.push(err(path, "finding.severity-argument", "severity_argument: is required for low and above (§3.4.2)"));
+    }
+    if (typeof d.variant_of === "string" && d.variant_of.length > 0 && typeof d.id === "string" && d.variant_of === d.id) {
+      out.push(err(path, "finding.self-variant", "variant_of: cannot reference the finding itself"));
     }
     const shares = d.co_finder_shares as Record<string, number> | undefined;
     const authors = Array.isArray(d.authors) ? (d.authors as unknown[]) : [];

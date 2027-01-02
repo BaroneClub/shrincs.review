@@ -8,17 +8,21 @@
 //!   3. Structural code locus overlap (`(pin_key, normalized_path, line_interval_overlap)` + optional normalized symbol)
 //!      via an inverted file-key index so paraphrased duplicates targeting the exact same file & line range are caught.
 use crate::checker::{
-    follow_ups::{FollowUpPolicy, follow_up_policy, normalise_text},
+    derive::is_amnesty_promoted_graveyard,
+    follow_ups::{FollowUpPolicy, follow_up_leads, follow_up_policy, normalise_text},
     locus::{StructuralLocus, extract_structural_loci, loci_overlap},
+    model::{RecordFile, RepoContent},
+    packed_json::Json,
     policy::Policy,
     text::{locale_cmp, tokens},
 };
+use crate::js;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -285,6 +289,18 @@ impl TitleIndex {
     /// 100% deterministic: candidates are evaluated in ascending entry index order and sorted by
     /// `(is_duplicate DESC, score DESC, locale_cmp(id) ASC)`.
     pub fn search(&self, title: &str, loci: &[StructuralLocus], exclude: Option<&str>, limit: usize) -> Vec<DedupMatch> {
+        self.search_filtered(title, loci, exclude, limit, |_| true)
+    }
+
+    /// Ranked hybrid duplicate search filtered by `accept_id` before `truncate(limit)` while keeping corpus-wide IDF.
+    pub fn search_filtered(
+        &self,
+        title: &str,
+        loci: &[StructuralLocus],
+        exclude: Option<&str>,
+        limit: usize,
+        accept_id: impl Fn(&str) -> bool,
+    ) -> Vec<DedupMatch> {
         if self.entries.is_empty() || limit == 0 {
             return vec![];
         }
@@ -332,7 +348,7 @@ impl TitleIndex {
         let mut matches: Vec<DedupMatch> = Vec::with_capacity(candidates.len());
         for idx in candidates {
             let e = &self.entries[idx as usize];
-            if exclude == Some(e.id.as_str()) {
+            if exclude == Some(e.id.as_str()) || !accept_id(e.id.as_str()) {
                 continue;
             }
             let exact_norm = !norm.is_empty() && e.norm == norm;
@@ -436,6 +452,75 @@ impl TitleIndex {
     pub fn find_with_pins(&self, title: &str, pins: &[Value], exclude: Option<&str>) -> Option<DedupMatch> {
         self.find_structural(title, &extract_structural_loci(pins), exclude)
     }
+}
+
+struct MemoRepoTitleIndex(Arc<TitleIndex>);
+
+fn record_pins_values(r: &RecordFile) -> Vec<Value> {
+    r.get("pins")
+        .and_then(Json::as_array)
+        .map_or_else(Vec::new, |arr| arr.iter().map(Json::to_value).collect())
+}
+
+fn build_repo_title_index(repo: &RepoContent, policy: &Policy) -> TitleIndex {
+    let mut idx = TitleIndex::new(policy);
+    let mut seen: HashSet<&str> = HashSet::new();
+    for b in &repo.findings {
+        let f = b.finding.as_ref();
+        let id = f.id();
+        if id.is_empty()
+            || b.withdrawal.is_some()
+            || matches!(f.str("status"), Some("withdrawn" | "rejected" | "refuted" | "deprecated"))
+            || !seen.insert(id)
+        {
+            continue;
+        }
+        let title = f.str("title").filter(|s| !s.is_empty()).or_else(|| f.str("claim")).unwrap_or("");
+        idx.add_with_pins(id, title, &record_pins_values(f));
+    }
+    for g in &repo.graveyard {
+        let id = g.id();
+        if id.is_empty()
+            || g.str("status") == Some("deprecated")
+            || js::truthy(g.get("deprecated"))
+            || is_amnesty_promoted_graveyard(g)
+            || !seen.insert(id)
+        {
+            continue;
+        }
+        let title = g.str("title").filter(|s| !s.is_empty()).or_else(|| g.str("summary")).unwrap_or("");
+        idx.add_with_pins(id, title, &record_pins_values(g));
+    }
+    for t in &repo.tasks {
+        let id = t.id();
+        if id.is_empty() || js::truthy(t.get("retired")) || !seen.insert(id) {
+            continue;
+        }
+        idx.add_with_pins(id, t.str("title").unwrap_or(""), &record_pins_values(t));
+    }
+    for l in &repo.leads {
+        let id = l.id();
+        if id.is_empty() || !matches!(l.str("state"), None | Some("proposed" | "open" | "investigating")) || !seen.insert(id) {
+            continue;
+        }
+        let title = l.str("title").filter(|s| !s.is_empty()).or_else(|| l.str("hypothesis")).unwrap_or("");
+        idx.add_with_pins(id, title, &record_pins_values(l));
+    }
+    let fups = follow_up_leads(repo);
+    for f in &fups.0 {
+        if f.state == "proposed" && !f.id.is_empty() {
+            idx.add(&f.id, &f.title);
+        }
+    }
+    idx
+}
+
+/// Shared, `<20 MiB` hybrid Jaccard + BM25 + Structural Locus index memoized once per `RepoContent` import.
+pub fn repo_title_index(repo: &RepoContent, policy: &Policy) -> Arc<TitleIndex> {
+    repo.memo
+        .get(|| MemoRepoTitleIndex(Arc::new(build_repo_title_index(repo, policy))))
+        .0
+        .clone()
 }
 
 #[cfg(test)]

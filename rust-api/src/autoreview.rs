@@ -918,6 +918,8 @@ struct NeighbourEntry {
     tokens: BTreeSet<String>,
     targets: HashSet<String>,
     pins: HashSet<(String, String)>,
+    defect_class: Option<String>,
+    variant_of: Option<String>,
 }
 
 /// Pure-content neighbour features and inverted posting lists, built once per `RepoContent`.
@@ -926,22 +928,28 @@ struct NeighbourIndex {
     by_token: FxHashMap<String, Vec<usize>>,
     by_target: FxHashMap<String, Vec<usize>>,
     by_pin: FxHashMap<(String, String), Vec<usize>>,
+    by_defect_class: FxHashMap<String, Vec<usize>>,
+    by_id: FxHashMap<String, usize>,
 }
 
 impl NeighbourIndex {
     /// One entry for each of `repo.findings`, in their order, with inverted indexes so `neighbours()`
-    /// only visits candidates sharing at least one token, target, or pinned path.
+    /// only visits candidates sharing at least one token, target, pinned path, or defect class.
     fn of(repo: &RepoContent) -> NeighbourIndex {
         let mut entries = Vec::with_capacity(repo.findings.len());
         let mut by_token: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut by_target: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut by_pin: FxHashMap<(String, String), Vec<usize>> = FxHashMap::default();
+        let mut by_defect_class: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut by_id: FxHashMap<String, usize> = FxHashMap::default();
         for (idx, b) in repo.findings.iter().enumerate() {
             let f = b.finding.as_ref();
             let text = format!("{}\n{}", js::slice(&text_of(f, "title"), 0, 240), js::slice(&text_of(f, "claim"), 0, 800));
             let toks = tokens(&text);
             let targets = record_targets(f);
             let pins = record_pin_paths(f);
+            let defect_class = f.str("defect_class").filter(|s| !s.is_empty()).map(str::to_owned);
+            let variant_of = f.str("variant_of").filter(|s| !s.is_empty()).map(str::to_owned);
             for w in &toks {
                 by_token.entry(w.clone()).or_default().push(idx);
             }
@@ -951,6 +959,12 @@ impl NeighbourIndex {
             for p in &pins {
                 by_pin.entry(p.clone()).or_default().push(idx);
             }
+            if let Some(dc) = &defect_class {
+                by_defect_class.entry(dc.clone()).or_default().push(idx);
+            }
+            if !f.id().is_empty() {
+                by_id.entry(f.id().to_owned()).or_insert(idx);
+            }
             entries.push(Arc::new(NeighbourEntry {
                 id: f.id().to_owned(),
                 num: finding_number(f.id()),
@@ -959,9 +973,11 @@ impl NeighbourIndex {
                 tokens: toks,
                 targets,
                 pins,
+                defect_class,
+                variant_of,
             }));
         }
-        NeighbourIndex { entries, by_token, by_target, by_pin }
+        NeighbourIndex { entries, by_token, by_target, by_pin, by_defect_class, by_id }
     }
 }
 
@@ -1182,10 +1198,12 @@ fn neighbours(ctx: &Ctx, repo: &Arc<RepoContent>, own: &str, own_record: &Record
     let mine = tokens(text);
     let own_targets = record_targets(own_record);
     let own_pins = record_pin_paths(own_record);
+    let own_defect_class = own_record.str("defect_class").filter(|s| !s.is_empty());
+    let own_variant_of = own_record.str("variant_of").filter(|s| !s.is_empty());
     let index = repo.memo.get(|| NeighbourIndex::of(repo));
     let state = neighbour_state(ctx, repo, &index)?;
 
-    // Gather only earlier eligible candidates sharing at least one token, target, or pinned file via inverted indexes.
+    // Gather only earlier eligible candidates sharing at least one token, target, pinned file, or defect class via inverted indexes.
     let mut candidate_idxs: FxHashSet<usize> = FxHashSet::default();
     let mut add_list = |list: &[usize]| {
         for &idx in list {
@@ -1211,6 +1229,16 @@ fn neighbours(ctx: &Ctx, repo: &Arc<RepoContent>, own: &str, own_record: &Record
         if let Some(list) = index.by_pin.get(p) {
             add_list(list);
         }
+    }
+    if let Some(dc) = own_defect_class
+        && let Some(list) = index.by_defect_class.get(dc)
+    {
+        add_list(list);
+    }
+    if let Some(vo) = own_variant_of
+        && let Some(&idx) = index.by_id.get(vo)
+    {
+        add_list(&[idx]);
     }
     if candidate_idxs.is_empty() {
         return Ok(vec![]);
@@ -1246,7 +1274,13 @@ fn neighbours(ctx: &Ctx, repo: &Arc<RepoContent>, own: &str, own_record: &Record
             let text_score = if union_w > 0.0 { inter_w / union_w } else { 0.0 };
             let target_bonus = 0.25 * set_jaccard(&own_targets, &f.targets);
             let pin_bonus = 0.35 * set_jaccard(&own_pins, &f.pins);
-            let score = text_score + target_bonus + pin_bonus;
+            let mut score = text_score + target_bonus + pin_bonus;
+            if own_variant_of.is_some_and(|vo| vo == f.id || Some(vo) == f.variant_of.as_deref()) {
+                score += 2.0;
+            }
+            if own_defect_class.is_some() && own_defect_class == f.defect_class.as_deref() {
+                score += 0.75;
+            }
             (score > 0.0).then_some((score, f))
         })
         .collect();

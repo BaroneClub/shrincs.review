@@ -11,9 +11,9 @@ use crate::js;
 use regex::Regex;
 use rustc_hash::FxHashSet;
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::{collections::HashMap, sync::LazyLock};
 
-/// What a PR head branch says (§7.2). Only `kind`, `task` and the normalized branch `lease` are used here.
+/// What a PR head branch says (protocol 6.4). Only `kind`, `task` and the normalized branch `lease` are used here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchInfo {
     pub kind: &'static str,
@@ -43,7 +43,7 @@ pub struct ParsedBranch {
     pub run: Option<String>,
 }
 
-/// Parse a PR head branch per the §7.2 naming table, including `finding`, `review`, and `run` IDs.
+/// Parse a PR head branch per the protocol 6.4 naming table, including `finding`, `review`, and `run` IDs.
 pub fn parse_branch_full(branch: &str) -> Option<ParsedBranch> {
     static FINDING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^t/(TASK-[0-9]{6,}|unsolicited-finding)/(?:LSE-)?([0-9]+)/(FND-[0-9]{6,})$").unwrap());
     static DELIVERABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^t/(TASK-[0-9]{6,})/(?:LSE-)?([0-9]+)$").unwrap());
@@ -111,7 +111,7 @@ pub fn parse_branch_full(branch: &str) -> Option<ParsedBranch> {
     None
 }
 
-/// Parse a PR head branch per the §7.2 naming table. None when it matches no row.
+/// Parse a PR head branch per the protocol 6.4 naming table. None when it matches no row.
 pub fn parse_branch(branch: &str) -> Option<BranchInfo> {
     parse_branch_full(branch).map(|b| b.info)
 }
@@ -460,10 +460,79 @@ pub fn check_title(title: &str, b: &ParsedBranch, task_kind: Option<&str>, subje
     out
 }
 
+/// Parse the trailer block (last paragraph of a commit message), mirroring `checker/src/pr.ts:parseTrailers`.
+pub fn parse_trailers(message: &str) -> Option<HashMap<String, Vec<String>>> {
+    static PARA_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*\n").unwrap());
+    static TRAILER_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z][A-Za-z0-9-]*):[ \t]*(.*)$").unwrap());
+    static CONT_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]+\S").unwrap());
+
+    let norm = message.replace("\r\n", "\n");
+    let trimmed = norm.trim();
+    let paras: Vec<&str> = PARA_SPLIT.split(trimmed).collect();
+    if paras.len() < 2 {
+        return None;
+    }
+    let last = paras[paras.len() - 1];
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut last_key: Option<String> = None;
+    for ln in last.split('\n') {
+        if let Some(m) = TRAILER_LINE.captures(ln) {
+            let key = m[1].to_ascii_lowercase();
+            out.entry(key.clone()).or_default().push(m[2].trim().to_owned());
+            last_key = Some(key);
+        } else if CONT_LINE.is_match(ln)
+            && let Some(key) = &last_key
+            && let Some(vals) = out.get_mut(key)
+            && let Some(tail) = vals.last_mut()
+        {
+            tail.push(' ');
+            tail.push_str(ln.trim());
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Check a single commit message's required 3-line trailer block (`Agent:`, `Task:`, `Signed-off-by:`) and
+/// branch/task trailer agreement (protocol 6.3, REQ-541; mirrors `checker/src/pr.ts:checkCommits`).
+pub fn check_commit_message(message: &str, branch: Option<&BranchInfo>) -> Vec<Issue> {
+    static AGENT_TRAILER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^\s/](?:[^/]*[^\s/])?/\S(?:.*\S)?$").unwrap());
+    static TASK_TRAILER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:TASK-[0-9]{6,}|unsolicited-finding|none)$").unwrap());
+    static DCO_TRAILER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\S.* <[^<>\s@]+@[^<>\s]+>$").unwrap());
+
+    let where_at = "commit 1";
+    let Some(t) = parse_trailers(message) else {
+        return vec![err(where_at, "pr.trailers", "commit message must end with a trailer block (Agent:, Task:, Signed-off-by:)")];
+    };
+    let mut out = vec![];
+    let agent = t.get("agent");
+    if agent.map_or(0, Vec::len) != 1 || !AGENT_TRAILER.is_match(agent.and_then(|v| v.first()).map_or("", String::as_str)) {
+        out.push(err(where_at, "pr.trailer-agent", "needs exactly one `Agent: <tool>/<model>` trailer"));
+    }
+    let task = t.get("task");
+    let task_val = task.and_then(|v| v.first()).map_or("", String::as_str);
+    if task.map_or(0, Vec::len) != 1 || !TASK_TRAILER.is_match(task_val) {
+        out.push(err(where_at, "pr.trailer-task", "needs exactly one `Task: <TASK-id | unsolicited-finding | none>` trailer"));
+    } else if let Some(b) = branch {
+        if let Some(bt) = b.task.as_deref() && task_val != bt {
+            out.push(err(where_at, "pr.trailer-task", format!("Task: {task_val} does not match branch task {bt}")));
+        }
+        if b.task.is_none() && b.kind != "orchestrator" && task_val != "none" {
+            out.push(err(where_at, "pr.trailer-task", format!("lease-free {} PRs use `Task: none`", b.kind)));
+        }
+    }
+    let sob = t.get("signed-off-by");
+    if sob.is_none_or(|v| v.is_empty() || !v.iter().all(|s| DCO_TRAILER.is_match(s))) {
+        out.push(err(where_at, "pr.trailer-dco", "needs a `Signed-off-by: Name <email>` trailer (DCO)"));
+    }
+    out
+}
+
 /// Pre-check optional `pr_title` and `pr_body` in MCP `validate_draft`:
 /// - F5 `lint_notifications` on title and body
 /// - F4 `pr.org-only-tick` on body
-/// - Title format + 70-char summary cap (when branch is supplied or title matches a standard §7.2 prefix)
+/// - Title format + 70-char summary cap (when branch is supplied, title matches a standard protocol 6.4 prefix, or record_kind implies deliverable/finding/review/withdrawal)
 /// - `parse_pr_form` ID agreement against branch/task (REQ-711)
 pub fn check_pr_title_and_form(
     parsed_branch: Option<&ParsedBranch>,
@@ -472,6 +541,18 @@ pub fn check_pr_title_and_form(
     body: Option<&str>,
     upstream_orgs: &[String],
     task_kind: Option<&str>,
+) -> Vec<Issue> {
+    check_pr_title_and_form_for_kind(parsed_branch, branch_info, title, body, upstream_orgs, task_kind, None)
+}
+
+pub fn check_pr_title_and_form_for_kind(
+    parsed_branch: Option<&ParsedBranch>,
+    branch_info: Option<&BranchInfo>,
+    title: Option<&str>,
+    body: Option<&str>,
+    upstream_orgs: &[String],
+    task_kind: Option<&str>,
+    record_kind: Option<&str>,
 ) -> Vec<Issue> {
     static FORM_LEASE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:LSE-)?([0-9]+)$").unwrap());
     let mut out = vec![];
@@ -493,7 +574,13 @@ pub fn check_pr_title_and_form(
         } else if t.starts_with("proposal:") {
             Some("proposal")
         } else {
-            None
+            branch_info.map(|b| b.kind).or(match record_kind {
+                Some("graveyard" | "coverage" | "web-dossier" | "explainer-module") => Some("deliverable"),
+                Some("finding") => Some("finding"),
+                Some("review") => Some("review"),
+                Some("withdrawal") => Some("withdrawal"),
+                _ => None,
+            })
         } {
             let synthetic = ParsedBranch {
                 info: BranchInfo {

@@ -65,6 +65,7 @@ export const MCP_TOOLS: [string, string][] = [
   ["topic_synthesis", "synthesized 'What Breaks vs. What Holds vs. Open Frontier' rollup and Merkle freshness for a topic, target or query"],
   ["lineage_tree", "upstream provenance and downstream follow-up/investigation tree around any ticket, finding, null result or node"],
   ["finding_web", "compact connected web of confirmed findings across a graph slice, with edges, hubs, adjacent verified invariants and unprobed neighbors"],
+  ["target_dossier", "living per-target/per-path dossier: confirmed loci, defect classes, verified hold coverage, reusable code facts and unprobed frontier"],
   ["duplicate_check", "nearest existing records for a draft title (ADR 0016 rule)"],
   ["validate_draft", "checker schema and lint issues for a pasted draft record; no side effects"],
   ["protocol", "the current protocol text, version, hash and signature state"],

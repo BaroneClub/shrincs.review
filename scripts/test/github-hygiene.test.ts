@@ -17,7 +17,7 @@ const REQ_701 = [
   "/proofs/**/_CoqProject", "/proofs/**/_RocqProject", "/proofs/**/dune*",
   "/proofs/**/Makefile*", "/proofs/**/makefile", "/proofs/**/GNUmakefile", "/proofs/**/*.opam",
   "/protocol/**", "/policy/**", "/governance/**", "/baseline/**", "/ops/**",
-  "/config/**", "/notices/**", "/docs/**", "/.agents/**", "/decisions/**", "/findings/*/decisions/**", "/campaigns/**",
+  "/config/**", "/notices/**", "/docs/**", "/.agents/**", "/.claude/**", "/decisions/**", "/findings/*/decisions/**", "/campaigns/**",
 ];
 
 /** Logins of the maintainer roster (governance/maintainers.yaml), in file order. */

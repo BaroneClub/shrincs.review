@@ -55,6 +55,7 @@ platform:
   - "config/**"
   - "docs/**"
   - ".agents/**"
+  - ".claude/**"
   - "decisions/**"
   - "findings/*/decisions/**"
   - "campaigns/**"

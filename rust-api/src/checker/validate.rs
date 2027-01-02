@@ -50,8 +50,32 @@ fn links(data: &Value) -> &[Value] {
 pub fn extract_mentioned_prior_ids(data: &Value, body: &str) -> IndexSet<String> {
     static PRIOR_RECORD_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)(?:FND-[0-9]{4,}|GRV-[0-9]{4,}|COV-[A-Za-z0-9-]+)(?-u:\b)").unwrap());
     let in_links = links(data).iter().flat_map(|l| [l.get("target"), l.get("note")]);
-    let in_texts = ["prior_art", "summary", "claim", "what_was_tried", "where_it_broke", "reusable_parts", "subject"].into_iter().map(|k| data.get(k));
-    in_links.chain(in_texts).flatten().filter_map(Value::as_str).chain([body]).flat_map(|t| PRIOR_RECORD_ID.find_iter(t)).map(|m| m.as_str().to_owned()).collect()
+    let in_texts = ["prior_art", "summary", "claim", "what_was_tried", "where_it_broke", "reusable_parts", "subject", "variant_of"]
+        .into_iter()
+        .map(|k| data.get(k));
+    let bt = data.get("boundary_tested");
+    let bt_texts = [
+        bt.filter(|v| v.is_string()),
+        bt.and_then(Value::as_object).and_then(|o| o.get("condition")),
+        bt.and_then(Value::as_object).and_then(|o| o.get("held_under")),
+        bt.and_then(Value::as_object).and_then(|o| o.get("untested_beyond")),
+    ];
+    let claim_facts = data
+        .get("reusable_claims")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| c.as_object().and_then(|o| o.get("fact")));
+    in_links
+        .chain(in_texts)
+        .chain(bt_texts)
+        .chain(claim_facts)
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain([body])
+        .flat_map(|t| PRIOR_RECORD_ID.find_iter(t))
+        .map(|m| m.as_str().to_owned())
+        .collect()
 }
 
 /// The specification, code, concept and proof nodes a record is about; without one, its implementations and pins.

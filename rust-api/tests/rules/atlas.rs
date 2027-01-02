@@ -16,12 +16,12 @@ impl Outbound for H {
 
 fn record(r: &LiveRecordFact) -> Value {
     let mut v = json!({
-        "amnesty_promoted_to": r.amnesty_promoted_to, "assumptions": r.assumptions, "authors": r.authors, "baseline": r.baseline, "boundary_tested": r.boundary_tested, "boundary_truncated_fields": r.boundary_truncated_fields, "created": r.created, "evidence_summary": r.evidence_summary, "finding_type": r.finding_type,
-        "id": r.id, "kind": r.kind, "misalignment_origin": r.misalignment_origin, "parent_task": r.parent_task, "path": r.path, "pin_hint": r.pin_hint, "pin_paths": r.pin_paths, "pin_refs": r.pinned.as_ref().map(|p| json!(normalized_pins(list(p, "pins")))), "reproduction": r.reproduction, "severity": r.severity,
-        "sha256": r.sha256, "state": r.state, "stratum": r.stratum, "sublayer": r.sublayer, "summary": r.summary, "targets": r.targets, "title": r.title,
+        "amnesty_promoted_to": r.amnesty_promoted_to, "assumptions": r.assumptions, "authors": r.authors, "baseline": r.baseline, "boundary_tested": r.boundary_tested, "boundary_truncated_fields": r.boundary_truncated_fields, "created": r.created, "defect_class": r.defect_class, "evidence_summary": r.evidence_summary, "finding_type": r.finding_type,
+        "id": r.id, "kind": r.kind, "misalignment_origin": r.misalignment_origin, "parent_task": r.parent_task, "path": r.path, "pin_hint": r.pin_hint, "pin_paths": r.pin_paths, "pin_refs": r.pinned.as_ref().map(|p| json!(normalized_pins(list(p, "pins")))), "reproduction": r.reproduction, "reusable_claims": r.reusable_claims, "severity": r.severity,
+        "sha256": r.sha256, "state": r.state, "stratum": r.stratum, "sublayer": r.sublayer, "summary": r.summary, "targets": r.targets, "title": r.title, "variant_of": r.variant_of,
     });
     let o = v.as_object_mut().unwrap();
-    for k in ["misalignment_origin", "assumptions", "finding_type", "path", "pin_paths", "baseline", "boundary_truncated_fields", "evidence_summary", "pin_refs"] { if o[k].is_null() { o.shift_remove(k); } }
+    for k in ["misalignment_origin", "assumptions", "defect_class", "finding_type", "path", "pin_paths", "baseline", "boundary_truncated_fields", "evidence_summary", "pin_refs", "reusable_claims", "variant_of"] { if o[k].is_null() { o.shift_remove(k); } }
     if r.kind != "graveyard" { o.shift_remove("boundary_tested"); }
     v
 }
@@ -69,12 +69,18 @@ pub fn compare(first: &Value, c: &Value) -> Found {
     let kinds = ["area-review", "finding-review", "object-review", "reproduce", "refute-attempt", "crosstest-vectors", "crosstest-adapter", "model-section", "proof-recheck", "proof-new",
         "statement-check", "lead-research", "explainer-module", "graph-curation", "triage", "baseline-update", "unsolicited-finding", "other"];
     let webs: Vec<Value> = list("webs").map(|o| finding_web(&ctx, &a, o, None)).collect();
+    let dossiers: Vec<Value> = list("dossiers").map(|o| {
+        let target = o.get("target").and_then(Value::as_str).unwrap_or("");
+        let compact = o.get("compact") == Some(&Value::Bool(true));
+        build_target_dossier(&ctx, &a, TargetDossierOptions { target, compact, ..Default::default() }, "b0unda4z")
+            .unwrap_or_else(|e| json!({ "error": e }))
+    }).collect();
     let trees: Vec<Value> = list("trees").map(|t| tree(&a, t["id"].as_str().unwrap(), t["depth"].as_i64().unwrap())).collect();
     let got = json!({
         "strata": a.strata, "records": a.records.iter().map(|(id, r)| json!([id, record(r)])).collect::<Vec<_>>(), "curated": a.curated_node_ids, "neighbors": a.curated_neighbors.iter().collect::<Vec<_>>(),
         "topics": a.topics.iter().collect::<Vec<_>>(), "by_target": a.topics_by_target.iter().collect::<Vec<_>>(), "fresh": a.web_freshness.iter().collect::<Vec<_>>(),
         "out": a.edges_out.iter().collect::<Vec<_>>(), "in": a.edges_in.iter().collect::<Vec<_>>(), "shards": plan_digest_shards(&a, &Default::default()).unwrap(), "leases": leases, "no_atlas": no_atlas,
-        "reserved": plan_digest_shards(&a, &reservations).unwrap(), "webs_live": webs_live, "synthetic": synthetic,
+        "reserved": plan_digest_shards(&a, &reservations).unwrap(), "webs_live": webs_live, "dossiers": dossiers, "synthetic": synthetic,
         "current": a.topics.values().map(|t| is_current_topic(t, &a.records)).collect::<Vec<_>>(),
         "previews": a.records.values().map(|r| research_source_preview(&ctx, &a, r, "b0unda4z")).collect::<Vec<_>>(),
         "companies": (["claude", "Opus", "gpt-6", "codex", "o1-mini", "foo-o4", "fooo4", "gemini", "antigravity", "deepseek-v4", "grok", "muse", "glm-5", "z.ai", "qoder", "k3.1", "ergo", "minimax", "nvidia/nemotron", "hy4", "mistral", " ", "İ", "other"].map(shrincs_api::checker::model::normalize_model_company)),

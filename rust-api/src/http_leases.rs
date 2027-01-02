@@ -1,16 +1,22 @@
 //! Public lease reads. The unauthenticated detail never includes notes; an authenticated holder may pass `?include_notes=1` for uncached note read-back.
 use crate::{
-    app::{Lane, Route, cached, unauth_call}, auth,
+    app::{Lane, Route, cached, plain, unauth_call}, auth,
     checker::{envelope::{envelope, new_boundary}, text::neutralize},
-    context::Ctx, http_boundary::{Reply, TaskRequest}, http_internal::verify_request, js,
-    leases::{active_holder_lease_ids, lease_row, work_packet}, snapshot::{LeaseSelection, read_leases},
+    context::Ctx, http_boundary::{Reply, TaskRequest, attempt, read_body}, http_internal::verify_request, http_mcp, js,
+    leases::{active_holder_lease_ids, lease_row, maybe_elide_known_template, work_packet},
+    mcp::tools::{ToolError, validate_draft_for_lease},
+    snapshot::{LeaseSelection, read_leases},
     util::{Error, MIN, Res, iso, parse_json_or},
 };
 use serde_json::{Value, json};
 
 /// `?include_grace=1` is a signed call: the cache wrapper passes it straight to the handler, which spends
 /// `unauth_call(.., "internal")` and checks the signature.
-pub const ROUTES: &[Route] = &[cached("/api/v1/leases", Lane::Read, list), cached("/api/v1/leases/:id", Lane::Read, detail)];
+pub const ROUTES: &[Route] = &[
+    cached("/api/v1/leases", Lane::Read, list),
+    cached("/api/v1/leases/:id", Lane::Read, detail),
+    plain("POST", "/api/v1/leases/:id/presubmit", Lane::Read, presubmit),
+];
 
 fn list(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     // Match the cache bypass exactly, including the first value of a repeated parameter.
@@ -116,5 +122,47 @@ fn holder_packet(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     }) else {
         return Ok(Reply::json(404, &json!({ "error": "invalid-input", "reason": "not-found: lease" })));
     };
-    Ok(Reply::json_reply(&work_packet(ctx, &lease)?))
+    let pkt = maybe_elide_known_template(work_packet(ctx, &lease)?, c.query("known_template_sha256"));
+    Ok(Reply::json_reply(&pkt))
+}
+
+/// Read-only lease-bound draft preflight (`POST /api/v1/leases/:id/presubmit`, `Lane::Read`):
+/// runs on a pooled read-only SQLite connection with zero writer contention and zero `Idempotency-Key` requirement.
+/// Pre-binds `branch` and `task` from the holder's lease when omitted and checks schema, content/quote lint, pin
+/// citations, link rules, prior-work citations, branch/task/lease binding, PR title/body F4+F5+form agreement,
+/// commit trailers, and sequential record ID reservations.
+fn presubmit(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    let auth = match attempt(http_mcp::limits_auth(ctx, c)) {
+        Ok(Some(a)) => a,
+        Ok(None) => return Ok(Reply::json(401, &json!({ "error": "unauthenticated" }))),
+        Err(Error::Api(e)) => {
+            let r = Reply::json(e.status, &e.to_json());
+            return Ok(match e.retry_after {
+                Some(s) => r.header("retry-after", js::number_text(s)),
+                None => r,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(lease) = lease_row(ctx, c.param("id"))?.filter(|l| l.holder == auth.person) else {
+        return Ok(Reply::json(404, &json!({ "error": "invalid-input", "reason": "not-found: lease" })));
+    };
+    let max_bytes = ctx.policy.rate("mcp_body_limit_bytes", 131_072.0) as usize;
+    let body = match attempt(read_body(c, max_bytes)) {
+        Ok(b) => b,
+        Err(Error::Api(e)) => return Ok(Reply::json(e.status, &e.to_json())),
+        Err(e) => return Err(e),
+    };
+    let Some(Value::Object(args)) = js::parse(&body) else {
+        return Ok(Reply::json(400, &json!({ "error": "invalid-input", "reason": "body must be a JSON object" })));
+    };
+    let lease_reserved = ctx.db.all::<String>("SELECT id FROM lease_ids WHERE lease = ? ORDER BY id", [&lease.id])?;
+    let holder_reserved = ctx.db.all::<String>("SELECT id FROM lease_ids WHERE person = ? ORDER BY id", [auth.person])?;
+    match validate_draft_for_lease(ctx, &lease, &lease_reserved, &holder_reserved, &args) {
+        Ok(res) => Ok(Reply::json_reply(&res)),
+        Err(ToolError::InvalidParams(msg) | ToolError::TooLarge(msg)) => {
+            Ok(Reply::json(400, &json!({ "error": "invalid-input", "reason": msg })))
+        }
+        Err(ToolError::Other(e)) => Err(e),
+    }
 }

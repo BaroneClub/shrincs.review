@@ -757,7 +757,10 @@ function collectFindingPayoutSlots(
       const haircut = typeof rawHaircut === "number" && rawHaircut > 0 && rawHaircut <= 1 ? rawHaircut : 1;
       const overclaimed = sevGap >= 2 || (sevGap === 1 && haircut < 1);
       const hazardMult = isUpgradeHazardFinding(f, s, cls, pp) ? (pp.upgrade_hazard_bonus?.multiplier ?? 1) : 1;
-      const finderAward = roundHalfEven(pp.finding_accepted[s] * mMult * hazardMult * haircut);
+      const isVariant = typeof f.variant_of === "string" && f.variant_of.length > 0 && f.variant_of !== f.id;
+      const rawVariantMult = isVariant ? pp.variant_finding_multiplier : undefined;
+      const variantMult = typeof rawVariantMult === "number" && rawVariantMult > 0 && rawVariantMult <= 1 ? rawVariantMult : 1;
+      const finderAward = roundHalfEven(pp.finding_accepted[s] * mMult * hazardMult * haircut * variantMult);
       const baseReviewAward = roundHalfEven(pp.review_matched_accept[s] * mMult);
       const calibBonus = overclaimed && typeof pp.review_calibration_bonus === "number" && pp.review_calibration_bonus > 0
         ? roundHalfEven(pp.review_calibration_bonus * mMult)

@@ -3,7 +3,7 @@
 use crate::checker::{interned::Id, packed_json::Json, part::Part};
 use super::{
     envelope::envelope, knowledge_web::{KnowledgeAtlas, LineageEdge, LiveRecordFact, TopicCluster, count_severity, empty_sev_counts, extract_themes, fact_severity, is_active_hold, is_in_review, is_open_task, newest_first, sev_order},
-    locus::{LocusInput, SUBLAYERS, Strata, classify_sublayer, strip_pin}, model::{SEVERITIES, STRATA, Stratum}, text::{locale_cmp, neutralize},
+    locus::{LocusInput, SUBLAYERS, Strata, classify_sublayer, pin_entries, strip_pin}, model::{SEVERITIES, STRATA, Stratum}, text::{locale_cmp, neutralize},
 };
 use crate::{context::Ctx, js, util::{Object, Res, sha256}};
 use indexmap::{IndexMap, IndexSet};
@@ -121,10 +121,10 @@ pub fn synthetic_task_lineage_tree<'a>(atlas: &'a KnowledgeAtlas, task: &Synthet
         }
     };
     let root = LiveRecordFact {
-        id: task.id.into(), kind: "task".into(), path: None, finding_type: None, stratum, sublayer,
+        id: task.id.into(), kind: "task".into(), path: None, finding_type: None, defect_class: None, variant_of: None, stratum, sublayer,
         sha256: sha256(format!("{}|{}|{}|{}|{subject}|{}", task.id, task.kind, task.title, task.state, task.targets.join(","))).into(), state: task.state.into(), severity: None,
         amnesty_promoted_to: None, misalignment_origin: None, reproduction: None, parent_task: None, pin_hint: None, pin_paths: None, pinned: None, baseline: None, targets: task.targets.iter().map(|t| Id::new(t)).collect(),
-        title: task.title.into(), summary: Part::default(), assumptions: None, boundary_tested: None, boundary_truncated_fields: None, evidence_summary: None, authors: Box::default(), created: Id::default(),
+        title: task.title.into(), summary: Part::default(), assumptions: None, boundary_tested: None, boundary_truncated_fields: None, reusable_claims: None, evidence_summary: None, authors: Box::default(), created: Id::default(),
     };
     let above = parent.map(|p| (p, if p.kind == "follow-up" { "follow-up-task" } else { "related-ticket" }));
     Ok(tree_from_root(atlas, Cow::Owned(root), max_depth, above))
@@ -275,7 +275,7 @@ pub struct FindingWebOptions<'a> {
 const MAX_EDGES: usize = 120;
 
 fn is_direct(relation: &str) -> bool {
-    matches!(relation, "cites-ticket" | "refines" | "depends-on" | "contradicts" | "refutes" | "supersedes" | "duplicate-of" | "related-ticket")
+    matches!(relation, "cites-ticket" | "refines" | "depends-on" | "contradicts" | "refutes" | "supersedes" | "duplicate-of" | "variant-of" | "related-ticket")
 }
 
 fn is_broad_hub(id: &str) -> bool {
@@ -644,6 +644,17 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
             ids[1..].iter().for_each(|id| web.push(ids[0], id, "shared-pin-path", path, true));
         }
     }
+    // 4c-bis. Shared defect_class clusters
+    let by_defect_class = group(&selected, |f| f.defect_class.as_deref().into_iter().collect());
+    for (dc, ids) in by_defect_class.iter().filter(|(_, ids)| ids.len() >= 2) {
+        let ids = sorted(ids.iter().copied());
+        ids.iter().for_each(|id| web.union(ids[0], id));
+        if ids.len() <= 6 {
+            web.all_pairs(&ids, "shared-defect-class", dc);
+        } else {
+            ids[1..].iter().for_each(|id| web.push(ids[0], id, "shared-defect-class", dc, true));
+        }
+    }
     // 4d. Shared specific anchors (and bounded co-anchor edges)
     let by_anchor = group(&selected, targets);
     for (anchor, ids) in by_anchor.iter().filter(|(_, ids)| ids.len() >= 2) {
@@ -852,10 +863,30 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
         })
     }).collect();
 
+    let mut dc_entries: Vec<(&str, &Vec<&str>)> = by_defect_class.iter().map(|(k, v)| (*k, v)).collect();
+    dc_entries.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| locale_cmp(a.0, b.0)));
+    dc_entries.truncate(15);
+    let by_defect_class_view: Vec<Value> = dc_entries.into_iter().map(|(dc, ids)| {
+        let ids_sorted = sorted(ids.iter().copied());
+        let of = members(&ids_sorted);
+        let canonical = of.iter().find(|m| m.variant_of.is_none()).map(|m| m.id.as_str())
+            .or_else(|| of.first().and_then(|m| m.variant_of.as_deref()))
+            .unwrap_or_else(|| ids_sorted.first().copied().unwrap_or(""));
+        json!({
+            "defect_class": dc,
+            "canonical_finding": canonical,
+            "finding_count": ids_sorted.len(),
+            "highest_severity": severity_name(highest(&of)),
+            "finding_ids": ids_sorted,
+        })
+    }).collect();
+
     // 7. Compact finding & invariant cards (paths included for local selective deep-reads!)
     let cards: Vec<Value> = selected.iter().map(|f| {
         let mut v = json!({ "id": f.id, "state": f.state, "severity": f.severity });
         put(&mut v, "finding_type", f.finding_type.as_deref());
+        put(&mut v, "defect_class", f.defect_class.as_deref());
+        put(&mut v, "variant_of", f.variant_of.as_deref());
         if let Some(origin) = &f.misalignment_origin {
             let author = f.authors.first().copied();
             v["misalignment_origin"] = map_origin(origin, &f.id, |text, object_id| origin_text(ctx, text, object_id, author, boundary, false));
@@ -940,9 +971,537 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
         },
         "findings": cards,
         "edges": web.edges,
-        "clusters": { "components": component_views, "by_anchor": by_anchor_view, "by_pin_path": by_path_view },
+        "clusters": { "components": component_views, "by_anchor": by_anchor_view, "by_pin_path": by_path_view, "by_defect_class": by_defect_class_view },
         "inspiration_signals": {
             "boundary_invariants": invariant_views, "unprobed_neighbors": unprobed, "cross_stratum_bridges": bridges, "shared_themes": themes, "open_questions_on_anchors": question_views,
+        },
+    }))
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TargetDossierOptions<'a> {
+    pub target: &'a str,
+    pub compact: bool,
+    pub max_loci: Option<i64>,
+    pub max_claims: Option<i64>,
+    pub max_unprobed: Option<i64>,
+}
+
+fn clean_pin_file_path(raw: &str) -> &str {
+    let trimmed = js::trim(raw);
+    trimmed.strip_prefix("./").map_or(trimmed, |rest| rest.trim_start_matches('/'))
+}
+
+fn parse_dossier_path_target(target: &str) -> Option<(String, String)> {
+    if let Some((lhs_raw, rhs_raw)) = target.split_once(':')
+        && !lhs_raw.is_empty()
+    {
+        let lhs = js::trim(lhs_raw);
+        let rhs = clean_pin_file_path(rhs_raw);
+        let valid_lhs = lhs.starts_with("PIN-") || (!lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        if valid_lhs && !rhs.is_empty() && rhs != "." {
+            return Some((strip_pin(lhs).to_owned(), rhs.to_owned()));
+        }
+    }
+    let has_ext = ["md", "py", "cpp", "cc", "c", "h", "hpp", "rs", "v", "lean", "go", "java", "ts", "js"]
+        .iter()
+        .any(|ext| target.ends_with(&format!(".{ext}")));
+    if target.contains('/') || has_ext {
+        let p = clean_pin_file_path(target);
+        if !p.is_empty() && p != "." {
+            return Some((String::new(), p.to_owned()));
+        }
+    }
+    None
+}
+
+fn record_matches_path_filter(r: &LiveRecordFact, pin_key: &str, path: &str) -> bool {
+    for p in pin_entries(r.pin_refs()) {
+        let cp = clean_pin_file_path(p.get("path").and_then(Json::as_str).unwrap_or(""));
+        if cp.is_empty() || cp != path {
+            continue;
+        }
+        let pk = strip_pin(js::trim(p.get("pin").and_then(Json::as_str).unwrap_or("")));
+        if pin_key.is_empty() || pk == pin_key {
+            return true;
+        }
+    }
+    false
+}
+
+fn primary_locus_of_finding(f: &LiveRecordFact) -> (String, Option<String>, Option<String>, String) {
+    for p in pin_entries(f.pin_refs()) {
+        let cp = clean_pin_file_path(p.get("path").and_then(Json::as_str).unwrap_or(""));
+        if cp.is_empty() || cp == "." {
+            continue;
+        }
+        let pk = strip_pin(js::trim(p.get("pin").and_then(Json::as_str).unwrap_or("")));
+        let mut line_window = "file".to_owned();
+        let lines = js::trim(p.get("lines").and_then(Json::as_str).unwrap_or(""));
+        if !lines.is_empty() {
+            let (start_str, rest_ok) = match lines.split_once('-') {
+                Some((a, b)) => (a, !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit())),
+                None => (lines, true),
+            };
+            if rest_ok
+                && !start_str.is_empty()
+                && start_str.bytes().all(|c| c.is_ascii_digit())
+                && let Ok(start) = start_str.parse::<u64>()
+                && start >= 1
+            {
+                let b_start = ((start - 1) / 20) * 20 + 1;
+                line_window = format!("{b_start}-{}", b_start + 19);
+            }
+        }
+        let locus = if pk.is_empty() { format!("{cp}:{line_window}") } else { format!("{pk}:{cp}:{line_window}") };
+        return (locus, (!pk.is_empty()).then(|| pk.to_owned()), Some(cp.to_owned()), line_window);
+    }
+    ("unpinned".to_owned(), None, None, "unpinned".to_owned())
+}
+
+/// Deterministic, zero-LLM Living Target Dossier for a curated node, ticket target, or pinned file path.
+/// Mirrors `buildTargetDossier` in `checker/src/knowledge-web.ts` byte-for-byte.
+pub fn build_target_dossier(ctx: &Ctx, atlas: &KnowledgeAtlas, opts: TargetDossierOptions, boundary: &str) -> Result<Value, String> {
+    let target = js::trim(opts.target);
+    if target.is_empty() {
+        return Err("target: required".into());
+    }
+    let compact = opts.compact;
+    let max_loci = opts.max_loci.unwrap_or(if compact { 5 } else { 12 }).clamp(1, 25) as usize;
+    let max_claims = opts.max_claims.unwrap_or(if compact { 6 } else { 15 }).clamp(0, 30) as usize;
+    let max_unprobed = opts.max_unprobed.unwrap_or(if compact { 5 } else { 12 }).clamp(0, 25) as usize;
+
+    let wrap = |t: &str, source: &str, author: Option<i64>, max: usize| {
+        let cut = if js::len(t) > max { format!("{}…", js::slice(t, 0, max - 1)) } else { t.to_owned() };
+        envelope(ctx, &neutralize(&cut), source, author, Some(boundary))
+    };
+
+    let mut anchors: Vec<String>;
+    let mut path_filter: Option<(String, String)> = None;
+    let mut stratum: Stratum = "core-protocol";
+    let mut sublayer: String = "spec-normative".to_owned();
+
+    if let Some(rec) = atlas.records.get(target) {
+        if matches!(rec.kind.as_str(), "finding" | "task" | "graveyard" | "lead" | "follow-up") {
+            let mut dedup: IndexSet<String> = IndexSet::new();
+            for t in &rec.targets {
+                if !t.is_empty() {
+                    dedup.insert(t.to_string());
+                }
+            }
+            anchors = if dedup.is_empty() { vec![rec.id.to_string()] } else { dedup.into_iter().collect() };
+        } else {
+            anchors = vec![rec.id.to_string()];
+        }
+        stratum = rec.stratum;
+        sublayer = rec.sublayer.to_string();
+    } else {
+        let Some((pf_pin, pf_path)) = parse_dossier_path_target(target) else {
+            return Err(format!("target: no record {target}"));
+        };
+        let mut matching_nodes: Vec<&LiveRecordFact> = Vec::new();
+        let mut any_record_matches = false;
+        for r in atlas.records.values() {
+            if atlas.curated_node_ids.contains(r.id.as_str()) && r.kind != "pin" && record_matches_path_filter(r, &pf_pin, &pf_path) {
+                matching_nodes.push(r);
+            } else if matches!(r.kind.as_str(), "finding" | "graveyard") && record_matches_path_filter(r, &pf_pin, &pf_path) {
+                any_record_matches = true;
+            }
+        }
+        let lhs_pin = target.split_once(':').map_or("", |(l, _)| js::trim(l));
+        let pin_rec_hit = lhs_pin.starts_with("PIN-").then(|| atlas.records.get(lhs_pin)).flatten();
+        if matching_nodes.is_empty() && !any_record_matches && pin_rec_hit.is_none() {
+            return Err(format!("target: no record {target}"));
+        }
+        anchors = matching_nodes.iter().map(|n| n.id.to_string()).collect();
+        if let Some(p) = pin_rec_hit
+            && !anchors.iter().any(|a| a == p.id.as_str())
+        {
+            anchors.push(p.id.to_string());
+        }
+        if let Some(first) = matching_nodes.first().copied().or(pin_rec_hit) {
+            stratum = first.stratum;
+            sublayer = first.sublayer.to_string();
+        }
+        path_filter = Some((pf_pin, pf_path));
+    }
+
+    let anchor_set: HashSet<&str> = anchors.iter().map(String::as_str).collect();
+    let mut accepted_findings: Vec<&LiveRecordFact> = Vec::new();
+    let mut in_review_findings: Vec<&LiveRecordFact> = Vec::new();
+    let mut closed_findings_count: usize = 0;
+    let mut active_holds: Vec<&LiveRecordFact> = Vec::new();
+    let mut overturned_count: usize = 0;
+
+    if let Some((pf_pin, pf_path)) = &path_filter {
+        for r in atlas.records.values() {
+            if r.kind == "finding" {
+                let in_slice = (!anchor_set.is_empty() && r.targets.iter().any(|t| anchor_set.contains(t.as_str())))
+                    || record_matches_path_filter(r, pf_pin, pf_path);
+                if !in_slice {
+                    continue;
+                }
+                if r.state == "accepted" {
+                    accepted_findings.push(r);
+                } else if is_in_review(&r.state) {
+                    in_review_findings.push(r);
+                } else {
+                    closed_findings_count += 1;
+                }
+            } else if r.kind == "graveyard" {
+                let in_slice = (!anchor_set.is_empty() && r.targets.iter().any(|t| anchor_set.contains(t.as_str())))
+                    || record_matches_path_filter(r, pf_pin, pf_path);
+                if !in_slice {
+                    continue;
+                }
+                if r.amnesty_promoted_to.as_deref().is_some_and(|s| !s.is_empty()) || r.state == "superseded-by-finding" {
+                    overturned_count += 1;
+                } else if is_active_hold(r) {
+                    active_holds.push(r);
+                }
+            }
+        }
+    } else {
+        let mut idxs: Vec<usize> = anchors
+            .iter()
+            .filter_map(|a| atlas.checks_by_target.get(a.as_str()))
+            .flatten()
+            .copied()
+            .collect();
+        idxs.sort_unstable();
+        idxs.dedup();
+        for idx in idxs {
+            let r = &atlas.records[idx];
+            if r.kind == "finding" {
+                if r.state == "accepted" {
+                    accepted_findings.push(r);
+                } else if is_in_review(&r.state) {
+                    in_review_findings.push(r);
+                } else {
+                    closed_findings_count += 1;
+                }
+            } else if r.kind == "graveyard" {
+                if r.amnesty_promoted_to.as_deref().is_some_and(|s| !s.is_empty()) || r.state == "superseded-by-finding" {
+                    overturned_count += 1;
+                } else if is_active_hold(r) {
+                    active_holds.push(r);
+                }
+            }
+        }
+    }
+
+    let mut severities_accepted = empty_sev_counts();
+    for f in &accepted_findings {
+        count_severity(&mut severities_accepted, f);
+    }
+
+    struct LocusBucket<'r> {
+        locus: String,
+        pin_key: Option<String>,
+        path: Option<String>,
+        line_window: String,
+        accepted: Vec<&'r LiveRecordFact>,
+        in_review: Vec<&'r LiveRecordFact>,
+    }
+    let mut locus_buckets: IndexMap<String, LocusBucket> = IndexMap::new();
+    for (f, is_acc) in accepted_findings.iter().map(|&f| (f, true)).chain(in_review_findings.iter().map(|&f| (f, false))) {
+        let (locus, pin_key, path, line_window) = primary_locus_of_finding(f);
+        let b = locus_buckets.entry(locus.clone()).or_insert_with(|| LocusBucket {
+            locus, pin_key, path, line_window, accepted: Vec::new(), in_review: Vec::new(),
+        });
+        if is_acc {
+            b.accepted.push(f);
+        } else {
+            b.in_review.push(f);
+        }
+    }
+
+    let sev_rank_of = |r: &LiveRecordFact| -> i64 { fact_severity(r).max(0) };
+    let highest_bucket_sev = |b: &LocusBucket| -> i64 {
+        let pool = if !b.accepted.is_empty() { &b.accepted } else { &b.in_review };
+        pool.iter().map(|r| sev_rank_of(r)).max().unwrap_or(0)
+    };
+    let mut bucket_list: Vec<LocusBucket> = locus_buckets.into_values().collect();
+    bucket_list.sort_by(|a, b| {
+        (!b.accepted.is_empty())
+            .cmp(&(!a.accepted.is_empty()))
+            .then_with(|| highest_bucket_sev(b).cmp(&highest_bucket_sev(a)))
+            .then_with(|| b.accepted.len().cmp(&a.accepted.len()))
+            .then_with(|| b.in_review.len().cmp(&a.in_review.len()))
+            .then_with(|| js::cmp(&a.locus, &b.locus))
+    });
+    let confirmed_loci: Vec<Value> = bucket_list
+        .into_iter()
+        .take(max_loci)
+        .map(|b| {
+            let best_sev = highest_bucket_sev(&b);
+            let mut members: Vec<&LiveRecordFact> = b.accepted.iter().chain(&b.in_review).copied().collect();
+            members.sort_by(|x, y| {
+                (y.state == "accepted")
+                    .cmp(&(x.state == "accepted"))
+                    .then_with(|| sev_rank_of(y).cmp(&sev_rank_of(x)))
+                    .then_with(|| js::cmp(&x.id, &y.id))
+            });
+            let top = members[0];
+            let mut dcs: Vec<&str> = members.iter().filter_map(|m| m.defect_class.as_deref()).collect();
+            dcs.sort_by(|x, y| js::cmp(x, y));
+            dcs.dedup();
+            json!({
+                "locus": b.locus,
+                "pin_key": b.pin_key,
+                "path": b.path,
+                "line_window": b.line_window,
+                "accepted_count": b.accepted.len(),
+                "in_review_count": b.in_review.len(),
+                "highest_severity": severity_name(best_sev),
+                "defect_classes": dcs,
+                "finding_ids": members.iter().take(8).map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                "top_title": wrap(&top.title, &top.id, top.authors.first().copied(), 180),
+            })
+        })
+        .collect();
+
+    let mut dc_buckets: IndexMap<&str, Vec<&LiveRecordFact>> = IndexMap::new();
+    for f in accepted_findings.iter().chain(&in_review_findings).copied() {
+        if let Some(dc) = f.defect_class.as_deref() {
+            dc_buckets.entry(dc).or_default().push(f);
+        }
+    }
+    let mut dc_rows: Vec<(&str, usize, i64, Value)> = dc_buckets
+        .into_iter()
+        .map(|(dc, mut members)| {
+            members.sort_by(|x, y| {
+                (y.state == "accepted")
+                    .cmp(&(x.state == "accepted"))
+                    .then_with(|| y.variant_of.is_none().cmp(&x.variant_of.is_none()))
+                    .then_with(|| js::cmp(&x.id, &y.id))
+            });
+            let acc_count = members.iter().filter(|m| m.state == "accepted").count();
+            let in_rev_count = members.len() - acc_count;
+            let var_count = members.iter().filter(|m| m.variant_of.is_some()).count();
+            let best_rank = members.iter().map(|m| sev_rank_of(m)).max().unwrap_or(0);
+            let canonical = members
+                .iter()
+                .find(|m| m.variant_of.is_none())
+                .map(|m| m.id.as_str())
+                .or_else(|| members[0].variant_of.as_deref())
+                .unwrap_or(members[0].id.as_str());
+            let row = json!({
+                "defect_class": dc,
+                "canonical_finding": canonical,
+                "accepted_count": acc_count,
+                "in_review_count": in_rev_count,
+                "variant_count": var_count,
+                "highest_severity": severity_name(best_rank),
+                "finding_ids": members.iter().take(10).map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            });
+            (dc, acc_count, best_rank, row)
+        })
+        .collect();
+    dc_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| js::cmp(a.0, b.0)));
+    let defect_classes: Vec<Value> = dc_rows.into_iter().take(if compact { 5 } else { 12 }).map(|(_, _, _, v)| v).collect();
+
+    let (mut verified_holds, mut reported_holds, mut disputed_holds) = (0usize, 0usize, 0usize);
+    let (mut m_runner, mut m_proof, mut m_deriv, mut m_source) = (0i64, 0i64, 0i64, 0i64);
+    let mut reason_counts: HashMap<&str, usize> = HashMap::new();
+    for h in &active_holds {
+        match h.evidence_group().unwrap_or("reported") {
+            "verified" => verified_holds += 1,
+            "disputed" => disputed_holds += 1,
+            _ => reported_holds += 1,
+        }
+        if let Some(ev) = &h.evidence_summary {
+            for &m in ev.methods.iter().flatten() {
+                match m {
+                    "runner" => m_runner += 1,
+                    "proof" => m_proof += 1,
+                    "derivation" => m_deriv += 1,
+                    "source" => m_source += 1,
+                    _ => {}
+                }
+            }
+        }
+        let rc = h.evidence_summary.as_ref().and_then(|e| e.reason_code).unwrap_or("other");
+        *reason_counts.entry(rc).or_default() += 1;
+    }
+    let mut reason_list: Vec<(&str, usize)> = reason_counts.into_iter().collect();
+    reason_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| js::cmp(a.0, b.0)));
+    let mut reason_codes_obj = Object::new();
+    for (rc, cnt) in reason_list {
+        reason_codes_obj.insert(rc.to_owned(), cnt.into());
+    }
+
+    let mut sorted_holds = active_holds.clone();
+    sorted_holds.sort_by(|a, b| {
+        (b.evidence_group() == Some("verified"))
+            .cmp(&(a.evidence_group() == Some("verified")))
+            .then_with(|| newest_first(a, b))
+    });
+    let tested_boundaries: Vec<Value> = sorted_holds
+        .iter()
+        .filter(|h| h.boundary_tested.as_deref().is_some_and(|s| !s.is_empty()))
+        .take(if compact { 3 } else { 8 })
+        .map(|h| {
+            let e = h.evidence_summary.as_ref();
+            let mut v = Object::new();
+            v.insert("id".into(), h.id.as_str().into());
+            v.insert("evidence_status".into(), e.map_or("reported", |x| x.group).into());
+            v.insert("basis".into(), e.map_or("none", |x| x.basis).into());
+            v.insert("reason_code".into(), e.and_then(|x| x.reason_code).unwrap_or("other").into());
+            if let Some(hint) = h.pin_hint.as_deref().filter(|s| !s.is_empty()) {
+                v.insert("pin_hint".into(), hint.into());
+            }
+            v.insert(
+                "boundary_tested".into(),
+                wrap(h.boundary_tested.as_deref().unwrap_or(""), &format!("{}#boundary", h.id), h.authors.first().copied(), 240),
+            );
+            Value::Object(v)
+        })
+        .collect();
+
+    let mut reusable_code_facts: Vec<Value> = Vec::new();
+    let mut total_reusable_claims: usize = 0;
+    let mut seen_claims: HashSet<String> = HashSet::new();
+    for h in &sorted_holds {
+        let Some(claims) = &h.reusable_claims else { continue };
+        let author = h.authors.first().copied();
+        let ev_status = h.evidence_group().unwrap_or("reported");
+        for (claim_idx, c) in claims.iter().enumerate() {
+            if let Some((pf_pin, pf_path)) = &path_filter
+                && (c.path != *pf_path || (!pf_pin.is_empty() && strip_pin(&c.pin) != pf_pin))
+            {
+                continue;
+            }
+            let key = format!("{}\0{}\0{}\0{}\0{}", strip_pin(&c.pin), c.path, c.lines.as_deref().unwrap_or(""), c.kind, c.fact);
+            if !seen_claims.insert(key) {
+                continue;
+            }
+            total_reusable_claims += 1;
+            if reusable_code_facts.len() < max_claims {
+                let mut item = Object::new();
+                item.insert("source_id".into(), h.id.as_str().into());
+                item.insert("evidence_status".into(), ev_status.into());
+                item.insert("pin".into(), c.pin.as_str().into());
+                item.insert("path".into(), c.path.as_str().into());
+                if let Some(l) = &c.lines {
+                    item.insert("lines".into(), l.as_str().into());
+                }
+                if let Some(sym) = &c.symbol {
+                    item.insert("symbol".into(), wrap(sym, &format!("{}#claim-{claim_idx}-symbol", h.id), author, 120));
+                }
+                item.insert("kind".into(), c.kind.as_str().into());
+                item.insert("fact".into(), wrap(&c.fact, &format!("{}#claim-{claim_idx}", h.id), author, 240));
+                reusable_code_facts.push(Value::Object(item));
+            }
+        }
+    }
+
+    let mut probed_pin_path_keys: HashSet<&str> = HashSet::new();
+    for r in accepted_findings.iter().chain(&in_review_findings).chain(&active_holds) {
+        for pp in r.pin_paths.iter().flatten() {
+            probed_pin_path_keys.insert(strip_pin(pp));
+        }
+    }
+    let mut unprobed_pin_paths: Vec<String> = Vec::new();
+    let mut seen_unprobed_paths: HashSet<String> = HashSet::new();
+    for aid in &anchors {
+        let Some(n) = atlas.records.get(aid.as_str()).filter(|n| n.kind != "pin") else { continue };
+        for pp in n.pin_paths.iter().flatten() {
+            let norm = strip_pin(pp);
+            if !probed_pin_path_keys.contains(norm) && seen_unprobed_paths.insert(norm.to_owned()) {
+                unprobed_pin_paths.push(pp.to_string());
+                if unprobed_pin_paths.len() >= max_unprobed {
+                    break;
+                }
+            }
+        }
+        if unprobed_pin_paths.len() >= max_unprobed {
+            break;
+        }
+    }
+
+    let mut neighbor_candidates: IndexMap<&str, &LiveRecordFact> = IndexMap::new();
+    for aid in &anchors {
+        for nb in atlas.curated_neighbors.get(aid.as_str()).into_iter().flatten() {
+            if anchor_set.contains(nb.as_str()) || nb.starts_with("PIN-") || neighbor_candidates.contains_key(nb.as_str()) {
+                continue;
+            }
+            let Some(nb_rec) = atlas.records.get(nb.as_str()).filter(|r| r.kind != "pin") else { continue };
+            let has_accepted = atlas
+                .checks_by_target
+                .get(nb.as_str())
+                .is_some_and(|idxs| idxs.iter().any(|&i| atlas.records[i].kind == "finding" && atlas.records[i].state == "accepted"));
+            if !has_accepted {
+                neighbor_candidates.insert(nb.as_str(), nb_rec);
+            }
+        }
+    }
+    let mut neighbor_rows: Vec<(&LiveRecordFact, usize)> = neighbor_candidates
+        .into_values()
+        .map(|nb_rec| {
+            let holds = atlas
+                .checks_by_target
+                .get(nb_rec.id.as_str())
+                .map_or(0, |idxs| idxs.iter().filter(|&&i| is_active_hold(&atlas.records[i])).count());
+            (nb_rec, holds)
+        })
+        .collect();
+    neighbor_rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| js::cmp(&a.0.id, &b.0.id)));
+    let unprobed_neighbors: Vec<Value> = neighbor_rows
+        .into_iter()
+        .take(max_unprobed)
+        .map(|(nb_rec, holds)| {
+            let mut v = Object::new();
+            v.insert("id".into(), nb_rec.id.as_str().into());
+            v.insert("kind".into(), nb_rec.kind.as_str().into());
+            v.insert("stratum".into(), nb_rec.stratum.into());
+            v.insert("accepted_findings".into(), 0.into());
+            v.insert("active_holds".into(), holds.into());
+            if let Some(hint) = nb_rec.pin_hint.as_deref().filter(|s| !s.is_empty()) {
+                v.insert("pin_hint".into(), hint.into());
+            }
+            v.insert("title".into(), wrap(&nb_rec.title, &nb_rec.id, nb_rec.authors.first().copied(), 160));
+            Value::Object(v)
+        })
+        .collect();
+
+    let mut receipt_methods = Object::new();
+    receipt_methods.insert("runner".into(), m_runner.into());
+    receipt_methods.insert("proof".into(), m_proof.into());
+    receipt_methods.insert("derivation".into(), m_deriv.into());
+    receipt_methods.insert("source".into(), m_source.into());
+
+    Ok(json!({
+        "target": target,
+        "baseline": atlas.baseline,
+        "stratum": stratum,
+        "sublayer": sublayer,
+        "anchors": &anchors[..anchors.len().min(16)],
+        "counts": {
+            "accepted_findings": accepted_findings.len(),
+            "in_review_findings": in_review_findings.len(),
+            "closed_findings": closed_findings_count,
+            "active_holds": active_holds.len(),
+            "verified_holds": verified_holds,
+            "overturned_holds": overturned_count,
+            "reusable_claims": total_reusable_claims,
+            "severities_accepted": severities_accepted,
+        },
+        "confirmed_loci": confirmed_loci,
+        "defect_classes": defect_classes,
+        "hold_coverage": {
+            "verified_holds": verified_holds,
+            "reported_holds": reported_holds,
+            "disputed_holds": disputed_holds,
+            "overturned_holds": overturned_count,
+            "receipt_methods": Value::Object(receipt_methods),
+            "reason_codes": Value::Object(reason_codes_obj),
+            "tested_boundaries": tested_boundaries,
+        },
+        "reusable_code_facts": reusable_code_facts,
+        "unprobed_frontier": {
+            "unprobed_pin_paths": unprobed_pin_paths,
+            "unprobed_neighbors": unprobed_neighbors,
         },
     }))
 }

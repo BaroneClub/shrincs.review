@@ -824,7 +824,9 @@ fn collect_finding_slots(
             let haircut = match sev_gap { 2.. => positive(pp, "overclaim_haircut"), 1 => positive(pp, "overclaim_one_tier_haircut"), _ => None }.filter(|h| *h <= 1.0).unwrap_or(1.0);
             let overclaimed = sev_gap >= 2 || (sev_gap == 1 && haircut < 1.0);
             let hazard_mult = if is_upgrade_hazard_finding(f, s, opts.cls, pp) { raw(pp, &["upgrade_hazard_bonus", "multiplier"]) } else { 1.0 };
-            let finder_award = round_half_even(rate(pp, "finding_accepted", s)? * m_mult * hazard_mult * haircut);
+            let is_variant = f.str("variant_of").is_some_and(|vo| !vo.is_empty() && vo != f.id());
+            let variant_mult = if is_variant { positive(pp, "variant_finding_multiplier").filter(|m| *m <= 1.0).unwrap_or(1.0) } else { 1.0 };
+            let finder_award = round_half_even(rate(pp, "finding_accepted", s)? * m_mult * hazard_mult * haircut * variant_mult);
             let base_review_award = round_half_even(rate(pp, "review_matched_accept", s)? * m_mult);
             let calib_bonus = if overclaimed { positive(pp, "review_calibration_bonus").map_or(0.0, |b| round_half_even(b * m_mult)) } else { 0.0 };
             let info_daily_cap = cap(pp, "informational_finding_daily_cap");

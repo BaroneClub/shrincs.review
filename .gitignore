@@ -24,4 +24,5 @@ coverage/
 *.key
 /tmp/
 .DS_Store
-.claude/
+.claude/*
+!.claude/skills/

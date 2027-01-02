@@ -318,7 +318,7 @@ impl Corpus {
                 let claimed = e.record.str("claimed_severity");
                 given(&mut put, &[("finding_type", "finding_type"), ("claimed_severity", "claimed_severity")]);
                 put("verified_severity", json!(o.and_then(|o| o.verified_severity.as_ref())));
-                given(&mut put, &[("task", "task")]);
+                given(&mut put, &[("task", "task"), ("defect_class", "defect_class"), ("variant_of", "variant_of")]);
                 put("lease", lease());
                 put("review_round", o.map_or(1, |o| o.review_round).into());
                 put("reviews", b.reviews.iter().map(|r| or_null_of(r, "id")).collect());
@@ -352,6 +352,9 @@ impl Corpus {
                 given(&mut put, &[("graveyard_kind", "kind"), ("reason_code", "reason_code"), ("subject", "subject")]);
                 put("task", e.record.str("task").filter(|t| !t.is_empty()).map_or(Value::Null, Value::from));
                 put("lease", lease());
+                if let Some(rc) = e.record.get("reusable_claims").and_then(Json::as_array) {
+                    put("reusable_claims_count", rc.len().into());
+                }
             }
             (_, "coverage") => {
                 given(&mut put, &[("task", "task"), ("lease", "lease")]);

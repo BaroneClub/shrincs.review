@@ -9,18 +9,19 @@ use crate::mirror_feedback::{mirror_learning_index, mirror_view_for_finding};
 use crate::{
     bugreport::OBJECT_PROTOTYPE,
     checker::{
-        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope, check_finding_record_scope_with_base}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web_with_index, enveloped_misalignment_origin, lineage_tree, synthetic_task_lineage_tree},
+        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope, check_finding_record_scope_with_base},
+        finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, TargetDossierOptions, build_finding_web_with_index, build_target_dossier, enveloped_misalignment_origin, lineage_tree, synthetic_task_lineage_tree},
         follow_ups::{check_follow_up_task_bounds, follow_up_policy, follow_up_task_bounds_for_repo, normalise_text},
         frontmatter::parse_front_matter_marked, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
-        knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::{from_allowed, link_allowed}, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
+        knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::{from_allowed, link_allowed}, lint_content::lint_content, lint_quotes::lint_quotes, locus::{extract_structural_loci, strip_pin},
         model::STRATA, pins::{PinCitationOptions, build_pin_map, pin_map, check_node_pin_citations, check_node_pin_citations_with_opts}, plain_writing::check_plain_writing,
-        pr::{BranchInfo, ParsedBranch, check_graveyard_failed_refutation_task_kind_for_branch, check_graveyard_task_required, check_pr_title_and_form, check_record_task_binding_in_repo, parse_branch_full},
+        pr::{BranchInfo, ParsedBranch, check_commit_message, check_graveyard_failed_refutation_task_kind_for_branch, check_graveyard_task_required, check_pr_title_and_form_for_kind, check_record_task_binding_in_repo, parse_branch_full},
         schema::{is_witness_path, node_kind_of, validate_marked_record, validate_witness_manifest}, text::{locale_cmp, neutralize, tokens},
         validate::{check_future_dates, extract_mentioned_prior_ids, prefix_of_record_id, record_target_anchors, requires_guardrail_disclosure, requires_prior_work_citation, seq_of_record_id},
     },
     context::Ctx, implementers::{EntryFilter, entries_with, subject_view}, issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks, tool_requirements}, js,
     snapshot::{last_signed_protocol_version, protocol_info, status_object}, task_catalog::{each_task_public, task_public}, tasks::task_row,
-    util::{Error, Object, Res, parse_json_or, strings},
+    util::{Error, Object, Res, parse_json_or, sev_rank, strings},
 };
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
@@ -105,6 +106,7 @@ fn check_value(name: &str, p: &Value, v: &Value) -> ToolResult<()> {
             }
         }
         Some("boolean") if !v.is_boolean() => return bad("must be a boolean".into()),
+        Some("object") if !v.is_object() => return bad("must be an object".into()),
         Some("array") => {
             let Some(list) = v.as_array() else { return bad("must be an array".into()) };
             if let Some(n) = above(list.len() as f64, "maxItems") {
@@ -1175,6 +1177,7 @@ pub fn context_pack(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> 
         return independent_view(ctx, &c, a, boundary, IndependentTool::ContextPack);
     }
     let compact = a.get("compact") == Some(&Value::Bool(true));
+    let include_closed = a.get("include_closed") == Some(&Value::Bool(true));
     let n = number(a, "per_section").unwrap_or(if compact { 3 } else { 5 }) as usize;
     let (target, question) = (text(a, "target"), text(a, "question"));
     if target.or(question).is_none() {
@@ -1237,9 +1240,43 @@ pub fn context_pack(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> 
     };
     let node = target.filter(|t| c.get(t).is_some_and(|e| e.kind == "node"));
     let pins_capped = RefCell::new(false);
-    let section = |fits: &dyn Fn(&Live) -> bool, more: &dyn Fn(&Live) -> Value| {
+    let entry_question_hits = |e: &Live| -> usize {
+        if question_words.is_empty() {
+            return 0;
+        }
+        let hay = tokens(&format!("{} {} {} {}", e.id, e.title(), e.text("summary"), e.text("claim")));
+        question_words.iter().filter(|w| hay.contains(w)).count()
+    };
+    let is_closed_finding = |e: &Live| -> bool {
+        e.kind == "finding" && (matches!(e.state, Some("withdrawn" | "refuted" | "duplicate")) || c.is_withdrawn(e))
+    };
+    let closed_omitted = if include_closed {
+        0
+    } else {
+        pool.values().filter(|e| is_closed_finding(e)).count()
+    };
+    let finding_state_rank = |e: &Live| -> u8 {
+        match e.state {
+            Some("accepted") => 2,
+            Some("withdrawn" | "refuted" | "duplicate" | "out-of-scope" | "intake-rejected") => 0,
+            _ if c.is_withdrawn(e) => 0,
+            _ => 1,
+        }
+    };
+    let hold_evidence_rank = |e: &Live| -> u8 {
+        if c.atlas.records.get(&e.id).and_then(|f| f.evidence_group()) == Some("verified") {
+            2
+        } else if !e.is_derived() && !matches!(e.state, Some("superseded-by-finding" | "deprecated")) {
+            1
+        } else {
+            0
+        }
+    };
+    let section_with_cmp = |fits: &dyn Fn(&Live) -> bool,
+                            more: &dyn Fn(&Live) -> Value,
+                            cmp: &dyn Fn(&Live, &Live) -> Ordering| {
         let mut l: Vec<&Live> = pool.values().filter(|e| fits(e)).collect();
-        l.sort_by(|x, y| rank_tier(y).cmp(&rank_tier(x)).then_with(|| by_newest_latest_id(x, y)));
+        l.sort_by(|x, y| cmp(x, y));
         let items: Vec<Value> = l.iter().take(n).map(|e| {
             let mut out = research_brief(ctx, &c, **e, boundary);
             // For a node-ID lookup, say how each source record links to that exact node (e.g. about, cites).
@@ -1258,6 +1295,8 @@ pub fn context_pack(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> 
         }
         json!({ "total": l.len(), "omitted": l.len().saturating_sub(n), "items": items })
     };
+    let default_cmp = |x: &Live, y: &Live| rank_tier(y).cmp(&rank_tier(x)).then_with(|| by_newest_latest_id(x, y));
+    let section = |fits: &dyn Fn(&Live) -> bool, more: &dyn Fn(&Live) -> Value| section_with_cmp(fits, more, &default_cmp);
     let plain = |fits: &dyn Fn(&Live) -> bool| section(fits, &|_| Value::Null);
     let pinned = |e: &Live| json!({ "pinned": pinned_refs(&c, e), "pins_total": e.pins().count() });
     let mut cited: IndexSet<&str> = pool.values().flat_map(|e| e.entry.pins()).map(pin_of).collect();
@@ -1317,7 +1356,10 @@ pub fn context_pack(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> 
     })).collect();
     let finding_facts = |e: &Live| {
         let facts = c.facts(e).unwrap_or_default();
-        let shown: Object = ["finding_type", "claimed_severity", "verified_severity", "task"].iter().filter_map(|k| Some(((*k).to_owned(), facts.get(*k)?.clone()))).collect();
+        let shown: Object = ["finding_type", "claimed_severity", "verified_severity", "task", "defect_class", "variant_of"]
+            .iter()
+            .filter_map(|k| Some(((*k).to_owned(), facts.get(*k)?.clone())))
+            .collect();
         json!({ "facts": shown })
     };
     let spec_or_code = |e: &Live| e.kind == "node" && matches!(e.typ.as_str(), "spec-section" | "code-location" | "implementation" | "concept");
@@ -1325,11 +1367,35 @@ pub fn context_pack(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> 
     const SECTION_NAMES: [&str; 8] = [
         "spec_and_code", "prior_findings", "prior_reviews", "null_results", "coverage_notes", "open_leads", "open_follow_ups", "open_tasks",
     ];
+    let mut prior_findings_sec = section_with_cmp(
+        &|e| e.kind == "finding" && (include_closed || !is_closed_finding(e)),
+        &finding_facts,
+        &|x, y| {
+            rank_tier(y)
+                .cmp(&rank_tier(x))
+                .then_with(|| finding_state_rank(y).cmp(&finding_state_rank(x)))
+                .then_with(|| sev_rank(y.severity.unwrap_or("")).cmp(&sev_rank(x.severity.unwrap_or(""))))
+                .then_with(|| entry_question_hits(y).cmp(&entry_question_hits(x)))
+                .then_with(|| by_newest_latest_id(x, y))
+        },
+    );
+    prior_findings_sec["closed_omitted"] = closed_omitted.into();
+    let null_results_sec = section_with_cmp(
+        &|e| (e.kind == "coverage" && is_null_result(e)) || e.kind == "graveyard",
+        &|_| Value::Null,
+        &|x, y| {
+            rank_tier(y)
+                .cmp(&rank_tier(x))
+                .then_with(|| hold_evidence_rank(y).cmp(&hold_evidence_rank(x)))
+                .then_with(|| entry_question_hits(y).cmp(&entry_question_hits(x)))
+                .then_with(|| by_newest_latest_id(x, y))
+        },
+    );
     let sections = json!({
         "spec_and_code": section(&spec_or_code, &pinned),
-        "prior_findings": section(&|e| e.kind == "finding", &finding_facts),
+        "prior_findings": prior_findings_sec,
         "prior_reviews": plain(&|e| matches!(e.kind, "review" | "decision")),
-        "null_results": plain(&|e| (e.kind == "coverage" && is_null_result(e)) || e.kind == "graveyard"),
+        "null_results": null_results_sec,
         "coverage_notes": plain(&|e| e.kind == "coverage" && !is_null_result(e)),
         "open_leads": plain(&|e| e.kind == "lead" && is_open_lead(e.state)),
         "open_follow_ups": plain(&|e| e.kind == "follow-up" && e.state == Some("proposed")),
@@ -1512,12 +1578,56 @@ fn duplicate_check(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
         }
         with(meta, brief(ctx, *e, boundary).into())
     }).collect();
+    let pins_arg: Vec<Value> = a.get("pins").and_then(Value::as_array).cloned().unwrap_or_default();
+    let draft_joined = drafts.join(" ");
+    let (structural_duplicate, structural_matches) = if let Some(repo) = ctx.repo.as_deref() {
+        let idx = crate::dedup::repo_title_index(repo, &ctx.policy);
+        let hits = idx.search_with_pins(&draft_joined, &pins_arg, None, limit);
+        let is_dup = hits.iter().any(|m| {
+            m.is_duplicate
+                && !self_ids.contains(&m.id)
+                && c.get(&m.id).is_some_and(|e| (e.kind != "lead" || is_open_lead(e.state)) && e.kind != "graveyard")
+        });
+        let round3 = |x: f64| js::num(js::round(x * 1000.0) / 1000.0);
+        let items: Vec<Value> = hits
+            .into_iter()
+            .map(|m| {
+                let mut meta = Object::from_iter([
+                    ("id".to_owned(), m.id.as_str().into()),
+                    ("score".to_owned(), round3(m.score)),
+                    ("jaccard".to_owned(), round3(m.jaccard)),
+                    ("bm25".to_owned(), round3(m.bm25)),
+                    ("locus_overlap".to_owned(), round3(m.locus_overlap)),
+                    ("line_overlap".to_owned(), round3(m.line_overlap)),
+                    ("matched_files".to_owned(), m.matched_files.into()),
+                    ("overlapping_line_spans".to_owned(), m.overlapping_line_spans.into()),
+                    ("same_symbol".to_owned(), m.same_symbol.into()),
+                    ("duplicate".to_owned(), m.is_duplicate.into()),
+                    ("reasons".to_owned(), json!(m.reasons)),
+                ]);
+                if self_ids.contains(&m.id) {
+                    meta.insert("self_match".to_owned(), true.into());
+                }
+                match c.get(&m.id) {
+                    Some(entry) => with(meta, brief(ctx, entry, boundary).into()),
+                    None => Value::Object(meta),
+                }
+            })
+            .collect();
+        (is_dup, items)
+    } else {
+        (false, vec![])
+    };
     Ok(json!({
         "rule": format!(
             "ADR 0016: duplicate when equal after normalisation, or token Jaccard ≥ {} with at least {} tokens each. The gate compares follow-ups with open leads, non-retired tasks, findings and earlier open follow-ups; graveyard and closed leads are shown for context.",
             js::number_text(p.similarity), js::number_text(p.min_tokens),
         ),
-        "duplicate": duplicate, "nearest": nearest, "related": related,
+        "duplicate": duplicate,
+        "structural_duplicate": structural_duplicate,
+        "nearest": nearest,
+        "structural_matches": structural_matches,
+        "related": related,
         "related_note": "Advisory only: related ranks prior records (including merged graveyard null results) by text, metadata, shared targets/pin paths and answer relations to help spot rewordings. It never makes duplicate true, rejects a question, or retires or withholds a task; record bodies are not read.",
     }))
 }
@@ -1534,7 +1644,7 @@ pub fn kind_for_path(path: &str) -> Option<&'static str> {
 }
 
 /// A finding or null result that came before: new work on the same target has to cite one.
-fn prior_work_issue(c: &Corpus, kind: &str, path: &str, data: &Value, body: &str, submission_day: &str) -> Option<Issue> {
+fn prior_work_issue(ctx: &Ctx, c: &Corpus, kind: &str, path: &str, data: &Value, body: &str, submission_day: &str) -> Option<Issue> {
     let field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
     let (id, lease) = (field("id"), field("lease"));
     let rec_date = js::slice(field("created"), 0, 10);
@@ -1586,10 +1696,30 @@ fn prior_work_issue(c: &Corpus, kind: &str, path: &str, data: &Value, body: &str
     }
     let strict = !older.is_empty();
     let (examples, anchor) = if strict { (&older, older_anchor) } else { (&same_day, same_day_anchor) };
+    let mut ranked_examples: Vec<&str> = Vec::new();
+    if let Some(repo) = ctx.repo.as_deref() {
+        let idx = crate::dedup::repo_title_index(repo, &ctx.policy);
+        let draft_query = format!("{} {}", field("title"), if kind == "finding" { field("claim") } else { field("summary") });
+        let draft_pins: &[Value] = data.get("pins").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        let loci = extract_structural_loci(draft_pins);
+        for hit in idx.search_filtered(&draft_query, &loci, (!id.is_empty()).then_some(id), 5, |cand| examples.contains(cand)) {
+            if let Some(&ex) = examples.get(hit.id.as_str()) {
+                ranked_examples.push(ex);
+            }
+        }
+    }
+    for &ex in examples {
+        if ranked_examples.len() >= 5 {
+            break;
+        }
+        if !ranked_examples.contains(&ex) {
+            ranked_examples.push(ex);
+        }
+    }
     let place = if kind == "finding" { "front-matter links (type cites or refines) or prior_art" } else { "front-matter links (type cites or refines) or the graveyard summary/body" };
     let message = format!(
         "target {} already has prior swarm records ({}); cite at least one in {place} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)",
-        anchor.unwrap_or_default(), examples.iter().take(5).copied().collect::<Vec<_>>().join(", "),
+        anchor.unwrap_or_default(), ranked_examples.join(", "),
     );
     Some(if strict { err(path, "prior-work.citation-required", message) } else { flag(path, "prior-work.citation-required", message) })
 }
@@ -1652,7 +1782,7 @@ fn draft_branch_context(a: &Object) -> ToolResult<(Option<ParsedBranch>, Option<
         let info = task.map(|t| BranchInfo { kind: if t == "unsolicited-finding" { "finding" } else { "deliverable" }, task: Some(t.to_owned()), lease: None });
         return Ok((None, info));
     };
-    let Some(parsed) = parse_branch_full(name) else { return refuse("branch: not a recognised PR branch (protocol 7.2)") };
+    let Some(parsed) = parse_branch_full(name) else { return refuse("branch: not a recognised PR branch (protocol 6.4)") };
     match task.filter(|t| parsed.info.task.as_deref() != Some(*t)) {
         Some(t) => refuse(format!("task: {t} does not match branch task {}", parsed.info.task.as_deref().unwrap_or("none"))),
         None => {
@@ -1685,7 +1815,7 @@ fn is_path_on_main(ctx: &Ctx, path: &str) -> bool {
 fn lint_draft_record_content(data: &Value, body: &str, path: &str, policy: &crate::checker::policy::Policy) -> Res<Vec<Issue>> {
     const FRONTMATTER_TEXT_FIELDS: &[&str] = &[
         "title", "summary", "claim", "severity_argument", "evidence", "prior_art",
-        "what_was_tried", "where_it_broke", "scope", "narrower_claim", "guardrail_note", "rationale",
+        "what_was_tried", "where_it_broke", "reusable_parts", "scope", "narrower_claim", "guardrail_note", "rationale",
     ];
     let mut out = lint_content(body, path, policy)?;
     for key in FRONTMATTER_TEXT_FIELDS {
@@ -1694,6 +1824,37 @@ fn lint_draft_record_content(data: &Value, body: &str, path: &str, policy: &crat
                 x.message = format!("frontmatter.{key}: {}", x.message);
                 x
             }));
+        }
+    }
+    if let Some(bt) = data.get("boundary_tested") {
+        if let Some(s) = bt.as_str().filter(|s| !s.is_empty()) {
+            out.extend(lint_content(s, path, policy)?.into_iter().map(|mut x| {
+                x.message = format!("boundary_tested: {}", x.message);
+                x
+            }));
+        } else if let Some(bto) = bt.as_object() {
+            let parts: Vec<&str> = ["condition", "held_under", "untested_beyond"]
+                .iter()
+                .filter_map(|k| bto.get(*k).and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                let text = parts.join("\n");
+                out.extend(lint_content(&text, path, policy)?.into_iter().map(|mut x| {
+                    x.message = format!("boundary_tested: {}", x.message);
+                    x
+                }));
+            }
+        }
+    }
+    if let Some(claims) = data.get("reusable_claims").and_then(Value::as_array) {
+        for (i, entry) in claims.iter().enumerate() {
+            if let Some(fact) = entry.as_object().and_then(|o| o.get("fact")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                out.extend(lint_content(fact, path, policy)?.into_iter().map(|mut x| {
+                    x.message = format!("reusable_claims[{i}]: {}", x.message);
+                    x
+                }));
+            }
         }
     }
     if let Some(assumptions) = data.get("assumptions").and_then(Value::as_array) {
@@ -1924,7 +2085,12 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
         ));
     }
     let links = array("links");
-    let refs = links.iter().map(|l| l.get("target")).chain(array("targets").iter().map(Some)).chain(array("pins").iter().map(|p| p.get("pin")));
+    let refs = links
+        .iter()
+        .map(|l| l.get("target"))
+        .chain(array("targets").iter().map(Some))
+        .chain(array("pins").iter().map(|p| p.get("pin")))
+        .chain([data.get("variant_of")]);
     for r in refs.flatten().filter_map(Value::as_str).filter(|r| RECORD_ID.is_match(r) && !c.has(r) && !r.starts_with("LSE-")) {
         issues.push(flag(path, "link.unknown-target", format!(
             "{r} is not in the index of merged records (index built {}, content of {}; a record merged since then is not in it yet). Unless your PR adds {r} itself, the gate fails a reference to a record that is not on main (for example link.dangling or pin.unknown)",
@@ -1998,7 +2164,7 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
             data.get("created").cloned().unwrap_or(Value::Null)
         };
         if requires_prior_work_citation(agent, Some(&effective_created)) {
-            issues.extend(prior_work_issue(&c, kind, path, &data, &body, &submission_day));
+            issues.extend(prior_work_issue(ctx, &c, kind, path, &data, &body, &submission_day));
         }
     }
     Ok(issues)
@@ -2050,6 +2216,7 @@ fn validate_draft(ctx: &Ctx, a: &Object) -> ToolResult<Value> {
     }
     let pr_title = text(a, "pr_title");
     let pr_body = text(a, "pr_body");
+    let commit_message = text(a, "commit_message");
     if pr_body.is_some_and(|b| js::byte_len(b) > DRAFT_MAX_BYTES) {
         return refuse(format!("pr_body: larger than {DRAFT_MAX_BYTES} bytes"));
     }
@@ -2090,21 +2257,135 @@ fn validate_draft(ctx: &Ctx, a: &Object) -> ToolResult<Value> {
             _ => None,
         };
         let upstream_orgs = ctx.policy.strings(&["contentLint", "upstream_orgs"]);
-        issues.extend(check_pr_title_and_form(
+        issues.extend(check_pr_title_and_form_for_kind(
             parsed_branch.as_ref(),
             branch_info.as_ref(),
             pr_title,
             pr_body,
             &upstream_orgs,
             task_kind.as_deref(),
+            Some(kind),
         ));
+    }
+    if let Some(msg) = commit_message {
+        issues.extend(check_commit_message(msg, branch_info.as_ref()));
     }
     let errors = issues.iter().filter(|i| i.level == Level::Error).count();
     Ok(json!({
         "kind": kind, "path": path, "side_effects": "none: nothing was stored, sent or logged", "ok": errors == 0, "errors": errors,
         "issues": issues.iter().take(200).map(|i| json!({ "level": i.level.text(), "rule": i.rule, "message": i.message })).collect::<Vec<_>>(),
-        "note": "Single-record and PR-text checks (schema, front matter, created-date freshness, plain writing, pin citations, content lint on body/front matter/receipts/follow-ups, quote lint, link types and targets, required graveyard subject link, witness.json schema/pins/entries, receipt.missing-file when evidence_files is given, branch/task/lease binding, and PR title/body F4+F5 notification lint and form agreement when pr_title or pr_body is given). The PR gate also runs repo-wide rules (cycles, duplicate links, per-PR follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
+        "note": "Single-record and PR-text checks (schema, front matter, created-date freshness, plain writing, pin citations, content lint on body/front matter/receipts/follow-ups, quote lint, link types and targets, required graveyard subject link, witness.json schema/pins/entries, receipt.missing-file when evidence_files is given, branch/task/lease binding, PR title/body F4+F5 notification lint and form agreement when pr_title or pr_body is given, and Agent:/Task:/Signed-off-by: commit trailers when commit_message is given). The PR gate also runs repo-wide rules (cycles, duplicate links, per-PR follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
     }))
+}
+
+/// Read-only lease-bound preflight (`POST /api/v1/leases/:id/presubmit`): pre-fills `branch` and/or `task` from the
+/// authenticated holder's lease when omitted, validates the draft record + optional `pr_title`, `pr_body`, and
+/// `commit_message`, and verifies sequential record ID reservations (`FND-*`, `REV-*`, `GRV-*`, `EXP-*`) before a PR is opened.
+pub fn validate_draft_for_lease(
+    ctx: &Ctx,
+    lease: &crate::leases::LeaseRow,
+    lease_reserved_ids: &[String],
+    holder_reserved_ids: &[String],
+    raw_args: &Object,
+) -> ToolResult<Value> {
+    static FND_IN_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^findings/(FND-[0-9]{6,})/").unwrap());
+    static REV_IN_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|/)(REV-[0-9]{6,})\.md$").unwrap());
+    static GRV_IN_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^graveyard/(GRV-[0-9]{6,})\.md$").unwrap());
+    static EXP_IN_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^explainer/modules/(EXP-[0-9]{3,})-[a-z0-9-]+\.md$").unwrap());
+
+    let tool = LISTING["tools"]
+        .as_array()
+        .and_then(|ts| ts.iter().find(|t| t["name"] == "validate_draft"))
+        .expect("validate_draft schema");
+    let mut args = raw_args.clone();
+    let path = args.get("path").and_then(Value::as_str).unwrap_or("").to_owned();
+    let lease_num = lease.id.strip_prefix("LSE-").unwrap_or(&lease.id);
+    let has_branch = args.get("branch").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_task = args.get("task").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+
+    if !has_branch {
+        if let Some(cap) = FND_IN_PATH.captures(&path) {
+            args.insert("branch".into(), format!("t/{}/{lease_num}/{}", lease.task, &cap[1]).into());
+        } else if is_finding_content_path(&path) {
+            if !has_task {
+                args.insert("task".into(), lease.task.clone().into());
+            }
+        } else if let Some(cap) = REV_IN_PATH.captures(&path) {
+            let pr_title_is_task = args.get("pr_title").and_then(Value::as_str).is_some_and(|t| t.starts_with("TASK-"));
+            if has_task || pr_title_is_task {
+                if lease.task.starts_with("TASK-") {
+                    args.insert("branch".into(), format!("t/{}/{lease_num}", lease.task).into());
+                }
+            } else {
+                args.insert("branch".into(), format!("r/{}", &cap[1]).into());
+            }
+        } else if lease.task.starts_with("TASK-") {
+            args.insert("branch".into(), format!("t/{}/{lease_num}", lease.task).into());
+        } else if !has_task {
+            args.insert("task".into(), lease.task.clone().into());
+        }
+    }
+
+    let validated = validate_args(&tool["inputSchema"], Some(&Value::Object(args)))?;
+    let mut res = validate_draft(ctx, &validated)?;
+
+    // Check sequential ID reservation on newly added records (`!on_main`, non-placeholder).
+    if !is_path_on_main(ctx, &path) {
+        let mut extra_err: Option<Value> = None;
+        if let Some(cap) = FND_IN_PATH.captures(&path) {
+            let fid = &cap[1];
+            if !lease_reserved_ids.iter().any(|r| r == fid) {
+                extra_err = Some(json!({
+                    "level": "error",
+                    "rule": "id.not-reserved",
+                    "message": format!("{fid} is not reserved under lease {} (reserved: [{}]); use the pre-reserved FND- ID or call POST /api/v1/ids/reserve with lease {}", lease.id, lease_reserved_ids.join(", "), lease.id),
+                }));
+            }
+        } else if let Some(cap) = REV_IN_PATH.captures(&path) {
+            let rid = &cap[1];
+            if !lease_reserved_ids.iter().any(|r| r == rid) {
+                extra_err = Some(json!({
+                    "level": "error",
+                    "rule": "id.not-reserved",
+                    "message": format!("{rid} is not reserved under lease {} (reserved: [{}])", lease.id, lease_reserved_ids.join(", ")),
+                }));
+            }
+        } else if let Some(cap) = GRV_IN_PATH.captures(&path) {
+            let gid = &cap[1];
+            if !lease_reserved_ids.iter().any(|r| r == gid) && !holder_reserved_ids.iter().any(|r| r == gid) {
+                extra_err = Some(json!({
+                    "level": "error",
+                    "rule": "id.not-reserved",
+                    "message": format!("{gid} is not reserved to lease {} or your account; reserve a GRV- ID via POST /api/v1/ids/reserve before opening the PR", lease.id),
+                }));
+            }
+        } else if let Some(cap) = EXP_IN_PATH.captures(&path) {
+            let eid = &cap[1];
+            if !lease_reserved_ids.iter().any(|r| r == eid) && !holder_reserved_ids.iter().any(|r| r == eid) {
+                extra_err = Some(json!({
+                    "level": "error",
+                    "rule": "id.not-reserved",
+                    "message": format!("{eid} is not reserved to lease {} or your account; reserve an EXP- prefix via POST /api/v1/ids/reserve before opening the PR", lease.id),
+                }));
+            }
+        }
+        if let Some(issue) = extra_err {
+            if let Some(arr) = res.get_mut("issues").and_then(Value::as_array_mut) {
+                arr.push(issue);
+            }
+            let prev_errors = res.get("errors").and_then(Value::as_u64).unwrap_or(0);
+            res["errors"] = (prev_errors + 1).into();
+            res["ok"] = false.into();
+        }
+    }
+
+    res["lease_bound"] = json!({
+        "lease": lease.id,
+        "task": lease.task,
+        "effective_branch": validated.get("branch"),
+        "reserved_ids": lease_reserved_ids,
+    });
+    Ok(res)
 }
 
 fn protocol_tool(ctx: &Ctx, a: &Object) -> ToolResult<Value> {
@@ -2333,6 +2614,27 @@ fn finding_web(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
     failed.take().map_or(Ok(web), |e| Err(e.into()))
 }
 
+fn target_dossier_tool(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
+    let c = corpus(ctx)?;
+    let opts = TargetDossierOptions {
+        target: a["target"].as_str().unwrap_or(""),
+        compact: a.get("compact") == Some(&Value::Bool(true)),
+        max_loci: number(a, "max_loci"),
+        max_claims: number(a, "max_claims"),
+        max_unprobed: number(a, "max_unprobed"),
+    };
+    let mut dossier = build_target_dossier(ctx, &c.atlas, opts, boundary).map_err(ToolError::InvalidParams)?;
+    let learning = mirror_learning_index(ctx)?;
+    if !learning.by_finding.is_empty() {
+        for dc in dossier.get_mut("defect_classes").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(said) = dc["canonical_finding"].as_str().and_then(|id| learning.by_finding.get(id)) {
+                dc["maintainer_classification"] = said.clone();
+            }
+        }
+    }
+    Ok(dossier)
+}
+
 fn lineage_tree_tool(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
     let c = corpus(ctx)?;
     let id = resolve_id_or_target(a)?;
@@ -2474,7 +2776,11 @@ pub fn to_text(v: &Value, advice: &str) -> ToolResult<String> {
 
 /// How to narrow an oversized result, naming only arguments the tool's own input schema accepts.
 fn narrow_hint(schema: &Value) -> String {
-    let hints: Vec<String> = ["depth", "max_nodes", "limit", "per_section", "body_max"].iter().filter(|k| schema["properties"].get(**k).is_some()).map(|k| format!("a smaller {k}")).collect();
+    let hints: Vec<String> = ["depth", "max_nodes", "max_findings", "max_loci", "max_claims", "max_unprobed", "limit", "per_section", "body_max"]
+        .iter()
+        .filter(|k| schema["properties"].get(**k).is_some())
+        .map(|k| format!("a smaller {k}"))
+        .collect();
     if hints.is_empty() { "a narrower target".into() } else { hints.join(", ") }
 }
 
@@ -2512,6 +2818,7 @@ pub fn call_tool_for_channel(ctx: &Ctx, name: &str, args: Option<&Value>, caller
         "topic_synthesis" => topic_synthesis(ctx, a, b)?,
         "lineage_tree" => lineage_tree_tool(ctx, a, b)?,
         "finding_web" => finding_web(ctx, a, b)?,
+        "target_dossier" => target_dossier_tool(ctx, a, b)?,
         "duplicate_check" => duplicate_check(ctx, a, b)?,
         "validate_draft" => validate_draft(ctx, a)?,
         "protocol" => protocol_tool(ctx, a)?,

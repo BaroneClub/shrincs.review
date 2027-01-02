@@ -166,6 +166,7 @@ export const DEFAULT_POINTS_POLICY: PointsPolicy = {
   fact_check_overturn_bonus: { informational: 50, low: 100, medium: 250, high: 600, critical: 1000 },
   overclaim_one_tier_haircut: 0.85,
   overclaim_haircut: 0.7,
+  variant_finding_multiplier: 0.25,
   scale_refutation_penalty_by_mission: true,
   review_calibration_bonus: 75,
   low_finding_target_decay: [
@@ -610,7 +611,7 @@ export function validatePointsPolicy(policy: Policy): Issue[] {
       out.push(err(pPath, "points.policy-shape", "review_mismatched_object: must be a non-positive integer"));
     }
   }
-  for (const hKey of ["overclaim_haircut", "overclaim_one_tier_haircut"] as const) {
+  for (const hKey of ["overclaim_haircut", "overclaim_one_tier_haircut", "variant_finding_multiplier"] as const) {
     if (raw[hKey] !== undefined) {
       const v = raw[hKey];
       if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || v > 1) {

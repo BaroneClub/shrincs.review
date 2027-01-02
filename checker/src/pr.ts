@@ -1,5 +1,5 @@
 // PR-level checks for the shrincs-gate hygiene handler (pure functions; no GitHub calls).
-// REQ-541 (single commit + trailers), REQ-711 (branch/title/form agreement, §7.2), REQ-563 (path rules),
+// REQ-541 (single commit + trailers), REQ-711 (branch/title/form agreement, protocol 6.4), REQ-563 (path rules),
 // REQ-771 (file sizes), REQ-701/753/755 (platform and approval-gated paths), REQ-1218 (notification lint).
 import { parseFrontMatter } from "./frontmatter.ts";
 import { matchAny, matchGlob } from "./glob.ts";
@@ -47,7 +47,7 @@ const leaseId = (n: string) => `LSE-${n.padStart(6, "0")}`;
 /** A `Task:` trailer value: a task ID, the unsolicited-finding task's literal ID, or `none`. */
 const TASK_TRAILER = new RegExp(`^(?:${SEQ("TASK")}|${UNSOLICITED_TASK}|none)$`);
 
-/** Parse a PR head branch per the §7.2 naming table. Undefined when it matches no row. */
+/** Parse a PR head branch per the protocol 6.4 naming table. Undefined when it matches no row. */
 export function parseBranch(branch: string): BranchInfo | undefined {
   for (const [kind, re] of BRANCHES) {
     const m = re.exec(branch);
@@ -235,7 +235,7 @@ export function parsePrForm(raw: string): PrForm {
   return { ...bare, ...listed, ...fenced };
 }
 
-/** Title formats per §7.2; summaries are at most 70 characters. */
+/** Title formats per protocol 6.4; summaries are at most 70 characters. */
 export function checkTitle(title: string, b: BranchInfo, opts: { taskKind?: TaskKind; subject?: string } = {}): Issue[] {
   const out: Issue[] = [];
   const bad = (msg: string) => out.push(err("PR title", "pr.title", msg));

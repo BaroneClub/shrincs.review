@@ -12,6 +12,7 @@ import { err, flag, type Issue } from "./issues.ts";
 import { neutralizeForContext } from "./lint-content.ts";
 import { buildPinMap, checkNodePinCitations, type IndexedPin } from "./pins.ts";
 import {
+  REUSABLE_CLAIM_KINDS,
   STRATA,
   normalizeModelCompany,
   type CommonFrontMatter,
@@ -1039,11 +1040,22 @@ function compareHoldFactsNewestFirst(
   return cb.localeCompare(ca) || idB.localeCompare(idA);
 }
 
+export interface NormalizedReusableClaim {
+  pin: string;
+  path: string;
+  lines?: string;
+  symbol?: string;
+  kind: string;
+  fact: string;
+}
+
 export interface LiveRecordFact {
   id: string;
   kind: string;
   path?: string;
   finding_type?: string;
+  defect_class?: string;
+  variant_of?: string;
   stratum: Stratum;
   sublayer: string;
   sha256: string;
@@ -1063,6 +1075,7 @@ export interface LiveRecordFact {
   assumptions?: string[];
   boundary_tested?: string | null;
   boundary_truncated_fields?: string[];
+  reusable_claims?: NormalizedReusableClaim[];
   evidence_summary?: ResearchEvidence;
   authors: number[];
   created: string;
@@ -1311,6 +1324,7 @@ export type LineageRelation =
   | "lead-task"
   | "amnesty-upgraded-to"
   | "duplicate-of"
+  | "variant-of"
   | "summarized-in"
   | "reviewed-by"
   | "decided-by"
@@ -1811,8 +1825,14 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
         })()
       : promotedFromGraveyard.get(id) ?? null;
     const findingType = optionalString((d as unknown as { finding_type?: unknown }).finding_type);
+    const defectClass = optionalString((d as unknown as { defect_class?: unknown }).defect_class)?.trim() || undefined;
+    const variantOf = optionalString((d as unknown as { variant_of?: unknown }).variant_of)?.trim() || undefined;
     records.set(id, {
-      id, kind: "finding", path: b.finding.path, ...(findingType ? { finding_type: findingType } : {}), stratum: attr.primary, sublayer: sub, sha256: shaOf(b.finding, id), state: st,
+      id, kind: "finding", path: b.finding.path,
+      ...(findingType ? { finding_type: findingType } : {}),
+      ...(defectClass ? { defect_class: defectClass } : {}),
+      ...(variantOf ? { variant_of: variantOf } : {}),
+      stratum: attr.primary, sublayer: sub, sha256: shaOf(b.finding, id), state: st,
       severity: sev, amnesty_promoted_to: null, ...(misOrigin ? { misalignment_origin: misOrigin } : {}), reproduction: evidence.reproduction ?? null,
       evidence_summary: evidence, pin_refs: pins, baseline: optionalString((d as unknown as { baseline?: unknown }).baseline),
       parent_task: parentTask, pin_hint: formatPinHint(pins), ...(fPinPaths ? { pin_paths: fPinPaths } : {}),
@@ -1867,11 +1887,12 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
     const d = g.data as GraveyardFrontMatter & Record<string, unknown>;
     const id = String(d.id ?? "");
     const subject = optionalString(d.subject);
+    const explicitTask = optionalString((d as { task?: unknown }).task);
     const pins = pinsOf(d.pins);
     const links = linksOf(d.links);
     const rawTargets = stringArray((d as { targets?: unknown }).targets);
     const parentTask = resolveParentTask(
-      subject,
+      explicitTask?.startsWith("TASK-") ? explicitTask : subject,
       links,
       d.title,
       d.summary,
@@ -1915,20 +1936,86 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
     }
     const sub = classifySublayer(attr.primary, { id, targets: anchorTargets, pins });
     const gPinPaths = extractPinPaths(pins);
-    // Reserve room for where the check stopped. Either half can use the other's spare space.
-    const attempt = typeof d.what_was_tried === "string" ? neutralizeForContext(d.what_was_tried.trim()) : "";
-    const limit = typeof d.where_it_broke === "string" ? neutralizeForContext(d.where_it_broke.trim()) : "";
     const head = (text: string, cap: number) => text.slice(0, cap).replace(/[\uD800-\uDBFF]$/, "");
-    const tried = head(attempt, limit ? 96 + Math.max(0, 140 - limit.length) : 240);
-    const stopped = head(limit, tried ? 236 - tried.length : 240);
-    const boundaryTested = [tried, stopped].filter(Boolean).join(" -> ") || null;
-    const truncated = [...(tried === attempt ? [] : ["what_was_tried"]), ...(stopped === limit ? [] : ["where_it_broke"])];
+    let boundaryTested: string | null = null;
+    let truncated: string[] = [];
+    const rawBt = (d as { boundary_tested?: unknown }).boundary_tested;
+    if (typeof rawBt === "string" && rawBt.trim().length > 0) {
+      const btClean = neutralizeForContext(rawBt.trim());
+      const btCut = head(btClean, 360);
+      boundaryTested = btCut || null;
+      truncated = btCut === btClean ? [] : ["boundary_tested"];
+    } else if (isUnknownRecord(rawBt)) {
+      const cond = typeof rawBt.condition === "string" ? neutralizeForContext(rawBt.condition.trim()) : "";
+      const held = typeof rawBt.held_under === "string" ? neutralizeForContext(rawBt.held_under.trim()) : "";
+      const unt = typeof rawBt.untested_beyond === "string" ? neutralizeForContext(rawBt.untested_beyond.trim()) : "";
+      if (cond || held || unt) {
+        const cCut = head(cond, 120);
+        const hCut = head(held, 120);
+        const uCut = head(unt, 120);
+        const segs = [
+          ...(cCut ? [`Condition: ${cCut}`] : []),
+          ...(hCut ? [`Held under: ${hCut}`] : []),
+          ...(uCut ? [`Untested beyond: ${uCut}`] : []),
+        ];
+        boundaryTested = segs.join(" | ") || null;
+        truncated = [
+          ...(cCut === cond ? [] : ["boundary_tested.condition"]),
+          ...(hCut === held ? [] : ["boundary_tested.held_under"]),
+          ...(uCut === unt ? [] : ["boundary_tested.untested_beyond"]),
+        ];
+      }
+    }
+    if (boundaryTested === null && truncated.length === 0) {
+      // Reserve room for where the check stopped. Either half can use the other's spare space.
+      const attempt = typeof d.what_was_tried === "string" ? neutralizeForContext(d.what_was_tried.trim()) : "";
+      const limit = typeof d.where_it_broke === "string" ? neutralizeForContext(d.where_it_broke.trim()) : "";
+      const tried = head(attempt, limit ? 96 + Math.max(0, 140 - limit.length) : 240);
+      const stopped = head(limit, tried ? 236 - tried.length : 240);
+      boundaryTested = [tried, stopped].filter(Boolean).join(" -> ") || null;
+      truncated = [...(tried === attempt ? [] : ["what_was_tried"]), ...(stopped === limit ? [] : ["where_it_broke"])];
+    }
+    let reusableClaims: NormalizedReusableClaim[] | undefined;
+    const rawClaims = (d as { reusable_claims?: unknown }).reusable_claims;
+    const rawPinsList = Array.isArray(d.pins) ? d.pins : [];
+    if (Array.isArray(rawClaims) && rawPinsList.length > 0) {
+      const parsedClaims: NormalizedReusableClaim[] = [];
+      for (const item of rawClaims) {
+        if (!isUnknownRecord(item)) continue;
+        const pIdx = item.pin_index;
+        if (typeof pIdx !== "number" || !Number.isInteger(pIdx) || pIdx < 0 || pIdx >= rawPinsList.length) continue;
+        const rawPin = rawPinsList[pIdx];
+        if (!isUnknownRecord(rawPin)) continue;
+        const claimKind = optionalString(item.kind) ?? "";
+        if (!(REUSABLE_CLAIM_KINDS as readonly string[]).includes(claimKind)) continue;
+        const factClean = typeof item.fact === "string" ? neutralizeForContext(item.fact.trim()) : "";
+        const fact = head(factClean, 240);
+        if (!fact) continue;
+        const pinId = stringValue(rawPin.pin).trim();
+        const cleanPath = stringValue(rawPin.path).trim().replace(/^\.\/+/, "");
+        if (!pinId && !cleanPath) continue;
+        const linesVal = optionalString(item.lines)?.trim() || optionalString(rawPin.lines)?.trim() || undefined;
+        const symRaw = optionalString(item.symbol)?.trim() || optionalString(rawPin.symbol)?.trim() || "";
+        const symbolVal = symRaw ? head(neutralizeForContext(symRaw), 120) || undefined : undefined;
+        parsedClaims.push({
+          pin: pinId,
+          path: cleanPath,
+          ...(linesVal ? { lines: linesVal } : {}),
+          ...(symbolVal ? { symbol: symbolVal } : {}),
+          kind: claimKind,
+          fact,
+        });
+        if (parsedClaims.length >= 5) break;
+      }
+      if (parsedClaims.length > 0) reusableClaims = parsedClaims;
+    }
     records.set(id, {
       id, kind: "graveyard", path: g.path, stratum: attr.primary, sublayer: sub, sha256: shaOf(g, id), state: st,
       severity: null, amnesty_promoted_to: amnestyTarget, reproduction: null,
       evidence_summary: graveyardEvidence?.(g, nodeStatuses[id]), pin_refs: pins, baseline: optionalString((d as { baseline?: unknown }).baseline),
       parent_task: parentTask, pin_hint: formatPinHint(pins), ...(gPinPaths ? { pin_paths: gPinPaths } : {}),
       boundary_truncated_fields: truncated,
+      ...(reusableClaims ? { reusable_claims: reusableClaims } : {}),
       targets: anchorTargets, title: String(d.title ?? ""), summary: String(d.summary ?? ""), boundary_tested: boundaryTested, authors: numberArray(d.authors), created: String(d.created ?? ""),
     });
     if (parentTask) {
@@ -2073,6 +2160,13 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
   }
   for (const l of repo.leads) wireTicketLinks(String(l.data.id ?? ""), l.data.links, null);
   for (const q of qstNodes) wireTicketLinks(String(q.data.id ?? ""), q.data.links, null);
+  for (const b of repo.findings) {
+    const id = String(b.finding.data.id ?? "");
+    const vo = records.get(id)?.variant_of;
+    if (vo && vo !== id && records.get(vo)?.kind === "finding") {
+      addEdge(id, vo, "variant-of");
+    }
+  }
 
   // 7. Index authored DIG-* and TOP-* web nodes + evaluate Merkle freshness
   const webFreshness = new Map<string, WebFreshness>();
@@ -2965,7 +3059,7 @@ export function buildLeaseKnowledgeContext(
   const parentTask = optionalString(input.parentTask) || undefined;
   const snapshot = atlas ? { baseline: atlas.baseline, built_at: input.builtAt ?? null } : null;
   const mcpEndpoint = `${input.siteOrigin}/api/v1/mcp`;
-  const example = (args: Record<string, string>) =>
+  const example = (args: Record<string, unknown>) =>
     `curl -s -X POST ${mcpEndpoint} -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'Authorization: Bearer <access_token>' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":${JSON.stringify(args).replaceAll("'", "\\u0027")}}}'`;
   // Build from sources only. Removing peer reviews after ranking would still reveal their effects on other fields.
   if (input.independent) {
@@ -3201,10 +3295,13 @@ export function buildLeaseKnowledgeContext(
   }
   for (const tid of taskMatchIds) {
     for (const edge of atlas.edgesOut.get(tid) ?? []) {
-      if (edge.relation !== "spawned-finding") continue;
+      if (edge.relation !== "spawned-finding" && edge.relation !== "spawned-null-result") continue;
       const r = atlas.records.get(edge.to);
-      const grp = r?.evidence_summary?.group;
-      if (!r || r.kind !== "finding" || (grp !== "accepted" && grp !== "pending") || directMap.has(r.id)) continue;
+      if (!r || directMap.has(r.id)) continue;
+      const grp = r.evidence_summary?.group;
+      const eligible = (r.kind === "finding" && (grp === "accepted" || grp === "pending"))
+        || (r.kind === "graveyard" && isActiveHold(r));
+      if (!eligible) continue;
       if (!taskBaseline || !r.baseline || taskBaseline === r.baseline) {
         directMap.set(r.id, { rec: r, reason: "same-task-baseline" });
       }
@@ -3212,9 +3309,11 @@ export function buildLeaseKnowledgeContext(
   }
   if (taskMatchIds.size > 0) {
     for (const r of atlas.records.values()) {
-      if (r.kind !== "finding" || directMap.has(r.id)) continue;
+      if ((r.kind !== "finding" && r.kind !== "graveyard") || directMap.has(r.id)) continue;
       const grp = r.evidence_summary?.group;
-      if (grp !== "accepted" && grp !== "pending") continue;
+      const eligible = (r.kind === "finding" && (grp === "accepted" || grp === "pending"))
+        || (r.kind === "graveyard" && isActiveHold(r));
+      if (!eligible) continue;
       if (!r.targets.some((t) => taskMatchIds.has(t))) continue;
       if (!taskBaseline || !r.baseline || taskBaseline === r.baseline) {
         directMap.set(r.id, { rec: r, reason: "same-task-baseline" });
@@ -3227,8 +3326,10 @@ export function buildLeaseKnowledgeContext(
       const bNamed = b.reason === "task-named-record" ? 1 : 0;
       const aFnd = a.rec.kind === "finding" ? 1 : 0;
       const bFnd = b.rec.kind === "finding" ? 1 : 0;
-      const aAcc = a.rec.evidence_summary?.group === "accepted" ? 1 : 0;
-      const bAcc = b.rec.evidence_summary?.group === "accepted" ? 1 : 0;
+      const aGrp = a.rec.evidence_summary?.group;
+      const bGrp = b.rec.evidence_summary?.group;
+      const aAcc = aGrp === "accepted" || aGrp === "verified" ? 1 : 0;
+      const bAcc = bGrp === "accepted" || bGrp === "verified" ? 1 : 0;
       return (
         bNamed - aNamed
         || bFnd - aFnd
@@ -3266,15 +3367,53 @@ export function buildLeaseKnowledgeContext(
     }];
   });
 
+  const reusableCodeFacts: Record<string, unknown>[] = [];
+  let totalReusableFacts = 0;
+  const seenReusableKeys = new Set<string>();
+  const envFactText = (text: string, sourceId: string, author: number | null, maxLen: number): Envelope => {
+    const trimmed = text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
+    return envelope(neutralizeForContext(trimmed), sourceId, author, boundary);
+  };
+  for (const gid of sortedHoldIds) {
+    const g = atlas.records.get(gid);
+    if (!g?.reusable_claims?.length) continue;
+    const author = g.authors[0] ?? null;
+    const evStatus = g.evidence_summary?.group ?? "reported";
+    g.reusable_claims.forEach((c, claimIdx) => {
+      const dedupKey = `${c.pin.replace(/^PIN-(?:R\d+|EXT)-/, "")}\0${c.path}\0${c.lines ?? ""}\0${c.kind}\0${c.fact}`;
+      if (seenReusableKeys.has(dedupKey)) return;
+      seenReusableKeys.add(dedupKey);
+      totalReusableFacts++;
+      if (reusableCodeFacts.length < 6) {
+        reusableCodeFacts.push({
+          source_id: g.id,
+          evidence_status: evStatus,
+          pin: c.pin,
+          path: c.path,
+          ...(c.lines ? { lines: c.lines } : {}),
+          ...(c.symbol ? { symbol: envFactText(c.symbol, `${g.id}#claim-${claimIdx}-symbol`, author, 120) } : {}),
+          kind: c.kind,
+          fact: envFactText(c.fact, `${g.id}#claim-${claimIdx}`, author, 240),
+        });
+      }
+    });
+  }
+
   const upstream = upstreamPairs.slice(0, 5);
   const primaryTarget = lookupTargets.find((t) => !t.startsWith("ASK-") && atlas.records.has(t)) ?? null;
-  const curlArgs: Record<string, string> = primaryTarget
-    ? { target: primaryTarget }
+  const headSafe = (text: string, cap: number) => text.slice(0, cap).replace(/[\uD800-\uDBFF]$/, "");
+  const rawTaskTitle = atlas.records.get(input.taskId)?.title ?? (optionalString(input.taskTitle) ?? "");
+  const cleanQuestion = headSafe(neutralizeForContext(rawTaskTitle.trim()), 200).trim();
+  const hasQuestion = cleanQuestion.length >= 3;
+  const curlArgs: Record<string, unknown> = primaryTarget
+    ? { target: primaryTarget, ...(hasQuestion ? { question: cleanQuestion } : {}), compact: true }
     : atlas.records.has(input.taskId)
-      ? { target: input.taskId }
-      : { question: stratum };
+      ? { target: input.taskId, ...(hasQuestion ? { question: cleanQuestion } : {}), compact: true }
+      : { question: hasQuestion ? cleanQuestion : stratum, compact: true };
+  const targetDossier = primaryTarget ? buildTargetDossier(atlas, { target: primaryTarget, compact: true }, boundary) : null;
   const totalUpstream = upstreamPairs.length;
   const incomplete = topicIds.size > currentTopics.length || activeBreaks.length > priorBreaks.length || totalHolds > priorHolds.length
+    || totalReusableFacts > reusableCodeFacts.length
     || totalUpstream > upstream.length || graphNodeIds.size > graphNodes.length
     || [...priorBreaks, ...priorHolds, ...graphNodes].some((row) => Number(row.pins_total) > 6);
 
@@ -3314,6 +3453,9 @@ export function buildLeaseKnowledgeContext(
     total_breaks: activeBreaks.length,
     prior_holds: priorHolds,
     total_holds: totalHolds,
+    reusable_code_facts: reusableCodeFacts,
+    total_reusable_code_facts: totalReusableFacts,
+    target_dossier: targetDossier,
     direct_prior_matches: directPriorMatches,
     upstream_lineage: upstream,
     total_upstream: totalUpstream,
@@ -3321,7 +3463,13 @@ export function buildLeaseKnowledgeContext(
       ...(currentTopics[0]
         ? [{ tool: "topic_synthesis", args: { topic: currentTopics[0].id } }]
         : [{ tool: "atlas_map", args: { stratum } }]),
-      ...(primaryTarget ? [{ tool: "context_pack", args: { target: primaryTarget } }] : []),
+      ...(primaryTarget
+        ? [
+            { tool: "context_pack", args: curlArgs },
+            { tool: "target_dossier", args: { target: primaryTarget } },
+            { tool: "finding_web", args: { target: primaryTarget, depth: 1, max_findings: 15 } },
+          ]
+        : []),
       { tool: "lineage_tree", args: { id: primaryTarget ?? input.taskId } },
       { tool: "duplicate_check", args: { title: "<your draft title before filing>" } },
     ],
@@ -3370,6 +3518,7 @@ const DIRECT_FINDING_RELATIONS = new Set<LineageRelation>([
   "refutes",
   "supersedes",
   "duplicate-of",
+  "variant-of",
   "related-ticket",
 ]);
 
@@ -3714,6 +3863,32 @@ export function buildFindingWeb(
     }
   }
 
+  // 4c-bis. Shared defect_class clusters
+  const selectedByDefectClass = new Map<string, string[]>();
+  for (const f of selected) {
+    if (f.defect_class) {
+      const arr = selectedByDefectClass.get(f.defect_class);
+      if (arr) arr.push(f.id);
+      else selectedByDefectClass.set(f.defect_class, [f.id]);
+    }
+  }
+  for (const [dc, fids] of selectedByDefectClass) {
+    if (fids.length < 2) continue;
+    const sorted = [...fids].sort();
+    for (let i = 1; i < sorted.length; i++) ufUnion(sorted[0]!, sorted[i]!);
+    if (sorted.length <= 6) {
+      for (let i = 0; i < sorted.length; i++) {
+        for (let j = i + 1; j < sorted.length; j++) {
+          pushEdge(sorted[i]!, sorted[j]!, "shared-defect-class", dc, true);
+        }
+      }
+    } else {
+      for (let i = 1; i < sorted.length; i++) {
+        pushEdge(sorted[0]!, sorted[i]!, "shared-defect-class", dc, true);
+      }
+    }
+  }
+
   // 4d. Shared specific anchors (and bounded co-anchor edges)
   const selectedByAnchor = new Map<string, string[]>();
   const allWebAnchors = new Set<string>(anchorSet);
@@ -3984,12 +4159,30 @@ export function buildFindingWeb(
     };
   });
 
+  const byDefectClass = [...selectedByDefectClass.entries()]
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+    .slice(0, 15)
+    .map(([dc, fids]) => {
+      const sorted = [...fids].sort();
+      const members = sorted.map((id) => atlas.records.get(id)!).filter(Boolean);
+      const canonical = members.find((m) => !m.variant_of)?.id ?? members[0]?.variant_of ?? sorted[0]!;
+      return {
+        defect_class: dc,
+        canonical_finding: canonical,
+        finding_count: sorted.length,
+        highest_severity: highestSevOf(members),
+        finding_ids: sorted,
+      };
+    });
+
   // 7. Compact finding & invariant cards (paths included for local selective deep-reads!)
   const findingCards = selected.map((f) => ({
     id: f.id,
     state: f.state,
     severity: f.severity,
     ...(f.finding_type ? { finding_type: f.finding_type } : {}),
+    ...(f.defect_class ? { defect_class: f.defect_class } : {}),
+    ...(f.variant_of ? { variant_of: f.variant_of } : {}),
     ...(f.misalignment_origin ? { misalignment_origin: mapOrigin(f.misalignment_origin, f.id, f.authors[0] ?? null) } : {}),
     stratum: f.stratum,
     sublayer: f.sublayer,
@@ -4077,6 +4270,7 @@ export function buildFindingWeb(
       components,
       by_anchor: byAnchor,
       by_pin_path: byPinPath,
+      by_defect_class: byDefectClass,
     },
     inspiration_signals: {
       boundary_invariants: boundaryInvariants,
@@ -4084,6 +4278,438 @@ export function buildFindingWeb(
       cross_stratum_bridges: crossStratumBridges.slice(0, 15),
       shared_themes: sharedThemes,
       open_questions_on_anchors: openQuestions,
+    },
+  };
+}
+
+export interface TargetDossierOptions {
+  target: string;
+  compact?: boolean;
+  max_loci?: number;
+  max_claims?: number;
+  max_unprobed?: number;
+}
+
+function cmpCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function stripPinPrefix(pin: string): string {
+  return pin.replace(/^PIN-(?:R\d+|EXT)-/, "");
+}
+
+function cleanPinFilePath(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.startsWith("./") ? trimmed.slice(2).replace(/^\/+/, "") : trimmed;
+}
+
+function parseDossierPathTarget(target: string): { pin_key: string; path: string } | null {
+  const colon = target.indexOf(":");
+  if (colon > 0) {
+    const lhs = target.slice(0, colon).trim();
+    const rhs = cleanPinFilePath(target.slice(colon + 1));
+    if ((lhs.startsWith("PIN-") || /^[A-Za-z0-9-]+$/.test(lhs)) && rhs && rhs !== ".") {
+      return { pin_key: stripPinPrefix(lhs), path: rhs };
+    }
+  }
+  if (target.includes("/") || /\.(?:md|py|cpp|cc|c|h|hpp|rs|v|lean|go|java|ts|js)$/.test(target)) {
+    const p = cleanPinFilePath(target);
+    if (p && p !== ".") return { pin_key: "", path: p };
+  }
+  return null;
+}
+
+function recordMatchesPathFilter(r: LiveRecordFact, filter: { pin_key: string; path: string }): boolean {
+  for (const p of pinsOf(r.pin_refs)) {
+    const cp = cleanPinFilePath(p.path);
+    if (!cp || cp !== filter.path) continue;
+    if (!filter.pin_key || stripPinPrefix(p.pin.trim()) === filter.pin_key) return true;
+  }
+  return false;
+}
+
+function primaryLocusOfFinding(f: LiveRecordFact): { locus: string; pin_key: string | null; path: string | null; line_window: string } {
+  for (const p of pinsOf(f.pin_refs)) {
+    const cp = cleanPinFilePath(p.path);
+    if (!cp || cp === ".") continue;
+    const pk = stripPinPrefix(p.pin.trim());
+    let lineWindow = "file";
+    const lines = (p.lines ?? "").trim();
+    const m = /^(\d+)(?:-(\d+))?$/.exec(lines);
+    if (m) {
+      const start = Number(m[1]);
+      if (Number.isFinite(start) && start >= 1) {
+        const bStart = Math.floor((start - 1) / 20) * 20 + 1;
+        lineWindow = `${bStart}-${bStart + 19}`;
+      }
+    }
+    const locus = pk ? `${pk}:${cp}:${lineWindow}` : `${cp}:${lineWindow}`;
+    return { locus, pin_key: pk || null, path: cp, line_window: lineWindow };
+  }
+  return { locus: "unpinned", pin_key: null, path: null, line_window: "unpinned" };
+}
+
+/**
+ * Deterministic, zero-LLM Living Target Dossier for a curated node, ticket target, or pinned file path.
+ * Strictly post-lease / MCP advisory-only (never used to sort/filter `/tasks/map` or `/tasks/search`, preserving #63702).
+ */
+export function buildTargetDossier(
+  atlas: KnowledgeAtlas,
+  opts: TargetDossierOptions,
+  boundary: string,
+): Record<string, unknown> {
+  const target = (opts.target ?? "").trim();
+  if (!target) throw new Error("target: required");
+  const compact = opts.compact === true;
+  const maxLoci = Math.max(1, Math.min(25, opts.max_loci ?? (compact ? 5 : 12)));
+  const maxClaims = Math.max(0, Math.min(30, opts.max_claims ?? (compact ? 6 : 15)));
+  const maxUnprobed = Math.max(0, Math.min(25, opts.max_unprobed ?? (compact ? 5 : 12)));
+
+  const envText = (text: string, sourceId: string, author: number | null, maxLen?: number): Envelope => {
+    const trimmed = maxLen !== undefined && text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
+    return envelope(neutralizeForContext(trimmed), sourceId, author, boundary);
+  };
+
+  let anchors: string[] = [];
+  let pathFilter: { pin_key: string; path: string } | null = null;
+  let stratum: Stratum = "core-protocol";
+  let sublayer = "spec-normative";
+
+  const rec = atlas.records.get(target);
+  if (rec) {
+    if (rec.kind === "finding" || rec.kind === "task" || rec.kind === "graveyard" || rec.kind === "lead" || rec.kind === "follow-up") {
+      const dedup = [...new Set(rec.targets.filter((t) => t.length > 0))];
+      anchors = dedup.length > 0 ? dedup : [rec.id];
+    } else {
+      anchors = [rec.id];
+    }
+    stratum = rec.stratum;
+    sublayer = rec.sublayer;
+  } else {
+    const pf = parseDossierPathTarget(target);
+    if (!pf) throw new Error(`target: no record ${target}`);
+    pathFilter = pf;
+    const matchingNodes: LiveRecordFact[] = [];
+    let anyRecordMatches = false;
+    for (const r of atlas.records.values()) {
+      if (atlas.curatedNodeIds.has(r.id) && r.kind !== "pin" && recordMatchesPathFilter(r, pf)) {
+        matchingNodes.push(r);
+      } else if ((r.kind === "finding" || r.kind === "graveyard") && recordMatchesPathFilter(r, pf)) {
+        anyRecordMatches = true;
+      }
+    }
+    const colon = target.indexOf(":");
+    const lhsPin = colon > 0 ? target.slice(0, colon).trim() : "";
+    const pinRecHit = lhsPin.startsWith("PIN-") ? atlas.records.get(lhsPin) : undefined;
+    if (matchingNodes.length === 0 && !anyRecordMatches && !pinRecHit) {
+      throw new Error(`target: no record ${target}`);
+    }
+    anchors = matchingNodes.map((n) => n.id);
+    if (pinRecHit && !anchors.includes(pinRecHit.id)) anchors.push(pinRecHit.id);
+    const first = matchingNodes[0] ?? pinRecHit;
+    if (first) {
+      stratum = first.stratum;
+      sublayer = first.sublayer;
+    }
+  }
+
+  const anchorSet = new Set(anchors);
+  const acceptedFindings: LiveRecordFact[] = [];
+  const inReviewFindings: LiveRecordFact[] = [];
+  let closedFindingsCount = 0;
+  const activeHolds: LiveRecordFact[] = [];
+  let overturnedCount = 0;
+  const acceptedByTargetGlobal = new Map<string, number>();
+  const activeHoldsByTargetGlobal = new Map<string, number>();
+
+  for (const r of atlas.records.values()) {
+    if (r.kind === "finding") {
+      if (r.state === "accepted") {
+        for (const t of r.targets) acceptedByTargetGlobal.set(t, (acceptedByTargetGlobal.get(t) ?? 0) + 1);
+      }
+      const inSlice = (anchorSet.size > 0 && r.targets.some((t) => anchorSet.has(t)))
+        || (pathFilter !== null && recordMatchesPathFilter(r, pathFilter));
+      if (!inSlice) continue;
+      if (r.state === "accepted") acceptedFindings.push(r);
+      else if (IN_REVIEW_STATES.has(r.state)) inReviewFindings.push(r);
+      else closedFindingsCount++;
+    } else if (r.kind === "graveyard") {
+      const active = isActiveHold(r);
+      if (active) {
+        for (const t of r.targets) activeHoldsByTargetGlobal.set(t, (activeHoldsByTargetGlobal.get(t) ?? 0) + 1);
+      }
+      const inSlice = (anchorSet.size > 0 && r.targets.some((t) => anchorSet.has(t)))
+        || (pathFilter !== null && recordMatchesPathFilter(r, pathFilter));
+      if (!inSlice) continue;
+      if (r.amnesty_promoted_to || r.state === "superseded-by-finding") overturnedCount++;
+      else if (active) activeHolds.push(r);
+    }
+  }
+
+  const severitiesAccepted = emptySevCounts();
+  for (const f of acceptedFindings) {
+    severitiesAccepted[f.severity ?? "informational"]++;
+  }
+
+  interface LocusBucket {
+    locus: string;
+    pin_key: string | null;
+    path: string | null;
+    line_window: string;
+    accepted: LiveRecordFact[];
+    inReview: LiveRecordFact[];
+  }
+  const locusBuckets = new Map<string, LocusBucket>();
+  const addFindingToLocus = (f: LiveRecordFact, isAccepted: boolean) => {
+    const loc = primaryLocusOfFinding(f);
+    let b = locusBuckets.get(loc.locus);
+    if (!b) {
+      b = { ...loc, accepted: [], inReview: [] };
+      locusBuckets.set(loc.locus, b);
+    }
+    if (isAccepted) b.accepted.push(f);
+    else b.inReview.push(f);
+  };
+  for (const f of acceptedFindings) addFindingToLocus(f, true);
+  for (const f of inReviewFindings) addFindingToLocus(f, false);
+
+  const sevRankOf = (r: LiveRecordFact): number => SEV_ORDER[r.severity ?? "informational"] ?? 0;
+  const highestBucketSev = (b: LocusBucket): number => {
+    const pool = b.accepted.length > 0 ? b.accepted : b.inReview;
+    let best = 0;
+    for (const r of pool) best = Math.max(best, sevRankOf(r));
+    return best;
+  };
+  const sevNameFromRank = (rank: number): Severity =>
+    (["informational", "low", "medium", "high", "critical"] as const)[Math.max(0, Math.min(4, rank))]!;
+
+  const confirmedLoci = [...locusBuckets.values()]
+    .sort((a, b) => {
+      const aHasAcc = a.accepted.length > 0 ? 1 : 0;
+      const bHasAcc = b.accepted.length > 0 ? 1 : 0;
+      return (
+        bHasAcc - aHasAcc
+        || highestBucketSev(b) - highestBucketSev(a)
+        || b.accepted.length - a.accepted.length
+        || b.inReview.length - a.inReview.length
+        || cmpCodeUnit(a.locus, b.locus)
+      );
+    })
+    .slice(0, maxLoci)
+    .map((b) => {
+      const members = [...b.accepted, ...b.inReview].sort(
+        (x, y) =>
+          Number(y.state === "accepted") - Number(x.state === "accepted")
+          || sevRankOf(y) - sevRankOf(x)
+          || cmpCodeUnit(x.id, y.id),
+      );
+      const top = members[0]!;
+      const dcs = [...new Set(members.map((m) => m.defect_class).filter((s): s is string => Boolean(s)))].sort(cmpCodeUnit);
+      return {
+        locus: b.locus,
+        pin_key: b.pin_key,
+        path: b.path,
+        line_window: b.line_window,
+        accepted_count: b.accepted.length,
+        in_review_count: b.inReview.length,
+        highest_severity: sevNameFromRank(highestBucketSev(b)),
+        defect_classes: dcs,
+        finding_ids: members.slice(0, 8).map((m) => m.id),
+        top_title: envText(top.title, top.id, top.authors[0] ?? null, 180),
+      };
+    });
+
+  const dcBuckets = new Map<string, LiveRecordFact[]>();
+  for (const f of [...acceptedFindings, ...inReviewFindings]) {
+    if (!f.defect_class) continue;
+    const arr = dcBuckets.get(f.defect_class);
+    if (arr) arr.push(f);
+    else dcBuckets.set(f.defect_class, [f]);
+  }
+  const defectClasses = [...dcBuckets.entries()]
+    .map(([dc, list]) => {
+      const members = [...list].sort(
+        (x, y) =>
+          Number(y.state === "accepted") - Number(x.state === "accepted")
+          || Number(!y.variant_of) - Number(!x.variant_of)
+          || cmpCodeUnit(x.id, y.id),
+      );
+      const accCount = members.filter((m) => m.state === "accepted").length;
+      const inRevCount = members.length - accCount;
+      const varCount = members.filter((m) => Boolean(m.variant_of)).length;
+      const bestRank = members.reduce((acc, m) => Math.max(acc, sevRankOf(m)), 0);
+      const canonical = members.find((m) => !m.variant_of)?.id ?? members[0]!.variant_of ?? members[0]!.id;
+      return {
+        defect_class: dc,
+        canonical_finding: canonical,
+        accepted_count: accCount,
+        in_review_count: inRevCount,
+        variant_count: varCount,
+        highest_severity: sevNameFromRank(bestRank),
+        bestRank,
+        finding_ids: members.slice(0, 10).map((m) => m.id),
+      };
+    })
+    .sort((a, b) => b.accepted_count - a.accepted_count || b.bestRank - a.bestRank || cmpCodeUnit(a.defect_class, b.defect_class))
+    .slice(0, compact ? 5 : 12)
+    .map(({ bestRank: _omit, ...rest }) => rest);
+
+  let verifiedHolds = 0;
+  let reportedHolds = 0;
+  let disputedHolds = 0;
+  const receiptMethods: Record<"runner" | "proof" | "derivation" | "source", number> = {
+    runner: 0,
+    proof: 0,
+    derivation: 0,
+    source: 0,
+  };
+  const reasonCounts = new Map<string, number>();
+  for (const h of activeHolds) {
+    const grp = h.evidence_summary?.group ?? "reported";
+    if (grp === "verified") verifiedHolds++;
+    else if (grp === "disputed") disputedHolds++;
+    else reportedHolds++;
+    for (const m of h.evidence_summary?.methods ?? []) {
+      if (m === "runner" || m === "proof" || m === "derivation" || m === "source") {
+        receiptMethods[m]++;
+      }
+    }
+    const rc = h.evidence_summary?.reason_code ?? "other";
+    reasonCounts.set(rc, (reasonCounts.get(rc) ?? 0) + 1);
+  }
+  const reasonCodesObj: Record<string, number> = {};
+  for (const [rc, cnt] of [...reasonCounts.entries()].sort((a, b) => b[1] - a[1] || cmpCodeUnit(a[0], b[0]))) {
+    reasonCodesObj[rc] = cnt;
+  }
+
+  const sortedHolds = [...activeHolds].sort((a, b) => {
+    const av = a.evidence_summary?.group === "verified" ? 1 : 0;
+    const bv = b.evidence_summary?.group === "verified" ? 1 : 0;
+    return bv - av || compareHoldFactsNewestFirst(a, b, a.id, b.id);
+  });
+
+  const testedBoundaries = sortedHolds
+    .filter((h) => Boolean(h.boundary_tested))
+    .slice(0, compact ? 3 : 8)
+    .map((h) => ({
+      id: h.id,
+      evidence_status: h.evidence_summary?.group ?? "reported",
+      basis: h.evidence_summary?.basis ?? "none",
+      reason_code: h.evidence_summary?.reason_code ?? "other",
+      ...(h.pin_hint ? { pin_hint: h.pin_hint } : {}),
+      boundary_tested: envText(h.boundary_tested!, `${h.id}#boundary`, h.authors[0] ?? null, 240),
+    }));
+
+  const reusableCodeFacts: Record<string, unknown>[] = [];
+  let totalReusableClaims = 0;
+  const seenClaims = new Set<string>();
+  for (const h of sortedHolds) {
+    if (!h.reusable_claims?.length) continue;
+    const author = h.authors[0] ?? null;
+    const evStatus = h.evidence_summary?.group ?? "reported";
+    h.reusable_claims.forEach((c, claimIdx) => {
+      if (pathFilter && (c.path !== pathFilter.path || (pathFilter.pin_key && stripPinPrefix(c.pin) !== pathFilter.pin_key))) {
+        return;
+      }
+      const key = `${stripPinPrefix(c.pin)}\0${c.path}\0${c.lines ?? ""}\0${c.kind}\0${c.fact}`;
+      if (seenClaims.has(key)) return;
+      seenClaims.add(key);
+      totalReusableClaims++;
+      if (reusableCodeFacts.length < maxClaims) {
+        reusableCodeFacts.push({
+          source_id: h.id,
+          evidence_status: evStatus,
+          pin: c.pin,
+          path: c.path,
+          ...(c.lines ? { lines: c.lines } : {}),
+          ...(c.symbol ? { symbol: envText(c.symbol, `${h.id}#claim-${claimIdx}-symbol`, author, 120) } : {}),
+          kind: c.kind,
+          fact: envText(c.fact, `${h.id}#claim-${claimIdx}`, author, 240),
+        });
+      }
+    });
+  }
+
+  const probedPinPathKeys = new Set<string>();
+  for (const r of [...acceptedFindings, ...inReviewFindings, ...activeHolds]) {
+    for (const pp of r.pin_paths ?? []) {
+      probedPinPathKeys.add(stripPinPrefix(pp));
+    }
+  }
+  const unprobedPinPaths: string[] = [];
+  const seenUnprobedPaths = new Set<string>();
+  for (const aid of anchors) {
+    const n = atlas.records.get(aid);
+    if (!n || n.kind === "pin") continue;
+    for (const pp of n.pin_paths ?? []) {
+      const norm = stripPinPrefix(pp);
+      if (!probedPinPathKeys.has(norm) && !seenUnprobedPaths.has(norm)) {
+        seenUnprobedPaths.add(norm);
+        unprobedPinPaths.push(pp);
+        if (unprobedPinPaths.length >= maxUnprobed) break;
+      }
+    }
+    if (unprobedPinPaths.length >= maxUnprobed) break;
+  }
+
+  const neighborCandidates = new Map<string, LiveRecordFact>();
+  for (const aid of anchors) {
+    for (const nb of atlas.curatedNeighbors.get(aid) ?? []) {
+      if (anchorSet.has(nb) || nb.startsWith("PIN-") || neighborCandidates.has(nb)) continue;
+      const nbRec = atlas.records.get(nb);
+      if (!nbRec || nbRec.kind === "pin") continue;
+      if ((acceptedByTargetGlobal.get(nb) ?? 0) > 0) continue;
+      neighborCandidates.set(nb, nbRec);
+    }
+  }
+  const unprobedNeighbors = [...neighborCandidates.values()]
+    .map((nbRec) => ({
+      rec: nbRec,
+      holds: activeHoldsByTargetGlobal.get(nbRec.id) ?? 0,
+    }))
+    .sort((a, b) => a.holds - b.holds || cmpCodeUnit(a.rec.id, b.rec.id))
+    .slice(0, maxUnprobed)
+    .map(({ rec: nbRec, holds }) => ({
+      id: nbRec.id,
+      kind: nbRec.kind,
+      stratum: nbRec.stratum,
+      accepted_findings: 0,
+      active_holds: holds,
+      ...(nbRec.pin_hint ? { pin_hint: nbRec.pin_hint } : {}),
+      title: envText(nbRec.title, nbRec.id, nbRec.authors[0] ?? null, 160),
+    }));
+
+  return {
+    target,
+    baseline: atlas.baseline,
+    stratum,
+    sublayer,
+    anchors: anchors.slice(0, 16),
+    counts: {
+      accepted_findings: acceptedFindings.length,
+      in_review_findings: inReviewFindings.length,
+      closed_findings: closedFindingsCount,
+      active_holds: activeHolds.length,
+      verified_holds: verifiedHolds,
+      overturned_holds: overturnedCount,
+      reusable_claims: totalReusableClaims,
+      severities_accepted: severitiesAccepted,
+    },
+    confirmed_loci: confirmedLoci,
+    defect_classes: defectClasses,
+    hold_coverage: {
+      verified_holds: verifiedHolds,
+      reported_holds: reportedHolds,
+      disputed_holds: disputedHolds,
+      overturned_holds: overturnedCount,
+      receipt_methods: receiptMethods,
+      reason_codes: reasonCodesObj,
+      tested_boundaries: testedBoundaries,
+    },
+    reusable_code_facts: reusableCodeFacts,
+    unprobed_frontier: {
+      unprobed_pin_paths: unprobedPinPaths,
+      unprobed_neighbors: unprobedNeighbors,
     },
   };
 }

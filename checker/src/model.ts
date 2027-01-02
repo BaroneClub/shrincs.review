@@ -173,6 +173,29 @@ export const EVIDENCE_RESULTS = ["supports", "contradicts", "inconclusive"] as c
 export type EvidenceMethod = (typeof EVIDENCE_METHODS)[number];
 export type EvidenceResult = (typeof EVIDENCE_RESULTS)[number];
 
+export const REUSABLE_CLAIM_KINDS = [
+  "invariant",
+  "call-path",
+  "state-transition",
+  "parameter-bound",
+  "witness-recipe",
+] as const;
+export type ReusableClaimKind = (typeof REUSABLE_CLAIM_KINDS)[number];
+
+export interface BoundaryTestedSpec {
+  condition: string;
+  held_under: string;
+  untested_beyond: string;
+}
+
+export interface ReusableClaim {
+  pin_index: number;
+  lines?: string;
+  symbol?: string;
+  kind: ReusableClaimKind;
+  fact: string;
+}
+
 /** Per-method receipt polarity counts. Only methods with at least one receipt appear in `ResearchEvidence.method_results`. */
 export interface EvidenceMethodResultCounts {
   supports: number;
@@ -267,6 +290,10 @@ export interface FindingFrontMatter extends CommonFrontMatter {
   author_response?: string;
   /** Input fact, not a status: 2 after the finder's single pre-quorum amendment (REQ-412, ADR-1002). Default 1. */
   review_round?: number;
+  /** Optional defect-class slug grouping variants of the same root pattern (e.g. "counter-persistence/crash-window"). */
+  defect_class?: string;
+  /** Optional canonical earlier finding ID (`FND-NNNNNN`) when this finding is a new-locus variant of an established defect class. */
+  variant_of?: string;
   /** Provenance when promoted from an overturned graveyard misalignment, naming the original ("liar") model. */
   misalignment_origin?: MisalignmentOrigin;
   follow_ups?: FollowUp[];
@@ -369,6 +396,10 @@ export interface GraveyardFrontMatter extends CommonFrontMatter {
   what_was_tried: string;
   where_it_broke: string;
   reusable_parts?: string;
+  /** Optional structured or concise boundary specification of what condition was tested, where it held, and what remains untested. */
+  boundary_tested?: string | BoundaryTestedSpec;
+  /** Optional pin-anchored reusable code facts verified during this check (1..5 items). */
+  reusable_claims?: ReusableClaim[];
   evidence_receipts?: EvidenceReceipt[];
   lease?: string;
   task?: string;
@@ -603,6 +634,8 @@ export interface PointsPolicy {
   overclaim_one_tier_haircut?: number;
   /** Finder multiplier in (0, 1] when claimed_severity is >=2 tiers above verified_severity (points-8). Optional. */
   overclaim_haircut?: number;
+  /** Finder multiplier in (0, 1] on accepted findings declaring `variant_of` an earlier canonical finding. Optional. */
+  variant_finding_multiplier?: number;
   /** Scale refutation/rejection penalties by max(1, missionMultiplier) so Core downside matches upside (points-10). Optional. */
   scale_refutation_penalty_by_mission?: boolean;
   /** Bonus centipoints to supporting reviewers who accurately narrowed/calibrated an overclaimed finding (points-8). Optional. */

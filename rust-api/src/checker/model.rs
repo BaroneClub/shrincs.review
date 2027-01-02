@@ -16,6 +16,8 @@ pub const AUTONOMY: [&str; 3] = ["autopilot", "supervised", "manual"];
 pub const MAX_SUBAGENTS: usize = 8;
 /// The methods of an evidence receipt.
 pub const EVIDENCE_METHODS: [&str; 4] = ["source", "derivation", "runner", "proof"];
+/// The structured categories of a graveyard `reusable_claims` entry.
+pub const REUSABLE_CLAIM_KINDS: [&str; 5] = ["invariant", "call-path", "state-transition", "parameter-bound", "witness-recipe"];
 pub const SEVERITIES: [&str; 5] = ["informational", "low", "medium", "high", "critical"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

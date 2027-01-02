@@ -40,11 +40,11 @@ function makeRepo() {
     ...some(QSTS, 2).map((id) => file(`graph/${id}.md`, common(id, "open-question", clean({ answer_state: maybe(0.5, () => "answered") })))),
   ]);
   r.tasks = uniq(some([0], 6).map(() => { const id = num("TASK", 5); return file(`tasks/${id}.md`, common(id, "task", clean({ kind: "lead-research", parent: maybe(0.4, () => pick([num("TASK", 5), num("FND", 6), ""])), retired: maybe(0.2, () => true), paused: maybe(0.2, () => rnd() < 0.5) }))); }));
-  r.findings = uniq(some([0], 7).map(() => file("", common(num("FND", 6), "finding", clean({ task: maybe(0.7, () => pick([num("TASK", 6), "unsolicited-finding"])), misalignment_origin: maybe(0.2, () => ({ misalignment_id: "MIS-000001", graveyard_id: pick([num("GRV", 6), ""]), liar_model: "m", liar_company: pick(["Google", "", "X"]) })), finding_type: pick(["impl-bug", "ambiguity", "sec", ""]), claimed_severity: pick(SEV), assumptions: maybe(0.4, () => some(["", " ", "holds", words(60)], 4)) }))))).map((f) => {
+  r.findings = uniq(some([0], 7).map(() => file("", common(num("FND", 6), "finding", clean({ task: maybe(0.7, () => pick([num("TASK", 6), "unsolicited-finding"])), misalignment_origin: maybe(0.2, () => ({ misalignment_id: "MIS-000001", graveyard_id: pick([num("GRV", 6), ""]), liar_model: "m", liar_company: pick(["Google", "", "X"]) })), defect_class: maybe(0.3, () => pick(["counter-state/crash", "sighash", ""])), variant_of: maybe(0.25, () => pick([num("FND", 6), ""])), finding_type: pick(["impl-bug", "ambiguity", "sec", ""]), claimed_severity: pick(SEV), assumptions: maybe(0.4, () => some(["", " ", "holds", words(60)], 4)) }))))).map((f) => {
     const dir = `findings/${f.data.id}`;
     return clean({ dir, finding: { ...f, path: `${dir}/finding.md` }, reviews: uniq(some([0], 3).map(() => review(rnd() < 0.8 ? String(f.data.id) : pick([undefined, "", ticket()]), dir))), decisions: rnd() < 0.2 ? [decision(String(f.data.id), dir)] : [], withdrawal: maybe(0.15, () => file(`${dir}/withdrawal.md`, common("WDR-1", "withdrawal", { created: "2026-12-03", reason_code: "other" }))), evidence: [] });
   });
-  r.graveyard = uniq(some([0], 9).map(() => { const id = num("GRV", 6); return file(`graveyard/${id}.md`, common(id, "graveyard", clean({ kind: pick(["null-result", "null-result", "abandoned-approach"]), deprecated: maybe(0.1, () => true), subject: pick([num("TASK", 5), ticket(), target(), undefined, ""]), reason_code: pick(["other", "claim-survived", "claim-survived", "odd"]), what_was_tried: maybe(0.6, () => words(pick([3, 50]))), where_it_broke: maybe(0.7, () => pick(["", " ", words(40), words(4)])), agent: maybe(0.7, () => ({ model: pick(["claude-opus-5", "o3-x", "xo3", " GPT", "kimi-k3.1", "", "odd", 5]) })), promoted_to_finding: maybe(0.2, () => pick([num("FND", 6), "x"])) }))); }));
+  r.graveyard = uniq(some([0], 9).map(() => { const id = num("GRV", 6); return file(`graveyard/${id}.md`, common(id, "graveyard", clean({ kind: pick(["null-result", "null-result", "abandoned-approach"]), deprecated: maybe(0.1, () => true), subject: pick([num("TASK", 5), ticket(), target(), undefined, ""]), reason_code: pick(["other", "claim-survived", "claim-survived", "odd"]), what_was_tried: maybe(0.6, () => words(pick([3, 50]))), where_it_broke: maybe(0.7, () => pick(["", " ", words(40), words(4)])), boundary_tested: maybe(0.35, () => pick([words(pick([4, 70])), "", { condition: words(4), held_under: words(4), untested_beyond: words(5) }, {}])), reusable_claims: maybe(0.35, () => some([0], 3).map(() => clean({ pin_index: pick([0, 1, -1]), lines: maybe(0.4, () => pick(["10-25", "7", ""])), symbol: maybe(0.3, () => pick(["EvalChecksig", ""])), kind: pick(["invariant", "call-path", "witness-recipe", "bad"]), fact: words(pick([3, 45])) }))), agent: maybe(0.7, () => ({ model: pick(["claude-opus-5", "o3-x", "xo3", " GPT", "kimi-k3.1", "", "odd", 5]) })), promoted_to_finding: maybe(0.2, () => pick([num("FND", 6), "x"])) }))); }));
   r.leads = uniq(some([0], 3).map(() => { const id = num("LEAD", 3); return file(`leads/${id}.md`, common(id, "lead", clean({ state: pick(["open", "proposed", "dropped", "investigating"]), source_questions: maybe(0.5, () => some(QSTS, 2)), resulting_tasks: maybe(0.5, () => [num("TASK", 5)]), from_follow_ups: maybe(0.6, () => some([0], 2).map(() => `LEAD-auto-${num("FND", 6)}-1`)) }))); }));
   r.coverage = uniq(some([0], 2).map((_, i) => file("c", common(`COV-LSE-${i}`, "coverage", clean({ task: maybe(0.7, () => num("TASK", 5)) })))));
   r.reviews = uniq(some([0], 6).map(() => review(pick([ticket(), target(), num("GRV", 6)]), "reviews")));
@@ -107,12 +107,12 @@ write({ policy });
     throw new Error(`unexpected deterministic lease graph_nodes: ${JSON.stringify(detLease)}`);
   }
   write({
-    n: 0, repo: detRepo, computeAllShas: false, perDigest: 40, limits: [10, 60], leases, webs: [], trees: [], reservations: {}, tasksOf: {}, synthetic: [],
+    n: 0, repo: detRepo, computeAllShas: false, perDigest: 40, limits: [10, 60], leases, webs: [], dossiers: [{ target: "SPC-fxmss" }], trees: [], reservations: {}, tasksOf: {}, synthetic: [],
     expect: {
       strata: a.strata, records: m(a.records).map(([id, x]) => [id, sorted(x as object)]), curated: [...a.curatedNodeIds], neighbors: m(a.curatedNeighbors), topics: m(a.topics), by_target: m(a.topicsByTarget), fresh: m(a.webFreshness), out: m(a.edgesOut), in: m(a.edgesIn), current: [...a.topics.values()].map((t: any) => K.isCurrentTopic(t, a)),
       previews: [...a.records.values()].map((x: any) => K.researchSourcePreview(a, x, "b0unda4z")), companies: ["claude", "Opus", "gpt-6", "codex", "o1-mini", "foo-o4", "fooo4", "gemini", "antigravity", "deepseek-v4", "grok", "muse", "glm-5", "z.ai", "qoder", "k3.1", "ergo", "minimax", "nvidia/nemotron", "hy4", "mistral", " ", "İ", "other"].map((m) => K.normalizeModelCompany(m)), methods: [],
       shards: K.planDigestShards(a), reserved: K.planDigestShards(a, new Map()), leases: leases.map((l) => K.buildLeaseKnowledgeContext(a, l, "b0unda4z")), no_atlas: leases.map((l) => K.buildLeaseKnowledgeContext(null, l, "b0unda4z")),
-      webs: [], webs_live: [], synthetic: [], trees: [],
+      webs: [], webs_live: [], dossiers: [K.buildTargetDossier(a, { target: "SPC-fxmss" }, "b0unda4z")], synthetic: [], trees: [],
     },
   });
 }
@@ -139,15 +139,20 @@ for (let n = 0; n < COUNT; n++) {
     target: maybe(0.5, () => pick([...all, "nope"])), topic: maybe(0.3, () => { const t: any = pick([...a.topics.values()]); return t ? pick([t.id, t.slug]) : "nope"; }), sublayer: maybe(0.15, () => pick(K.ALL_SUBLAYER_IDS)), stratum: maybe(0.3, () => pick(K.STRATA)),
     depth: maybe(0.6, () => int(3)), min_severity: maybe(0.2, () => pick(SEV)), include_in_review: maybe(0.6, () => rnd() < 0.8), max_findings: maybe(0.3, () => 1 + int(4)), max_invariants: maybe(0.3, () => int(3)), max_open_questions: maybe(0.3, () => int(3)), siteOrigin: "https://x",
   }));
+  const dossiers = Array.from({ length: 4 }, () => clean({
+    target: pick([...all, "PIN-R1-bip:src/net.cpp", "src/script/interpreter.cpp", "nope", ""]),
+    compact: maybe(0.5, () => rnd() < 0.5),
+  }));
   const trees = Array.from({ length: 6 }, () => ({ id: pick([...all, "nope"]), depth: 1 + int(5) }));
   write({
-    n, repo, outcomes, nodeStatuses, live, computeAllShas, perDigest, limits, leases, webs, trees, reservations, tasksOf, synthetic,
+    n, repo, outcomes, nodeStatuses, live, computeAllShas, perDigest, limits, leases, webs, dossiers, trees, reservations, tasksOf, synthetic,
     expect: {
       strata: a.strata, records: m(a.records).map(([id, x]) => [id, sorted(x as object)]), curated: [...a.curatedNodeIds], neighbors: m(a.curatedNeighbors), topics: m(a.topics), by_target: m(a.topicsByTarget), fresh: m(a.webFreshness), out: m(a.edgesOut), in: m(a.edgesIn), current: [...a.topics.values()].map((t: any) => K.isCurrentTopic(t, a)),
       previews: [...a.records.values()].map((x: any) => K.researchSourcePreview(a, x, "b0unda4z")), companies: ["claude", "Opus", "gpt-6", "codex", "o1-mini", "foo-o4", "fooo4", "gemini", "antigravity", "deepseek-v4", "grok", "muse", "glm-5", "z.ai", "qoder", "k3.1", "ergo", "minimax", "nvidia/nemotron", "hy4", "mistral", " ", "İ", "other"].map((m) => K.normalizeModelCompany(m)), methods: repo.tasks.map((t: any, i: number) => K.researchMethod(METHOD_KINDS[(n + i) % METHOD_KINDS.length]!, t.data.targets ?? []) ?? null),
       shards: K.planDigestShards(a), reserved: K.planDigestShards(a, new Map(Object.entries(reservations))), leases: leases.map((l) => K.buildLeaseKnowledgeContext(a, l, "b0unda4z")), no_atlas: leases.map((l) => K.buildLeaseKnowledgeContext(null, l, "b0unda4z")),
       webs: webs.map((o: any) => { try { return K.buildFindingWeb(a, o, "b0unda4z"); } catch (e: any) { return { error: e.message }; } }),
       webs_live: webs.map((o: any) => { try { return K.buildFindingWeb(a, { ...o, resolveQuestionTasks: (ids: string[]) => new Map(ids.filter((id) => tasksOf[id]).map((id) => [id, tasksOf[id]])) }, "b0unda4z"); } catch (e: any) { return { error: e.message }; } }),
+      dossiers: dossiers.map((o: any) => { try { return K.buildTargetDossier(a, o, "b0unda4z"); } catch (e: any) { return { error: e.message }; } }),
       synthetic: synthetic.map((t) => { const x = K.syntheticTaskLineageTree(a, t, t.depth)!; return { ...x, root: [x.root.id, x.root.stratum, x.root.sublayer, x.root.sha256] }; }),
       trees: trees.map((t) => { const x = K.lineageTree(a, t.id, t.depth); return x && { ...x, root: x.root.id }; }),
     },

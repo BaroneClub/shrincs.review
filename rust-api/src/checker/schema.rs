@@ -1,6 +1,6 @@
 //! Front-matter schemas per record type (01 §3, §11.2, §11.4; 02 §7.1, §7.4). Mirrors checker/src/schema.ts, with the field
 //! checks of fields.ts and the patterns of ids.ts. Rule codes are stable (schema.*).
-use super::{frontmatter::has_forbidden_chars, issues::{Issue, err, flag}, model::{AUTONOMY, EVIDENCE_METHODS, MAX_SUBAGENTS, SEVERITIES, STRATA, TIERS}, yaml::NonFinite};
+use super::{frontmatter::has_forbidden_chars, issues::{Issue, err, flag}, model::{AUTONOMY, EVIDENCE_METHODS, MAX_SUBAGENTS, REUSABLE_CLAIM_KINDS, SEVERITIES, STRATA, TIERS}, yaml::NonFinite};
 use crate::{js, util::Object};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -344,6 +344,33 @@ fn receipts(with_path: bool) -> Field {
     opt("evidence_receipts", V::Array(Box::new(V::Closed(spec(fields))), 1, 8))
 }
 
+/// Optional structured or concise boundary specification on a graveyard record.
+fn boundary_tested() -> Field {
+    opt("boundary_tested", V::AnyOf(
+        "a string (<=500 chars) or {condition, held_under, untested_beyond}",
+        vec![
+            V::MaxLen(500),
+            V::Closed(spec(vec![
+                req("condition", V::MaxLen(300)),
+                req("held_under", V::MaxLen(300)),
+                req("untested_beyond", V::MaxLen(300)),
+            ])),
+        ],
+    ))
+}
+
+/// Optional pin-anchored reusable code facts verified during a graveyard check (1..5 items).
+fn reusable_claims() -> Field {
+    let entry = V::Closed(spec(vec![
+        req("pin_index", int(0)),
+        opt("lines", pattern(r"^\d+(?:-\d+)?$", "a line or line range such as 10-20")),
+        opt("symbol", V::Line),
+        req("kind", V::OneOf(&REUSABLE_CLAIM_KINDS)),
+        req("fact", V::MaxLen(240)),
+    ]));
+    opt("reusable_claims", V::Array(Box::new(entry), 1, 5))
+}
+
 /// Provenance when promoted from an overturned graveyard misalignment, naming the original model.
 fn misalignment_origin() -> Field {
     opt("misalignment_origin", V::Closed(spec(vec![
@@ -398,7 +425,10 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
             opt("upstream_status", pattern(format!(r"^(?:unknown|acknowledged|disputed-by-author|fixed-at PIN-(?:R\d+|EXT)-{PIN_KEY})$"), "unknown, acknowledged, disputed-by-author or fixed-at <PIN>")),
             opt("author_response", V::Str),
             // ADR-1002: the finder's one pre-quorum amendment (a/<FND-id>) bumps this input from 1 to 2.
-            opt("review_round", V::Int(1, 2)), misalignment_origin(), patron_funding(), follow_ups(),
+            opt("review_round", V::Int(1, 2)),
+            opt("defect_class", pattern(r"^[a-z0-9][a-z0-9-]{0,63}(?:\/[a-z0-9][a-z0-9._-]{1,95})?$", "a lowercase defect-class slug")),
+            opt("variant_of", ids("FND")),
+            misalignment_origin(), patron_funding(), follow_ups(),
         ])),
         ("review", extend(common("review", ids("REV"), false, unchecked_pin()), vec![
             req("authors", V::Array(Box::new(int(1)), 1, 1)), req("subject", target_id()), req("subject_blob_sha", hex()), req("review_round", int(1)), opt("task", ids("TASK")), req("lease", ids("LSE")),
@@ -438,7 +468,7 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
         ])),
         ("graveyard", extend(common("graveyard", ids("GRV"), false, unchecked_pin()), vec![
             req("kind", V::OneOf(GRAVEYARD_KINDS)), req("subject", target_id()), req("reason_code", V::OneOf(GRAVEYARD_REASONS)), req("what_was_tried", V::Str), req("where_it_broke", V::Str),
-            opt("reusable_parts", V::Str), receipts(false), opt("lease", ids("LSE")), opt("task", ids("TASK")), opt("promoted_to_finding", ids("FND")), patron_funding(), follow_ups(),
+            opt("reusable_parts", V::Str), boundary_tested(), reusable_claims(), receipts(false), opt("lease", ids("LSE")), opt("task", ids("TASK")), opt("promoted_to_finding", ids("FND")), patron_funding(), follow_ups(),
         ])),
         ("baseline-pin", spec(vec![
             req("id", pattern(format!(r"^PIN-(R\d+|EXT)-({PIN_KEY})$"), "PIN-R<n>-<key> or PIN-EXT-<key>")), req("type", literal("baseline-pin")), req("title", V::Line), req("summary", V::MaxLen(300)),
@@ -616,12 +646,25 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, non_finite: &HashMap<*con
             }
         }
     }
+    if kind == "graveyard" {
+        for (i, claim) in d.get("reusable_claims").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            if claim.is_object() && claim.get("pin_index").and_then(number).is_some_and(|n| n >= items("pins") as f64) {
+                out.push(err(path, "reusable_claim.pin-index", format!("reusable_claims[{i}].pin_index must refer to this record's pins, starting at 0")));
+            }
+        }
+    }
     let mut error = |rule: &str, message: String| out.push(err(path, rule, message));
     let mut deferred: Vec<Issue> = vec![];
     match kind {
         "finding" => {
             if text("claimed_severity").is_some_and(|s| s != "informational") && text("severity_argument").is_none_or(|s| js::trim(s).is_empty()) {
                 error("finding.severity-argument", "severity_argument: is required for low and above (§3.4.2)".into());
+            }
+            if let (Some(vo), Some(id)) = (text("variant_of"), text("id"))
+                && !vo.is_empty()
+                && vo == id
+            {
+                error("finding.self-variant", "variant_of: cannot reference the finding itself".into());
             }
             let shares: Vec<(String, &Value)> = match d.get("co_finder_shares") {
                 Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.clone(), v)).collect(),

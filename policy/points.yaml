@@ -67,6 +67,8 @@ review_mismatched_refute: { informational: -40, low: -75, medium: -175, high: -4
 fact_check_overturn_bonus: { informational: 50, low: 100, medium: 250, high: 600, critical: 1000 }
 overclaim_one_tier_haircut: 0.85
 overclaim_haircut: 0.70
+# Accepted new-locus variants of an established defect class (`variant_of: FND-NNNNNN`) pay 0.25x while canonical class leaders earn 1.0x.
+variant_finding_multiplier: 0.25
 scale_refutation_penalty_by_mission: true
 review_calibration_bonus: 75
 review_match_aligned_with_penalties: true
