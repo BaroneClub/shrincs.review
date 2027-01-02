@@ -825,6 +825,29 @@ async fn write_refusal_reaches_both_status_pages_even_when_cached() {
     api.stop().await;
 }
 
+/// The live telemetry counts what the server answered, by route template, and names no path, no id and no operator route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_telemetry_counts_answers_by_route_template() {
+    let mut api = Start::new(1).go().await;
+    let token = api.sign_in().await;
+    let lease = claim(&api, &token, 0).await;
+    let (status, body) = api.post(&format!("/api/v1/leases/{lease}/heartbeat"), Some(&token), json!({ "seq": 1 })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(answer(api.get("/api/v1/no-such-route-4711").await).await.0, 404);
+    let (status, body) = answer(api.get("/api/v1/telemetry/live").await).await;
+    assert_eq!((status, &body["schema"]), (200, &json!("shrincs-live-telemetry/1")), "{body}");
+    let rows = body["api"]["windows"]["5m"]["by_name"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no {name}: {rows:?}"));
+    assert_eq!(row("/api/v1/leases/:id/heartbeat")["count"], 1);
+    assert_eq!((&row("no-route")["refused"], &row("no-route")["errors"]), (&json!(1), &json!(0)));
+    assert_eq!(body["api"]["series"].as_array().unwrap().len(), 60);
+    let text = body.to_string();
+    for hidden in [lease.as_str(), token.as_str(), "4711", "/internal", "/admin"] {
+        assert!(!text.contains(hidden), "{hidden} is in the public telemetry");
+    }
+    api.stop().await;
+}
+
 /// The live status says what held the writer and how long writes waited for it, by route and by job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_status_shows_who_held_the_writer() {

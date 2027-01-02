@@ -1,0 +1,31 @@
+---
+import "../../../styles/viz.css";
+import Base from "../../../layouts/Base.astro";
+import VizHead from "../../../components/VizHead.astro";
+const KPIS = [["rate", "Calls a minute"], ["count1h", "Calls, 1h"], ["avg", "Average time"], ["p95", "95% are under"], ["max", "Longest, 5m"], ["refused", "Refused, 5m"], ["errors", "Failed, 5m"]];
+---
+<Base title="Live API" description="Requests to the SHRINCS review API as they are answered, with the time of each route." scripts={["/js/viz-common.js", "/js/viz-telemetry.js"]}>
+  <div class="vz" data-viz="api">
+    <VizHead title="Live API" view="api" />
+    <dl class="vz-hud">{KPIS.map(([id, label]) => <div><dt>{label}</dt><dd data-vz={id}>--</dd></div>)}</dl>
+    <section class="vz-stage" aria-labelledby="pulse-h">
+      <div class="vz-bar"><h2 id="pulse-h">Last 10 minutes</h2>
+        <ul class="vz-legend"><li><span class="vz-key is-good"></span>Answered</li><li><span class="vz-key is-bad"></span>Failed</li><li><span class="vz-key is-accent"></span>Average time</li></ul></div>
+      <div data-vz-body="pulse"><p class="vz-line">Waiting for live data.</p></div>
+    </section>
+    <section class="vz-stage" aria-labelledby="lanes-h" data-vz-stage>
+      <div class="vz-bar"><h2 id="lanes-h">Each call, as it is answered</h2><div class="vz-tools"><button type="button" class="vz-btn" data-vz-full hidden>Full screen</button></div></div>
+      <div class="vz-lanes" data-vz-lanes>
+        <table><thead><tr><th scope="col">Route</th><th scope="col"><span class="sr-only">Calls in motion</span></th><th scope="col" class="num">Calls, 5m</th><th scope="col" class="num">Average</th><th scope="col" class="num">95%</th><th scope="col" class="num">Failed</th></tr></thead><tbody data-vz-body="lanes"></tbody></table>
+        <canvas class="vz-lines" data-vz-lines aria-hidden="true"></canvas>
+      </div>
+      <p class="vz-foot" data-vz="lanes-note">Each dot is one real call. The longer it took, the slower it crosses.</p>
+    </section>
+    <section class="vz-grid" aria-label="Health">
+      <article class="vz-card"><div class="vz-card-head"><h2>Service</h2><span data-vz-tag="service"></span></div><div data-vz-body="service"><p class="vz-line">Waiting for live data.</p></div></article>
+      <article class="vz-card"><div class="vz-card-head"><h2>Slowest now</h2></div><div data-vz-body="slow"><p class="vz-line">Waiting for live data.</p></div></article>
+      <article class="vz-card"><div class="vz-card-head"><h2>Waits and refused writes</h2><span data-vz-tag="limits"></span></div><div data-vz-body="limits"><p class="vz-line">Waiting for live data.</p></div></article>
+      <article class="vz-card vz-wide" data-ops-only hidden><div class="vz-card-head"><h2>Site and API traffic, 6 hours</h2></div><div data-vz-body="ops"><p class="vz-line">Waiting for live data.</p></div></article>
+    </section>
+  </div>
+</Base>

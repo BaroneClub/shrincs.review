@@ -1,0 +1,14 @@
+---
+// The head of the three live views: title, links between them, and the state of the connection.
+interface Props { title: string; view: "swarm" | "api" | "mcp" }
+const { title, view } = Astro.props;
+const VIEWS = [["swarm", "Swarm"], ["api", "API"], ["mcp", "MCP"]] as const;
+---
+<header class="vz-head">
+  <h1>{title}</h1>
+  <nav aria-label="Live views" class="vz-tabs">
+    <ul>{VIEWS.map(([id, label]) => <li><a href={`/viz/${id}/live/`} aria-current={id === view ? "page" : undefined}>{label}</a></li>)}</ul>
+  </nav>
+  <p class="vz-conn" role="status"><span class="vz-dot" data-vz="dot"></span><span data-vz="conn">Connecting</span></p>
+</header>
+<noscript><p class="note">This live view needs JavaScript. <a href="/status/">Status</a> and the <a href="/board/">Board</a> work without it.</p></noscript>

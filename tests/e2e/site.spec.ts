@@ -14,7 +14,7 @@ const ROUTES = [
   "/node/PIN-R0-bip/", "/board/", "/board/kind/area-review/", "/board/track/engineering/", "/activity/", "/activity/findings/",
   "/activity/coverage/", "/node/COV-LSE-000001/", "/dashboard/",
   "/leaderboards/", "/prizes/", "/leaderboards/rising/7d/", "/leaderboards/velocity/all/", "/leaderboards/reviews/30d/", "/leaderboards/reviewers/all/", "/people/", "/people/alice-fixture/", "/graveyard/",
-  "/baseline/", "/status/", "/status/live/", "/guardrails/", "/audit/", "/orchestrator/", "/about/", "/about/independence/", "/about/governance/", "/about/licenses/",
+  "/baseline/", "/status/", "/status/live/", "/viz/swarm/live/", "/viz/api/live/", "/viz/mcp/live/", "/guardrails/", "/audit/", "/orchestrator/", "/about/", "/about/independence/", "/about/governance/", "/about/licenses/",
   "/data/", "/learn/", "/shrincs/", "/notices/", "/notices/NTC-2026-12-08-fixture/", "/audit/op/lease.issue/", "/board/state/open/",
   // The two fixture records that carry an automatic review (ADR 0035): a finding and a graph node.
   "/findings/FND-000002/", "/node/CON-one-time-signature/",

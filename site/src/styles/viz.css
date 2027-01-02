@@ -1,0 +1,145 @@
+/* The live views /viz/swarm/live/, /viz/api/live/ and /viz/mcp/live/. Only the theme tokens of global.css. */
+@layer theme, base, components, utilities;
+
+@layer components {
+  .site-main:has(.vz) { max-width: 1900px; }
+  .vz-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 28px; margin: 4px 0 16px; }
+  .vz-head h1 { margin: 0; }
+  .vz-tabs ul, .vz-legend, .vz-col ul, .vz-list, .vz-actions { list-style: none; margin: 0; padding: 0; }
+  .vz-tabs ul { display: flex; gap: 4px; }
+  .vz-tabs a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 14px; text-decoration: none; color: var(--color-muted); border-bottom: 2px solid transparent; }
+  .vz-tabs a:hover { color: var(--color-ink); }
+  .vz-tabs a[aria-current] { color: var(--color-ink); border-color: var(--color-accent); }
+  .vz-conn { margin: 0 0 0 auto; font-size: 15px; color: var(--color-muted); }
+  .vz-dot, .vz-key { display: inline-block; width: 9px; height: 9px; margin-right: 8px; border-radius: 50%; background: var(--color-graphic); }
+  .vz-dot.is-good, .vz-key.is-good { background: var(--color-good); }
+  .vz-dot.is-bad, .vz-key.is-bad { background: var(--color-bad); }
+  .vz-key.is-accent { background: var(--color-accent); }
+
+  .vz-hud { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 1px; margin: 0 0 14px; border: 1px solid var(--color-line); background: var(--color-line); }
+  .vz-hud > div { padding: 12px 16px; background: var(--color-panel); }
+  .vz-hud dt { font-size: 14px; font-weight: 400; color: var(--color-muted); }
+  .vz-hud dd { margin: 2px 0 0; font-family: var(--font-mono); font-size: 27px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
+  .vz-hud dd.is-bad { color: var(--color-bad); }
+
+  .vz-stage { margin: 0 0 14px; border: 1px solid var(--color-line); border-radius: 4px; background: var(--color-paper); }
+  .vz-stage:fullscreen { overflow: auto; border: 0; }
+  .vz-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; padding: 12px 20px; border-bottom: 1px solid var(--color-line); }
+  .vz-bar h2, .vz-card h2 { margin: 0; font-size: 17px; }
+  .vz-legend { display: flex; flex-wrap: wrap; gap: 4px 20px; font-size: 14px; color: var(--color-muted); }
+  .vz-tools { display: flex; flex-wrap: wrap; gap: 10px; margin-left: auto; }
+  .vz-group { display: flex; }
+  .vz-group button, .vz-btn { min-height: 44px; padding: 0 14px; border: 1px solid var(--color-line-strong); background: transparent; color: var(--color-muted); font: 600 14px var(--font-sans); cursor: pointer; }
+  .vz-group button + button { border-left: 0; }
+  .vz-group button[aria-pressed="true"] { background: var(--color-panel); color: var(--color-ink); box-shadow: inset 0 -2px 0 var(--color-accent); }
+  .vz-btn { color: var(--color-ink); border-radius: 2px; }
+  .vz-foot { margin: 0; padding: 10px 20px; max-width: none; border-top: 1px solid var(--color-line); font-size: 14px; color: var(--color-muted); }
+
+  /* The flow: four columns with room between them for the lines. The canvas lies under the cards. */
+  .vz-flow { position: relative; isolation: isolate; display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.25fr) minmax(0, 1.05fr) minmax(0, .85fr); gap: 0 clamp(36px, 6vw, 110px); padding: 18px 20px 22px; }
+  .vz-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: -1; }
+  .vz-col h3 { margin: 0 0 10px; font-size: 15px; }
+  .vz-col h3 span { font-weight: 400; color: var(--color-muted); }
+  .vz-col > ul > li { margin: 0 0 8px; }
+  .vz-item { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 8px 12px; border: 1px solid var(--color-line); border-radius: 6px; background: var(--color-panel); transition: border-color 300ms; }
+  .vz-item.is-hot { border-color: var(--color-accent); }
+  .vz-item > div { flex: 1; min-width: 0; }
+  .vz-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; line-height: 1.35; text-decoration: none; }
+  .vz-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 1.45; color: var(--color-muted); }
+  .vz-face { flex: none; display: grid; place-items: center; width: 40px; height: 40px; overflow: hidden; border-radius: 50%; background: var(--color-line); font: 600 14px var(--font-mono); color: var(--color-ink); }
+  .vz-face img { display: block; width: 100%; height: 100%; }
+  .vz-pips { display: block; width: 100%; height: 7px; margin-top: 4px; }
+  .vz-pips rect { fill: var(--color-good); }
+  .vz-pips .is-accent { fill: var(--color-accent); }
+  .vz-pips .is-bad { fill: var(--color-bad); }
+  .vz-pips .is-off { fill: var(--color-line-strong); }
+  .vz-hand { border-left: 3px solid var(--color-good); min-height: 52px; }
+  .vz-hand.is-accent { border-left-color: var(--color-accent); }
+  .vz-hand.is-quiet { border-left-color: var(--color-graphic); opacity: .7; }
+  .vz-hand.is-bad { border-left-color: var(--color-bad); }
+  .vz-hand .vz-face { width: 30px; height: 30px; font-size: 11px; }
+  .vz-wall { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px !important; }
+  .vz-wall > li { margin: 0 !important; }
+  .vz-wall .vz-face { width: 32px; height: 32px; font-size: 11px; text-decoration: none; }
+  .vz-wall .is-hot { outline: 2px solid var(--color-accent); }
+  .vz-end { min-height: 64px; border-left: 4px solid var(--color-graphic); }
+  .vz-end.is-good { border-left-color: var(--color-good); }
+  .vz-end.is-bad { border-left-color: var(--color-bad); }
+  .vz-end.is-accent { border-left-color: var(--color-accent); }
+  .vz-end strong { display: block; font: 600 24px/1.25 var(--font-mono); font-variant-numeric: tabular-nums; }
+  .vz-end.is-good strong { color: var(--color-good); }
+  .vz-end .vz-sub { white-space: normal; }
+  @media (prefers-reduced-motion: no-preference) {
+    .vz-new { animation: vz-in 500ms ease-out; }
+    .lamp.is-bad { animation: vz-lamp 1.4s ease-in-out infinite alternate; }
+  }
+  @keyframes vz-in { from { transform: translateY(-14px); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes vz-lamp { from { opacity: 1; } to { opacity: .35; } }
+  @media (max-width: 1000px) {
+    .vz-flow { grid-template-columns: minmax(0, 1fr); gap: 26px; }
+    .vz-flow .vz-lines { display: none; }
+  }
+
+  .vz-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 1100px) { .vz-grid { grid-template-columns: minmax(0, 1fr); } }
+  .vz-card { min-width: 0; padding: 16px 20px; border: 1px solid var(--color-line); border-radius: 4px; background: var(--color-panel); }
+  .vz-wide { grid-column: 1 / -1; }
+  .vz-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+  .vz-line { margin: 4px 0; font-size: 14px; line-height: 1.5; color: var(--color-muted); }
+  .vz-line.is-bad { color: var(--color-bad); }
+  .vz-big { margin: 6px 0; font-size: 18px; font-weight: 600; }
+  .vz-subhead { margin: 16px 0 4px; font-size: 14px; color: var(--color-muted); }
+  .vz-list { max-height: 420px; overflow-y: auto; font-size: 15px; }
+  .vz-list li { padding: 8px 0; border-top: 1px solid var(--color-line); }
+  .vz-list .is-bad strong { color: var(--color-bad); }
+  .vz-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 0 32px; }
+  .vz-actions li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 0; border-top: 1px solid var(--color-line); }
+  .vz-actions li > div { min-width: 0; }
+  .vz-actions .is-now strong { color: var(--color-bad); }
+  .vz-actions .btn { flex: none; }
+
+  .vz-bars { font-size: 13px; table-layout: fixed; }
+  .vz-bars th, .vz-bars td { padding: 4px 8px 4px 0; border: 0; vertical-align: middle; font-family: var(--font-mono); }
+  .vz-bars th { width: 42%; font-weight: 400; color: var(--color-muted); overflow-wrap: anywhere; }
+  .vz-bars td:last-child { width: 32%; padding-right: 0; }
+  .vz-bars .num { white-space: normal; }
+  .vz-bars svg { display: block; width: 100%; height: 8px; }
+  .vz-bar-fill { fill: var(--color-good); }
+  .vz-bar-fill.is-bad { fill: var(--color-bad); }
+  .vz-gauges { display: flex; flex-wrap: wrap; gap: 12px; }
+  .vz-gauge { flex: 1 1 100px; max-width: 160px; text-align: center; }
+  .vz-gauge svg { display: block; width: 100%; height: auto; }
+  .vz-arc, .vz-arc-on { fill: none; stroke: var(--color-line); stroke-width: 9; }
+  .vz-arc-on { stroke: var(--color-good); transition: stroke-dasharray 600ms ease-out; }
+  .vz-arc-on.is-bad { stroke: var(--color-bad); }
+  .vz-arc-text { fill: var(--color-ink); font: 600 20px var(--font-mono); }
+  .vz-chart { display: block; width: 100%; height: 64px; }
+  .vz-chart.is-tall { height: 170px; }
+  .vz-chart rect { fill: var(--color-good); }
+  .vz-chart rect.is-bad { fill: var(--color-bad); }
+  .vz-chart polyline { fill: none; stroke: var(--color-accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
+  .vz-chart .is-main { stroke: var(--color-good); }
+  .vz-pulse { padding: 14px 20px 8px; }
+  .vz-axis { display: flex; justify-content: space-between; margin: 4px 0 0; max-width: none; font-size: 13px; color: var(--color-muted); }
+
+  .vz-lanes { position: relative; isolation: isolate; overflow-x: auto; }
+  .vz-lanes table { font-family: var(--font-mono); font-size: 14px; }
+  .vz-lanes th, .vz-lanes td { padding: 9px 20px; vertical-align: middle; }
+  .vz-lanes tbody th { width: 24%; font-family: var(--font-mono); font-weight: 400; overflow-wrap: anywhere; }
+  .vz-lanes tbody tr:hover > * { background: transparent; }
+  .vz-lanes .vz-track { width: 44%; }
+  .vz-lanes .num { white-space: nowrap; }
+  .vz-lanes .is-bad { color: var(--color-bad); }
+  @media (max-width: 760px) {
+    .vz-lanes th, .vz-lanes td { padding: 8px 10px; }
+    .vz-lanes .vz-opt { display: none; }
+  }
+
+  .vz-lamps { display: block; width: 100%; height: auto; margin: 8px 0; }
+  .lamp { fill: var(--color-spent); }
+  .lamp.is-good { fill: var(--color-good); opacity: .55; }
+  .lamp.is-bad { fill: var(--color-bad); }
+  .vz-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 6px 0 0; }
+  .vz-stats dt { font-size: 14px; font-weight: 400; color: var(--color-muted); }
+  .vz-stats dd { margin: 0; font: 600 20px var(--font-mono); }
+}

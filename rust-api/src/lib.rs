@@ -87,6 +87,7 @@ pub mod snapshot_build;
 pub mod snapshot_service;
 pub mod task_catalog;
 pub mod tasks;
+pub mod telemetry;
 pub mod throughput;
 pub mod turns;
 pub mod util;

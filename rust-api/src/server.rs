@@ -529,7 +529,18 @@ impl Server {
         }).await;
     }
 
+    /// Answers a request and counts it, with its time, for the public telemetry (`telemetry.rs`).
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Answer {
+        let route = self.app.route(req.method().as_str(), req.uri().path()).map(|m| m.route);
+        let (app, health, started) = (self.app.clone(), req.uri().path() == "/healthz", Instant::now());
+        let answer = self.answer(req).await;
+        if !health {
+            crate::telemetry::note_request(&app, route, answer.status().as_u16(), started.elapsed().as_millis() as u64);
+        }
+        answer
+    }
+
+    async fn answer(self: Arc<Self>, req: Request<Incoming>) -> Answer {
         if self.stop.stopped() {
             return bare(503);
         }

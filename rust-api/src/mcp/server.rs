@@ -667,6 +667,16 @@ fn handle_request(ctx: &Ctx, method: &str, params: Option<&Value>, auth: &McpAut
     })
 }
 
+/// The names of a call in the public telemetry: ours only, never a string the client made up.
+fn telemetry_name(method: &str, tool: Option<&str>) -> (&'static str, &'static str) {
+    const METHODS: [&str; 8] = ["ping", "initialize", "tools/list", "resources/list", "resources/templates/list", "resources/read", "prompts/list", "prompts/get"];
+    if method != "tools/call" {
+        return ("protocol", METHODS.into_iter().find(|m| *m == method).unwrap_or("unknown-method"));
+    }
+    let known = LISTING["tools"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).find(|n| Some(*n) == tool);
+    ("tool", known.unwrap_or("unknown-tool"))
+}
+
 /// Handle one size-checked MCP POST (`handleMcpEffect`).
 pub fn handle_mcp(ctx: &Ctx, c: &TaskRequest, body: &Value, auth: &McpAuth) -> Res<Reply> {
     let accept = c.header("accept").unwrap_or_default();
@@ -689,7 +699,11 @@ pub fn handle_mcp(ctx: &Ctx, c: &TaskRequest, body: &Value, auth: &McpAuth) -> R
         return Ok(Reply::new(202, "", ""));
     }
     let id = &body["id"];
-    let out = match handle_request(ctx, method, body.get("params"), auth) {
+    let started = std::time::Instant::now();
+    let handled = handle_request(ctx, method, body.get("params"), auth);
+    let (kind, name) = telemetry_name(method, body["params"]["name"].as_str());
+    crate::telemetry::note_mcp(&ctx.app, name, kind, started.elapsed().as_millis() as u64, handled.is_ok());
+    let out = match handled {
         Ok(result) => json!({ "result": result, "jsonrpc": "2.0", "id": id }),
         Err(Stop::NotPorted(what)) => return Err(Error::NotPorted(what)),
         Err(Stop::Rpc(e)) => {

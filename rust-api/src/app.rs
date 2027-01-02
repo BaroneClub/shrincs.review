@@ -61,6 +61,7 @@ const TABLES: &[&[Route]] = &[
     crate::http_community_writes::ROUTES, crate::http_graveyard_mission::ROUTES, crate::http_history::ROUTES, crate::http_internal::ROUTES,
     crate::http_issue_map::ROUTES, crate::http_leaderboards::ROUTES, crate::http_lease_writes::ROUTES, crate::http_leases::ROUTES, crate::http_mcp::ROUTES,
     crate::http_node_ssr::ROUTES, crate::http_patrons::ROUTES, crate::http_public::ROUTES, crate::http_session_writes::ROUTES,
+    crate::telemetry::ROUTES,
 ];
 
 pub fn routes() -> impl Iterator<Item = &'static Route> {

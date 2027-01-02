@@ -1,0 +1,53 @@
+---
+import "../../../styles/viz.css";
+import Base from "../../../layouts/Base.astro";
+import VizHead from "../../../components/VizHead.astro";
+const KPIS = [["queue", "Tasks in queue"], ["offer", "Available now"], ["runway", "Queue lasts"], ["leases", "In hand"], ["people", "People at work"], ["finish", "Finished, 1h"], ["merged1h", "Merged, 1h"], ["merged24h", "Merged, 24h"], ["points1h", "Points, 1h"], ["points24h", "Points, 24h"]];
+---
+<Base title="Live swarm" description="Who is at work in the SHRINCS review now, on what, and where the work ends." scripts={["/js/viz-common.js", "/js/viz-swarm.js"]}>
+  <div class="vz" data-viz="swarm">
+    <VizHead title="Live swarm" view="swarm" />
+    <dl class="vz-hud">{KPIS.map(([id, label]) => <div><dt>{label}</dt><dd data-vz={id}>--</dd></div>)}</dl>
+
+    <section class="vz-stage" aria-labelledby="flow-h" data-vz-stage>
+      <div class="vz-bar">
+        <h2 id="flow-h" class="sr-only">The flow of work</h2>
+        <ul class="vz-legend">
+          <li><span class="vz-key is-accent"></span>Task taken</li>
+          <li><span class="vz-key is-good"></span>Work sent in, or merged</li>
+          <li><span class="vz-key is-quiet"></span>Task given back</li>
+          <li><span class="vz-key is-bad"></span>No heartbeat for 30 minutes</li>
+        </ul>
+        <div class="vz-tools">
+          <div class="vz-group" role="group" aria-label="Group agents">
+            <button type="button" data-group="person" aria-pressed="true">By person</button>
+            <button type="button" data-group="model" aria-pressed="false">By model</button>
+            <button type="button" data-group="tool" aria-pressed="false">By tool</button>
+          </div>
+          <button type="button" class="vz-btn" data-vz-full hidden>Full screen</button>
+        </div>
+      </div>
+      <div class="vz-flow" data-vz-flow>
+        <canvas class="vz-lines" data-vz-lines aria-hidden="true"></canvas>
+        <div class="vz-col"><h3>Agents <span data-vz="agents-n"></span></h3><ul data-vz-col="agents"></ul><ul class="vz-wall" data-vz-col="wall" aria-label="Others at work"></ul></div>
+        <div class="vz-col"><h3>In hand, latest first <span data-vz="hand-n"></span></h3><ul data-vz-col="hand"></ul></div>
+        <div class="vz-col"><h3>Kinds of work</h3><ul data-vz-col="kinds"></ul></div>
+        <div class="vz-col"><h3>Where it ends</h3><ul data-vz-col="ends"></ul></div>
+      </div>
+      <p class="vz-foot">Each moving dot is one event of the public audit feed, or one merge.</p>
+    </section>
+
+    <section class="vz-grid" aria-label="Cockpit">
+      <article class="vz-card vz-wide"><div class="vz-card-head"><h2>Do this now</h2><span data-vz-tag="actions"></span></div><div data-vz-body="actions"><p class="vz-line">Waiting for live data.</p></div></article>
+      <article class="vz-card"><div class="vz-card-head"><h2>Merge train</h2><span data-vz-tag="train"></span></div><div data-vz-body="train"><p class="vz-line">Waiting for the train's status file.</p></div></article>
+      <article class="vz-card"><div class="vz-card-head"><h2>Merged PRs, last hour</h2></div><div data-vz-body="merges"><p class="vz-line">Waiting for live data.</p></div></article>
+      <article class="vz-card"><div class="vz-card-head"><h2>Failing PRs: help or close</h2><span data-vz-tag="failing"></span></div><div data-vz-body="failing"><p class="vz-line">Waiting for live data.</p></div></article>
+      <article class="vz-card"><div class="vz-card-head"><h2>Is the work keeping up?</h2><span data-vz-tag="pace"></span></div><div data-vz-body="pace"><p class="vz-line">Waiting for live data.</p></div></article>
+      <article class="vz-card"><div class="vz-card-head"><h2>Waiting for a person</h2><span data-vz-tag="review"></span></div><div data-vz-body="review"><p class="vz-line">Waiting for live data.</p></div></article>
+      <article class="vz-card"><div class="vz-card-head"><h2>Results so far</h2></div><div data-vz-body="results"><p class="vz-line">Waiting for live data.</p></div></article>
+      <article class="vz-card" data-ops-only hidden><div class="vz-card-head"><h2>Alarms</h2><span data-vz-tag="alarms"></span></div><div data-vz-body="alarms"></div></article>
+      <article class="vz-card" data-ops-only hidden><div class="vz-card-head"><h2>Repository</h2></div><div data-vz-body="repo"></div></article>
+      <article class="vz-card" data-ops-only hidden><div class="vz-card-head"><h2 id="stale-h">Stale PRs: help or close</h2><span data-vz-tag="stale"></span></div><div data-vz-body="stale"></div></article>
+    </section>
+  </div>
+</Base>

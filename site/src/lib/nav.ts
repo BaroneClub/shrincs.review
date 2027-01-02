@@ -51,6 +51,7 @@ const SECTION_OF: Readonly<Record<string, NavId>> = {
   join: "join",
   about: "about",
   status: "about",
+  viz: "about",
   guardrails: "about",
   notices: "about",
   audit: "about",

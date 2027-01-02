@@ -27,6 +27,7 @@ const liveUrlParts = `${config.apiBase}/status/live`.split(/(?<=:\/\/)|(?<=[^:/]
         Real-time uptime, rolling throughput and stuck-work detectors polling
         {" "}<code>{liveUrlParts.map((part, i) => <>{i > 0 && <wbr />}{part}</>)}</code>.
         {" "}Protocol hashes, signing keys and policy limits live on <a href="/status/">Status</a>.
+        {" "}Watch it move: <a href="/viz/swarm/live/">swarm</a>, <a href="/viz/api/live/">API</a> and <a href="/viz/mcp/live/">MCP</a>.
       </p>
       <p class="note" data-status-health-scope>
         Component states, mode and pauses cover the Task API's own service (task-api, leasing, content-sync and

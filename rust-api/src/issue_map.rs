@@ -588,11 +588,23 @@ fn try_incremental_append(ctx: &Ctx, prev: &StaticOpenTaskIndex, stamp: &IndexSt
     }))
 }
 
+#[derive(Default)]
+struct IndexCache(Mutex<Option<Arc<StaticOpenTaskIndex>>>, OneMaker);
+
+/// Adds to each public lease the `sublayer` its task is listed under on the task map, for the live swarm view. It reads only the
+/// index that is already in memory, which may be a little old, and never makes one: a lease it does not know has no `sublayer`.
+pub(crate) fn add_known_sublayers(ctx: &Ctx, leases: &mut Value) {
+    let Some(index) = ctx.app.state.get(IndexCache::default).0.lock().clone() else { return };
+    for lease in leases.as_array_mut().into_iter().flatten() {
+        if let Some(sublayer) = lease["task"].as_str().and_then(|id| index.get(id)).map(|i| i.sublayer.clone()) {
+            lease["sublayer"] = sublayer.into();
+        }
+    }
+}
+
 fn static_open_task_index(ctx: &Ctx) -> Res<Arc<StaticOpenTaskIndex>> {
-    #[derive(Default)]
-    struct Cache(Mutex<Option<Arc<StaticOpenTaskIndex>>>, OneMaker);
     let stamp = db_index_stamp(ctx)?;
-    let cache = ctx.app.state.get(Cache::default);
+    let cache = ctx.app.state.get(IndexCache::default);
     let prev = cache.0.lock().clone();
     if let Some(hit) = prev.as_ref().filter(|hit| hit.stamp == stamp && same_repo(&hit.repo, &ctx.repo)) {
         return Ok(hit.clone());

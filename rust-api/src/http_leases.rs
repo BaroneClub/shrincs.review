@@ -20,7 +20,9 @@ fn list(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     if c.query("mine") == Some("1") {
         return mine_list(ctx, c);
     }
-    Ok(Reply::json(200, &json!({ "generated_at": ctx.now_iso(), "leases": read_leases(ctx, LeaseSelection::Active)? })))
+    let mut leases = json!(read_leases(ctx, LeaseSelection::Active)?);
+    crate::issue_map::add_known_sublayers(ctx, &mut leases);
+    Ok(Reply::json(200, &json!({ "generated_at": ctx.now_iso(), "leases": leases })))
 }
 
 /// The signed listing with the leases in their grace period. Only this one omits `generated_at`.
