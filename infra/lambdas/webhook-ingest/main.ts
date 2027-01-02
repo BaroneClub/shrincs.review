@@ -25,8 +25,9 @@ export const REQUIRED_ENV = [
   "WEBHOOK_SECRET_ARN", "AUDIT_BUCKET", "JOB_QUEUE_URL", "ORCHESTRATOR_QUEUE_URL", "TRAIN_QUEUE_URL", "HYGIENE_FUNCTION_NAME", "MERGE_QUEUE_FUNCTION_NAME",
   "SITE_DEPLOYER_FUNCTION_NAME", "TASK_API_BASE", "INTERNAL_HMAC_SECRET_ARN", "CONTENT_REPO", "PLATFORM_REPO", "AWS_REGION",
 ] as const;
-export const OPTIONAL_ENV = ["SITE_WORKFLOW_PATH", "BOT_SENDER_IDS", "BOT_SENDER_LOGINS", "MAX_BODY_BYTES", "DEDUP_LOCK_TTL_SECONDS", "VERIFY_MERGE_GROUP_CI"] as const;
+export const OPTIONAL_ENV = ["SITE_WORKFLOW_PATH", "RELEASE_DEPLOYER_FUNCTION_NAME", "RELEASE_WORKFLOW_PATH", "BOT_SENDER_IDS", "BOT_SENDER_LOGINS", "MAX_BODY_BYTES", "DEDUP_LOCK_TTL_SECONDS", "VERIFY_MERGE_GROUP_CI"] as const;
 export const DEFAULT_SITE_WORKFLOW = ".github/workflows/site.yml";
+export const DEFAULT_RELEASE_WORKFLOW = ".github/workflows/release.yml";
 
 export type WebhookConfig = Record<(typeof REQUIRED_ENV)[number], string> & Partial<Record<(typeof OPTIONAL_ENV)[number], string>>;
 
@@ -109,8 +110,12 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
   if (isDisabledQueue(cfg.JOB_QUEUE_URL)) disabledRoutes.add("jobs");
   if (isDisabledQueue(cfg.ORCHESTRATOR_QUEUE_URL)) disabledRoutes.add("orchestrator");
   if (isDisabledQueue(cfg.TRAIN_QUEUE_URL)) disabledRoutes.add("train");
+  const releaseDeployerFn = cfg.RELEASE_DEPLOYER_FUNCTION_NAME?.trim();
+  const releaseDeployerEnabled = Boolean(releaseDeployerFn && !isDisabledQueue(releaseDeployerFn));
+  if (!releaseDeployerEnabled) disabledRoutes.add("release-deployer");
   const sideRoutes = {
     siteWorkflowPath: cfg.SITE_WORKFLOW_PATH ?? DEFAULT_SITE_WORKFLOW,
+    ...(releaseDeployerEnabled ? { releaseWorkflowPath: cfg.RELEASE_WORKFLOW_PATH ?? DEFAULT_RELEASE_WORKFLOW } : {}),
     platformRepo: cfg.PLATFORM_REPO,
     train: !isDisabledQueue(cfg.TRAIN_QUEUE_URL),
     verifyMergeGroupCi: cfg.VERIFY_MERGE_GROUP_CI === "true",
@@ -155,6 +160,10 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
         return;
       case "site-deployer":
         await ports.invoker.invokeAsync(cfg.SITE_DEPLOYER_FUNCTION_NAME, ev);
+        return;
+      case "release-deployer":
+        if (!releaseDeployerFn || isDisabledQueue(releaseDeployerFn)) return void log.info("webhook.route-disabled", { route });
+        await ports.invoker.invokeAsync(releaseDeployerFn, ev);
         return;
     }
   }

@@ -26,6 +26,7 @@ const PINS: Record<string, { sha: string; version: string }> = {
 /** The only jobs allowed more than `contents: read`, and exactly what they may hold. */
 const ELEVATED: Record<string, Record<string, string>> = {
   "site.yml#site-publish": { contents: "write", "id-token": "write", attestations: "write" },
+  "release.yml#backend-publish": { contents: "write", "id-token": "write", attestations: "write" },
   "issue-hygiene-guard.yml#enforce": { contents: "read", issues: "write" },
   // Read-only: lists runs of site.yml and ci.yml and downloads site build logs (scripts/ops/limits-report.ts).
   "limits.yml#report": { contents: "read", actions: "read" },
@@ -146,10 +147,12 @@ describe("workflow files", () => {
         if (allowed[scope] === "read") expect(level, `${key}: ${scope}`).toBe("read");
       }
     }
-    // id-token: write appears only in the attestation job.
+    // id-token: write appears only in the Sigstore attestation publish jobs.
     for (const [f, id, job] of allJobs()) {
       const p = perms(job.permissions) as Record<string, string>;
-      if (p["id-token"] === "write") expect(`${f}#${id}`).toBe("site.yml#site-publish");
+      if (p["id-token"] === "write") {
+        expect(["site.yml#site-publish", "release.yml#backend-publish"]).toContain(`${f}#${id}`);
+      }
     }
     // issue-hygiene-guard.yml runs on free ubuntu-24.04; heavy platform lanes in ci.yml isolate to vars.CI_PLATFORM_RUNNER.
     const guard = parsed.get("issue-hygiene-guard.yml");
@@ -514,6 +517,40 @@ describe("workflow files", () => {
     // Every trigger site.yml has is one the attestation verifier accepts.
     const on = Object.keys(parsed.get("site.yml")!.on as Record<string, unknown>);
     for (const t of on) expect(a.ALLOWED_TRIGGERS, t).toContain(t);
+  });
+
+  it("release.yml: read-only build, environment-gated backend-publish job running no repo code (T-25), matching release-deployer", async () => {
+    const wf = parsed.get("release.yml")!;
+    const h = await import("../../infra/lambdas/release-deployer/handler.ts");
+    const a = await import("../../infra/lambdas/site-deployer/attestation.ts");
+    const ingest = await import("../../infra/lambdas/webhook-ingest/main.ts");
+
+    const on = wf.on as Record<string, { branches?: string[]; paths?: string[] }>;
+    expect(Object.keys(on).sort()).toEqual(["push", "workflow_dispatch"]);
+    expect(on.push!.branches).toEqual(["main"]);
+    for (const id of ["build", "backend-publish"]) {
+      expect(wf.jobs![id]!.if, id).toBe("github.ref == 'refs/heads/main'");
+    }
+    const build = wf.jobs!.build!;
+    expect(build.permissions).toEqual({ contents: "read" });
+    expect(build.concurrency).toEqual({ group: "backend-build", "cancel-in-progress": "${{ github.event_name == 'push' }}" });
+
+    const pub = wf.jobs!["backend-publish"]!;
+    expect(pub.needs).toBe("build");
+    expect(pub.environment).toBe("production");
+    expect(pub.concurrency).toEqual({ group: "backend-publish", "cancel-in-progress": false });
+    const steps = pub.steps ?? [];
+    for (const s of steps) {
+      expect(s.uses?.startsWith("actions/checkout@") ?? false, "backend-publish must not check out repo code").toBe(false);
+      expect(s.uses?.startsWith("./") ?? false).toBe(false);
+      expect(s.run ?? "", "backend-publish must not run repo tooling").not.toMatch(/\b(bun|npm|npx|bunx|node|yarn|pnpm|make|bash \S+\.sh)\b/);
+    }
+    const att = steps.find((s) => s.uses?.startsWith("actions/attest-build-provenance@"))!;
+    expect(att.with?.["subject-path"]).toBe(h.BACKEND_ASSET);
+    const script = steps.map((s) => s.run ?? "").join("\n");
+    for (const asset of [h.POINTER_ASSET, h.BACKEND_ASSET, h.BUNDLE_ASSET, "backend-current"]) expect(script).toContain(asset);
+    expect(ingest.DEFAULT_RELEASE_WORKFLOW).toBe(".github/workflows/release.yml");
+    for (const t of Object.keys(on)) expect(a.ALLOWED_TRIGGERS, t).toContain(t);
   });
 });
 

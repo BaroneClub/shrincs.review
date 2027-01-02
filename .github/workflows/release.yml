@@ -1,0 +1,193 @@
+# Backend build and publish on `main` (03 §2.3 A/E; T-24, T-25; ADRs 5050/5051/5091/5100).
+#
+# - `build` runs on `main` pushes touching backend code (`rust-api`, `infra/host`, `infra/train`, `infra/lambdas`,
+#   `checker`, `policy`, `config`, `scripts/package`) with `contents: read` and no secret values. Rapid merge bursts
+#   coalesce automatically (`cancel-in-progress` on push).
+# - `backend-publish` runs NO repository code (no checkout, no bun/node), pauses on `environment: production`
+#   (1-click maintainer approval on GitHub web/mobile, or 0-click when reviewer gate is off), creates a Sigstore
+#   GitHub Artifact Attestation for `backend-release.tgz`, enforces monotonic `run_id` and `compare == ahead`,
+#   and updates the rolling `backend-current` release for the in-cloud `release-deployer` Lambda.
+name: release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "rust-api/**"
+      - "checker/**"
+      - "policy/**"
+      - "config/**"
+      - "infra/host/**"
+      - "infra/train/**"
+      - "infra/train-host/**"
+      - "infra/lambdas/**"
+      - "scripts/package/**"
+      - "package.json"
+      - "bun.lock"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    concurrency:
+      group: backend-build
+      cancel-in-progress: ${{ github.event_name == 'push' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: checkout.workers
+          GIT_CONFIG_VALUE_0: "0"
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: restore pinned host binary cache
+        id: host-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &host-binary-cache
+          path: dist/cache
+          key: host-pins-v1-${{ hashFiles('infra/host/pins.json', 'infra/train-host/pins.json', 'scripts/package/litestream-passive.patch') }}
+
+      - name: install
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: stage pinned Litestream writer
+        run: bun scripts/package/ensure-litestream-writer.ts
+
+      - name: save pinned host binary cache
+        if: github.ref == 'refs/heads/main' && steps.host-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *host-binary-cache
+
+      - name: build ARM64 Task API, Lambdas, host archives, and backend-release.tgz
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_SHA:0:12}"
+          bun run package:rust-api
+          bun run package -- --version "$VERSION" --download-litestream
+          bun run package -- --train-only --version "$VERSION"
+          bun scripts/package/backend-bundle.ts
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-release
+          path: dist/backend-release.tgz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  backend-publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: backend-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: backend-release
+
+      - name: attest backend-release.tgz
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: backend-release.tgz
+
+      - name: update backend-current release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cp "$BUNDLE_PATH" backend-release.tgz.sigstore.json
+          DIGEST=$(sha256sum backend-release.tgz | awk '{print $1}')
+          jq -n --arg sha "$GITHUB_SHA" --arg digest "sha256:$DIGEST" --argjson run "$GITHUB_RUN_ID" \
+            '{sha: $sha, run_id: $run, digest: $digest}' > backend-current.json
+
+          if assets=$(gh api "repos/$REPO/releases/tags/backend-current" --jq '[.assets[].name] | join(",")' 2>/dev/null); then
+            if [ -n "$assets" ]; then
+              case ",$assets," in
+                *,backend-current.json,*) ;;
+                *)
+                  echo "::error::backend-current release has assets (${assets}) but no backend-current.json pointer"
+                  exit 1
+                  ;;
+              esac
+              gh release download backend-current --repo "$REPO" --pattern backend-current.json --output previous.json --clobber
+              jq -se 'length == 1 and (.[0] |
+                (.sha | test("^[0-9a-f]{40}$")) and
+                (.digest | test("^sha256:[0-9a-f]{64}$")) and
+                (.run_id | type == "number" and . > 0 and . <= 9007199254740991 and . == floor))' previous.json > /dev/null ||
+                { echo "::error::backend-current pointer is invalid"; exit 1; }
+              prev="$(jq -r .sha previous.json)"
+              prev_digest="$(jq -r .digest previous.json)"
+              prev_run="$(jq -r '.run_id | floor' previous.json)"
+              if [ "$GITHUB_RUN_ID" -le "$prev_run" ]; then
+                echo "::notice::run $GITHUB_RUN_ID is not newer than published run $prev_run; not publishing"
+                exit 0
+              fi
+              if [ "$prev" = "$GITHUB_SHA" ]; then
+                if [ "$prev_digest" = "sha256:$DIGEST" ]; then
+                  echo "::notice::backend-release.tgz for $GITHUB_SHA is unchanged; not publishing"
+                  exit 0
+                fi
+              else
+                status=""
+                attempt=0
+                for delay in 15 30 60 90 0; do
+                  attempt=$((attempt + 1))
+                  if status="$(timeout 30 gh api "repos/$REPO/compare/$prev...$GITHUB_SHA" --jq .status)"; then
+                    case "$status" in ahead | behind | diverged | identical) break ;; esac
+                    cause="unexpected status '$status'"
+                  else
+                    cause="gh api exited $?"
+                  fi
+                  status=""
+                  if [ "$delay" -eq 0 ]; then
+                    echo "::error::cannot tell whether $GITHUB_SHA is ahead of published $prev after $attempt attempts (last: $cause); not publishing"
+                    exit 1
+                  fi
+                  echo "::warning::GitHub compare API attempt $attempt for $prev...$GITHUB_SHA failed ($cause); retrying in ${delay}s"
+                  sleep "$delay"
+                done
+                if [ "$status" != "ahead" ]; then
+                  echo "::notice::$GITHUB_SHA is $status relative to published $prev; not publishing"
+                  exit 0
+                fi
+              fi
+            fi
+          else
+            gh release create backend-current --repo "$REPO" --target "$GITHUB_SHA" --title backend-current \
+              --notes "Rolling pointer to the current Sigstore-attested backend release. backend-current.json names the commit; the tag does not move." \
+              --prerelease --latest=false \
+              || { echo "::error::cannot create the backend-current release (tag ruleset T2?): a maintainer must create it once"; exit 1; }
+          fi
+          # Pointer last: release-deployer cross-checks digest and attestation, so a partial upload fails closed.
+          gh release upload backend-current backend-release.tgz backend-release.tgz.sigstore.json --repo "$REPO" --clobber
+          gh release upload backend-current backend-current.json --repo "$REPO" --clobber

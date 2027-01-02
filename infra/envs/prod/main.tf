@@ -89,7 +89,7 @@ resource "terraform_data" "guards" {
 
 check "lambda_zips_present" {
   assert {
-    condition = alltrue([for n in ["webhook-ingest", "hygiene", "broker", "merge-queue", "reconciler", "sweeper", "site-deployer", "edge-not-found"] :
+    condition = alltrue([for n in ["webhook-ingest", "hygiene", "broker", "merge-queue", "reconciler", "sweeper", "site-deployer", "release-deployer", "edge-not-found"] :
     fileexists("${var.lambda_dist_dir}/${n}.zip")])
     error_message = "Lambda zips are missing under ${var.lambda_dist_dir}; build them before apply."
   }
@@ -168,40 +168,42 @@ module "web_host" {
 }
 
 module "github_app_broker" {
-  source                        = "../../modules/github-app-broker"
-  name_prefix                   = var.name_prefix
-  region                        = var.region
-  content_repo                  = var.content_repo
-  platform_repo                 = var.platform_repo
-  task_api_base                 = local.task_api
-  lambda_dist_dir               = var.lambda_dist_dir
-  enable_prelaunch_brokers      = var.enable_prelaunch_brokers
-  enable_deployer_broker        = var.enable_deployer_broker
-  enable_runner_fleet           = local.runner_fleet_live # broker-dispatcher, broker-collector
-  verify_merge_group_ci         = var.verify_merge_group_ci
-  enable_orchestrator           = var.enable_orchestrator
-  bot_app_id                    = var.bot_app_id
-  bot_installation_id           = var.bot_installation_id
-  bot_sender_ids                = var.bot_sender_ids
-  orchestrator_bot_user_id      = var.orchestrator_bot_user_id
-  orchestrator_app_id           = var.orchestrator_app_id
-  orchestrator_installation_id  = var.orchestrator_installation_id
-  queue_app_id                  = var.queue_app_id
-  queue_installation_id         = var.queue_installation_id
-  reader_apps                   = var.reader_apps
-  jobs_queue_arn                = local.runner_fleet_live ? one(module.runner_fleet[*].jobs_queue_arn) : null # quarantine: JOB_QUEUE_URL = "disabled", no SendMessage
-  jobs_queue_url                = local.runner_fleet_live ? one(module.runner_fleet[*].jobs_queue_url) : null
-  orchestrator_events_queue_arn = one(module.orchestrator[*].events_queue_arn)
-  orchestrator_events_queue_url = one(module.orchestrator[*].events_queue_url)
-  enable_merge_train            = var.enable_merge_train
-  merge_train_mode              = var.merge_train_mode
-  merge_train_app               = var.merge_train_app
-  merge_train_handoff           = var.merge_train_handoff
-  train_app_id                  = var.train_app_id
-  train_installation_id         = var.train_installation_id
-  train_events_queue_arn        = one(module.merge_train[*].events_queue_arn)
-  train_events_queue_url        = one(module.merge_train[*].events_queue_url)
-  site_deployer_function_name   = "${var.name_prefix}-site-deployer" # deterministic name of module.web_host's deployer
+  source                         = "../../modules/github-app-broker"
+  name_prefix                    = var.name_prefix
+  region                         = var.region
+  content_repo                   = var.content_repo
+  platform_repo                  = var.platform_repo
+  task_api_base                  = local.task_api
+  lambda_dist_dir                = var.lambda_dist_dir
+  enable_prelaunch_brokers       = var.enable_prelaunch_brokers
+  enable_deployer_broker         = var.enable_deployer_broker
+  enable_runner_fleet            = local.runner_fleet_live # broker-dispatcher, broker-collector
+  verify_merge_group_ci          = var.verify_merge_group_ci
+  enable_orchestrator            = var.enable_orchestrator
+  bot_app_id                     = var.bot_app_id
+  bot_installation_id            = var.bot_installation_id
+  bot_sender_ids                 = var.bot_sender_ids
+  orchestrator_bot_user_id       = var.orchestrator_bot_user_id
+  orchestrator_app_id            = var.orchestrator_app_id
+  orchestrator_installation_id   = var.orchestrator_installation_id
+  queue_app_id                   = var.queue_app_id
+  queue_installation_id          = var.queue_installation_id
+  reader_apps                    = var.reader_apps
+  jobs_queue_arn                 = local.runner_fleet_live ? one(module.runner_fleet[*].jobs_queue_arn) : null # quarantine: JOB_QUEUE_URL = "disabled", no SendMessage
+  jobs_queue_url                 = local.runner_fleet_live ? one(module.runner_fleet[*].jobs_queue_url) : null
+  orchestrator_events_queue_arn  = one(module.orchestrator[*].events_queue_arn)
+  orchestrator_events_queue_url  = one(module.orchestrator[*].events_queue_url)
+  enable_merge_train             = var.enable_merge_train
+  merge_train_mode               = var.merge_train_mode
+  merge_train_app                = var.merge_train_app
+  merge_train_handoff            = var.merge_train_handoff
+  train_app_id                   = var.train_app_id
+  train_installation_id          = var.train_installation_id
+  train_events_queue_arn         = one(module.merge_train[*].events_queue_arn)
+  train_events_queue_url         = one(module.merge_train[*].events_queue_url)
+  site_deployer_function_name    = "${var.name_prefix}-site-deployer" # deterministic name of module.web_host's deployer
+  release_deployer_function_name = var.enable_release_deployer ? "${var.name_prefix}-release-deployer" : "disabled"
+  release_workflow_path          = var.backend_attestation_workflow
 
   # Prebuilt base snapshots for hygiene (PR #265125). All off/null by default: the function's configuration is unchanged.
   hygiene_base_snapshot_mode             = var.hygiene_base_snapshot_mode
@@ -340,6 +342,7 @@ module "observability" {
   lambda_function_names = concat(
     module.github_app_broker.all_function_names,
     [module.web_host.deployer_function_name],
+    aws_lambda_function.release_deployer[*].function_name,
     flatten(module.runner_fleet[*].all_function_names),
     module.orchestrator[*].function_name,
     flatten(module.mirror_bridge[*].all_function_names),

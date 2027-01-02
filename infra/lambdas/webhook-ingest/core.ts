@@ -16,11 +16,13 @@ export interface IngestRequest {
 
 export type Route = "jobs" | "api" | "hygiene" | SideRoute;
 /** Extra consumers wired by main.ts (ADR 5024): enabled with `IngestDeps.sideRoutes`. */
-export type SideRoute = "merge-queue" | "site-deployer" | "orchestrator" | "train";
+export type SideRoute = "merge-queue" | "site-deployer" | "release-deployer" | "orchestrator" | "train";
 
 export interface SideRouteConfig {
   /** Path of the site workflow whose successful `workflow_run` on the default branch triggers `site-deployer`. */
   siteWorkflowPath: string;
+  /** Optional path of the backend release workflow whose successful `workflow_run` on `main` triggers `release-deployer`. */
+  releaseWorkflowPath?: string;
   /** Repository the site workflow runs in (PLATFORM_REPO). */
   platformRepo: string;
   /** The merge-train queue exists (TRAIN_QUEUE_URL is not `disabled`). Off: no `train` route at all (ADR 5098). */
@@ -455,6 +457,11 @@ export function sideRoutesFor(eventName: string, action: string | null, p: Json,
   if (eventName === "workflow_run" && action === "completed" && w && str(p.repository?.full_name) === cfg.platformRepo &&
       str(w.path) === cfg.siteWorkflowPath && str(w.head_branch) === SITE_BRANCH && SITE_TRIGGERS.includes(str(w.event) ?? "") && str(w.conclusion) === "success") {
     r.push("site-deployer");
+  }
+  if (cfg.releaseWorkflowPath && eventName === "workflow_run" && action === "completed" && w &&
+      str(p.repository?.full_name) === cfg.platformRepo && str(w.path) === cfg.releaseWorkflowPath &&
+      str(w.head_branch) === SITE_BRANCH && SITE_TRIGGERS.includes(str(w.event) ?? "") && str(w.conclusion) === "success") {
+    r.push("release-deployer");
   }
   // Optional merge-group CI verification: hygiene only consumes in_progress/completed runs of ci-merge-group (VERIFY_MERGE_GROUP_CI).
   if (

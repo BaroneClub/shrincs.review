@@ -111,18 +111,20 @@ locals {
   # plus the common env on aws_lambda_function.fn. A queue that does not exist yet is "disabled".
   fn_env = {
     "webhook-ingest" = {
-      WEBHOOK_SECRET_ARN          = aws_secretsmanager_secret.webhook.arn
-      AUDIT_BUCKET                = aws_s3_bucket.audit.bucket
-      JOB_QUEUE_URL               = var.jobs_queue_url == null ? "disabled" : var.jobs_queue_url
-      ORCHESTRATOR_QUEUE_URL      = var.orchestrator_events_queue_url == null ? "disabled" : var.orchestrator_events_queue_url
-      TRAIN_QUEUE_URL             = var.train_events_queue_url == null ? "disabled" : var.train_events_queue_url
-      HYGIENE_FUNCTION_NAME       = "${var.name_prefix}-hygiene"
-      MERGE_QUEUE_FUNCTION_NAME   = "${var.name_prefix}-merge-queue"
-      SITE_DEPLOYER_FUNCTION_NAME = var.site_deployer_function_name
-      VERIFY_MERGE_GROUP_CI       = tostring(var.verify_merge_group_ci)
-      MAX_BODY_BYTES              = tostring(var.webhook_max_body_bytes)
-      BOT_SENDER_LOGINS           = join(",", var.bot_sender_logins)
-      PR_BROKER_BOT_USER_IDS      = join(",", var.pr_broker_bot_user_ids)
+      WEBHOOK_SECRET_ARN             = aws_secretsmanager_secret.webhook.arn
+      AUDIT_BUCKET                   = aws_s3_bucket.audit.bucket
+      JOB_QUEUE_URL                  = var.jobs_queue_url == null ? "disabled" : var.jobs_queue_url
+      ORCHESTRATOR_QUEUE_URL         = var.orchestrator_events_queue_url == null ? "disabled" : var.orchestrator_events_queue_url
+      TRAIN_QUEUE_URL                = var.train_events_queue_url == null ? "disabled" : var.train_events_queue_url
+      HYGIENE_FUNCTION_NAME          = "${var.name_prefix}-hygiene"
+      MERGE_QUEUE_FUNCTION_NAME      = "${var.name_prefix}-merge-queue"
+      SITE_DEPLOYER_FUNCTION_NAME    = var.site_deployer_function_name
+      RELEASE_DEPLOYER_FUNCTION_NAME = var.release_deployer_function_name
+      RELEASE_WORKFLOW_PATH          = var.release_workflow_path
+      VERIFY_MERGE_GROUP_CI          = tostring(var.verify_merge_group_ci)
+      MAX_BODY_BYTES                 = tostring(var.webhook_max_body_bytes)
+      BOT_SENDER_LOGINS              = join(",", var.bot_sender_logins)
+      PR_BROKER_BOT_USER_IDS         = join(",", var.pr_broker_bot_user_ids)
     }
     hygiene = {
       BROKER_FUNCTION_NAME       = "${var.name_prefix}-broker-hygiene"
@@ -641,7 +643,7 @@ resource "aws_iam_role_policy" "webhook_ingest" {
         { Sid = "AuditWriteOnly", Effect = "Allow", Action = "s3:PutObject", Resource = "${aws_s3_bucket.audit.arn}/audit/*" },
         # Without ListBucket a missing marker is 403, not 404, and every delivery would fail (ADR 5026).
         { Sid = "DedupList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.audit.arn, Condition = { StringLike = { "s3:prefix" = ["dedup/*"] } } },
-        { Sid = "FanOut", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = [aws_lambda_function.fn["hygiene"].arn, aws_lambda_function.fn["merge-queue"].arn, "${local.lambda_arn}:${var.site_deployer_function_name}"] },
+        { Sid = "FanOut", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = concat([aws_lambda_function.fn["hygiene"].arn, aws_lambda_function.fn["merge-queue"].arn, "${local.lambda_arn}:${var.site_deployer_function_name}"], var.release_deployer_function_name == "disabled" ? [] : ["${local.lambda_arn}:${var.release_deployer_function_name}"]) },
         { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["webhook-ingest"].arn}:*" },
       ],
       length(local.queue_arns) == 0 ? [] : [{ Sid = "Queues", Effect = "Allow", Action = "sqs:SendMessage", Resource = local.queue_arns }],

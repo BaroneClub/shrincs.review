@@ -581,3 +581,51 @@ variable "mirror_key_map" {
     "shrincsnet/review-waystone-bips"       = "ext-waystone-bips"
   }
 }
+
+# ---------------------------------------------------------------- backend release deployer (.github/workflows/release.yml)
+
+variable "enable_release_deployer" {
+  description = "Provision the in-cloud Sigstore-verifying release-deployer Lambda for .github/workflows/release.yml."
+  type        = bool
+  default     = false
+}
+
+variable "backend_release_tag" {
+  description = "Rolling release tag updated by release.yml#backend-publish and verified by release-deployer."
+  type        = string
+  default     = "backend-current"
+}
+
+variable "backend_attestation_workflow" {
+  description = "Workflow path required on Sigstore artifact attestations for backend-release.tgz."
+  type        = string
+  default     = ".github/workflows/release.yml"
+}
+
+variable "release_deployer_schedule" {
+  description = "EventBridge fallback polling cadence for release-deployer (webhook-ingest also wakes it immediately)."
+  type        = string
+  default     = "rate(15 minutes)"
+}
+
+variable "min_backend_sha" {
+  description = "Optional floor commit for release-deployer MIN_BACKEND_SHA; empty leaves it unset."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.min_backend_sha == "" || can(regex("^[0-9a-f]{40}$", var.min_backend_sha))
+    error_message = "min_backend_sha must be empty or a 40-hex commit SHA."
+  }
+}
+
+variable "release_deployer_hosts_enabled" {
+  description = "Allow release-deployer to roll changed api-host and merge-train archives over SSM."
+  type        = bool
+  default     = true
+}
+
+variable "release_deployer_lambdas_enabled" {
+  description = "Allow release-deployer to roll changed platform Lambda function zips."
+  type        = bool
+  default     = true
+}

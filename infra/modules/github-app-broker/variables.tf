@@ -400,6 +400,18 @@ variable "site_deployer_function_name" {
   type        = string
 }
 
+variable "release_deployer_function_name" {
+  description = "The release-deployer Lambda that webhook-ingest invokes on completed release.yml runs ('disabled' turns the route off)."
+  type        = string
+  default     = "disabled"
+}
+
+variable "release_workflow_path" {
+  description = "Backend release workflow path watched by webhook-ingest."
+  type        = string
+  default     = ".github/workflows/release.yml"
+}
+
 variable "orchestrator_bot_user_id" {
   description = "GitHub user ID of the orchestrator App bot. Empty blocks orchestrator proposals."
   type        = string

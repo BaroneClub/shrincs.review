@@ -82,6 +82,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
     const totalReserved =
       5 + // envs/mail forwarder
       1 + // web-host site-deployer
+      1 + // envs/prod release-deployer
       (1 + 5 + 1) + // runner-fleet: dispatcher, result-collector, reaper
       1 + // orchestrator
       Number(variableDefault("envs/prod/variables.tf", "auto_reviewer_reserved_concurrency")) +
@@ -103,7 +104,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
     // enabling them all: with every module on, the pool is smaller than that peak.
     const HYGIENE_PEAK = 188;
     const optional =
-      (1 + 5 + 1) + 1 + // runner-fleet, orchestrator
+      (1 + 5 + 1) + 1 + 1 + // runner-fleet, orchestrator, release-deployer (enable_release_deployer = false default)
       ["dispatcher", "collector", "webhost", "orchestrator"].reduce((sum, name) => sum + reservedFor(name), 0) +
       ["broker", "broker", "webhook", "translator", "sync"].reduce((sum, k) => sum + Number(variableDefault(mbVars, `${k}_reserved_concurrency`)), 0);
     expect(ACCOUNT_LIMIT - (totalReserved - optional)).toBeGreaterThanOrEqual(HYGIENE_PEAK);

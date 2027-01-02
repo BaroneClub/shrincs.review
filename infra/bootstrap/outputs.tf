@@ -25,3 +25,7 @@ output "guardduty_detector_id" {
 output "access_analyzer_arn" {
   value = aws_accessanalyzer_analyzer.account.arn
 }
+
+output "github_oidc_provider_arn" {
+  value = var.enable_github_oidc_provider ? aws_iam_openid_connect_provider.github_actions[0].arn : ""
+}

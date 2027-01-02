@@ -454,3 +454,16 @@ resource "aws_kms_alias" "protocol_signing" {
   name          = "alias/shrincs-protocol-signing"
   target_key_id = aws_kms_key.protocol_signing[0].key_id
 }
+
+# ---------------------------------------------------------------- GitHub Actions OIDC identity provider
+# Account-wide OIDC federation root for `https://token.actions.githubusercontent.com`. Individual IAM roles in
+# private org stacks (patron-swarm, shrincs-triage-box) bind strictly to `aud == sts.amazonaws.com` and exact
+# `repo:shrincsnet/<repo>:environment:<env>` subjects; public `shrincs.review` workflows continue to hold zero
+# cloud credentials and deploy exclusively via offline Sigstore artifact attestations (ADRs 5050/5051).
+
+resource "aws_iam_openid_connect_provider" "github_actions" {
+  count           = var.enable_github_oidc_provider ? 1 : 0
+  url             = "https://token.actions.githubusercontent.com"
+  client_id_list  = ["sts.amazonaws.com"]
+  thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1", "1c58a3a8518e8759bf075b76b750d4f2df264fcd"]
+}

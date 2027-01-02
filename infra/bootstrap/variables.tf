@@ -66,3 +66,9 @@ variable "denied_protocol_signing_principal_arns" {
   type        = list(string)
   default     = []
 }
+
+variable "enable_github_oidc_provider" {
+  description = "Provision account-level token.actions.githubusercontent.com IAM OIDC provider for private org stacks (patron-swarm, shrincs-triage-box)."
+  type        = bool
+  default     = true
+}
