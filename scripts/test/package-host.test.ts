@@ -262,4 +262,48 @@ describe("host release", () => {
     expect(exported.stderr).toContain("shrincs-api ctl export failed (7)");
     expect(readFileSync(join(tmp, "called"), "utf8")).toBe("ctl export --dir /x\n");
   });
+
+  it("ensureLitestreamWriter stages a SHA-256 + ELF64 aarch64 verified release asset and refuses tampered bytes", async () => {
+    const { createServer } = await import("node:http");
+    const { ensureLitestreamWriter } = await import("../package/ensure-litestream-writer.ts");
+
+    const stageRoot = join(tmp, "ls-writer-stage");
+    mkdirSync(join(stageRoot, "infra/host"), { recursive: true });
+    writeFileSync(join(stageRoot, "infra/host/pins.json"), JSON.stringify(pins(), null, 2));
+
+    let payload: Buffer = writer;
+    const srv = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.end(payload);
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const addr = srv.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const url = `http://127.0.0.1:${port}/litestream-writer`;
+
+    try {
+      // 1. Refuse tampered SHA-256 bytes
+      payload = elf(183, "tampered writer");
+      await expect(ensureLitestreamWriter(stageRoot, { urls: [url] })).rejects.toThrow(/REFUSING: .* sha256 mismatch/);
+
+      // 2. Refuse wrong ELF architecture even when pin matches those bytes
+      const x64Writer = elf(62, "x86_64 writer");
+      const badArchRoot = join(tmp, "ls-writer-bad-arch");
+      mkdirSync(join(badArchRoot, "infra/host"), { recursive: true });
+      writeFileSync(
+        join(badArchRoot, "infra/host/pins.json"),
+        JSON.stringify({ ...pins(), litestream_writer: { version: "t", source_commit: "a".repeat(40), sha256: sha256Hex(x64Writer) } }),
+      );
+      payload = x64Writer;
+      await expect(ensureLitestreamWriter(badArchRoot, { urls: [url] })).rejects.toThrow(/REFUSING: .* ARM64 ELF/);
+
+      // 3. Accept exact SHA-256 + ELF64 aarch64 binary and write executable cache entry
+      payload = writer;
+      const staged = await ensureLitestreamWriter(stageRoot, { urls: [url] });
+      expect(readFileSync(staged)).toEqual(writer);
+      expect(spawnSync("test", ["-x", staged]).status).toBe(0);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
 });
