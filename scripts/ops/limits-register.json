@@ -44,34 +44,34 @@
     {
       "id": "lambda-tarball-compressed",
       "name": "Repository tarball read by the gate, sweeper and mirror-sync Lambdas, compressed",
-      "cap": 1073741824,
+      "cap": 2147483648,
       "unit": "bytes",
       "defined": [
-        { "file": "infra/lambdas/lib/tar.ts", "text": "maxCompressedBytes: 1024 * 1024 * 1024,", "value": "1024 * 1024 * 1024" }
+        { "file": "infra/lambdas/lib/tar.ts", "text": "maxCompressedBytes: 2 * 1024 * 1024 * 1024,", "value": "2 * 1024 * 1024 * 1024" }
       ],
       "measure": "tarball.compressed_bytes",
-      "stops": "The gate refuses every pull request and the merge train merges nothing, as on 2026-12-24 when the unpacked limit below was reached. The sweeper and mirror-sync stop too.",
-      "raise": "For the sweeper and mirror-sync, yes: they keep only part of what they read. For the gate it buys nothing on its own: the gate keeps the whole tree, and the kept-bytes limit below cannot be raised."
+      "stops": "The gate refuses every pull request and the merge train merges nothing. The sweeper and mirror-sync stop too.",
+      "raise": "Yes: one constant, with a Lambda release (matching content-sync's 2 GiB compressed cap)."
     },
     {
       "id": "lambda-tarball-kept-bytes",
-      "name": "Repository tarball, bytes of all files (the gate Lambda keeps at most this much)",
-      "cap": 4294967296,
+      "name": "Repository tarball, bytes of validation files streamed into the gate Lambda's compressed spool",
+      "cap": 17179869184,
       "unit": "bytes",
       "defined": [
-        { "file": "infra/lambdas/lib/tar.ts", "text": "maxTotalBytes: 4 * 1024 * 1024 * 1024,", "value": "4 * 1024 * 1024 * 1024" }
+        { "file": "infra/lambdas/hygiene/adapters.ts", "text": "maxTotalBytes: 16 * 1024 * 1024 * 1024,", "value": "16 * 1024 * 1024 * 1024" }
       ],
       "measure": "tarball.file_bytes",
-      "stops": "The gate refuses every pull request with \"archive larger than the decompressed limit\" and the merge train merges nothing, as on 2026-12-24.",
-      "raise": "No, for the gate: its memory and scratch disk are both 10,240 MB, the most Lambda offers, and the comment above the constant says 4 GiB is the most that disk allows. The gate has to stop unpacking the whole repository."
+      "stops": "The gate refuses full-reload pull requests with \"archive larger than the decompressed limit\" when no prebuilt base snapshot is restored.",
+      "raise": "Yes, up to ~24 GiB: hygiene streams validation texts into a zstd block-compressed unlinked spool (~4.5x ratio, ~3.5 GiB on its 10 GiB /tmp at 16 GiB raw) and never unpacks loose repository files."
     },
     {
       "id": "lambda-tarball-entries",
       "name": "Repository tarball, entries counted by the Lambdas",
-      "cap": 2000000,
+      "cap": 4000000,
       "unit": "count",
       "defined": [
-        { "file": "infra/lambdas/lib/tar.ts", "text": "maxEntries: 2_000_000,", "value": "2_000_000" }
+        { "file": "infra/lambdas/lib/tar.ts", "text": "maxEntries: 4_000_000,", "value": "4_000_000" }
       ],
       "measure": "tarball.headers",
       "stops": "The gate, the sweeper and mirror-sync fail with \"too many archive entries\"; the merge train merges nothing.",

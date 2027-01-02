@@ -49,6 +49,7 @@ jobs:
             /scripts/ops/limits-report.ts
             /scripts/ops/limits-register.json
             /infra/host/systemd/shrincs-api.service
+            /infra/lambdas/hygiene/adapters.ts
             /infra/lambdas/lib/tar.ts
             /infra/lambdas/site-deployer/untar.ts
             /infra/modules/github-app-broker/main.tf

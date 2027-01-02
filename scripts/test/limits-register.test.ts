@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import { HYGIENE_SPOOL_TAR_LIMITS } from "../../infra/lambdas/hygiene/adapters.ts";
 import { DEFAULT_TAR_LIMITS, extractTarGz, type TarLimits } from "../../infra/lambdas/lib/tar.ts";
 import { DEFAULT_LIMITS } from "../../infra/lambdas/site-deployer/untar.ts";
 import { formatCheckLines } from "../ops/check-site-archive-limits.ts";
@@ -80,7 +81,7 @@ describe("limits register", () => {
 
   it("holds the values the code enforces", () => {
     expect(cap("lambda-tarball-compressed")).toBe(DEFAULT_TAR_LIMITS.maxCompressedBytes);
-    expect(cap("lambda-tarball-kept-bytes")).toBe(DEFAULT_TAR_LIMITS.maxTotalBytes);
+    expect(cap("lambda-tarball-kept-bytes")).toBe(HYGIENE_SPOOL_TAR_LIMITS.maxTotalBytes);
     expect(cap("lambda-tarball-entries")).toBe(DEFAULT_TAR_LIMITS.maxEntries);
     expect(cap("site-archive-compressed")).toBe(DEFAULT_LIMITS.maxCompressedBytes);
     expect(cap("site-archive-unpacked")).toBe(DEFAULT_LIMITS.maxTotalBytes);

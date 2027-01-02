@@ -8,9 +8,12 @@ use parking_lot::{Condvar, Mutex};
 use std::{io::Write, sync::{Arc, OnceLock}, time::Duration};
 
 /// A body is refreshed once it is this old.
-const TTL: Ms = 180_000;
+pub const TTL: Ms = 180_000;
+/// Proactive background refresh cadence (2/3 of `TTL`) so `/api/v1/snapshot` and `/api/v1/snapshot/site` stay warm
+/// in memory between sporadic `site.yml` / `site-freshness.yml` fetches.
+pub const REFRESH_INTERVAL_MS: Ms = 120_000;
 /// A body older than this is not served while a build can still replace it. The site build accepts up to 5 minutes.
-const MAX_STALE: Ms = 225_000;
+pub const MAX_STALE: Ms = 270_000;
 const RETRY: Ms = 5_000;
 /// The edge/browser TTL never drops below this, also while a stale body is served during a rebuild.
 const MIN_CACHE_SECONDS: i64 = 30;
@@ -112,6 +115,37 @@ impl SnapshotService {
     /// Starts a build when there is none, for whoever asks next.
     pub fn begin(app: &Arc<App>) {
         Self::look(app, false);
+    }
+
+    /// Proactively refreshes `good` once it reaches `REFRESH_INTERVAL_MS` so incoming snapshot reads hit memory instead
+    /// of blocking on a cold ~20 s build after minutes of silence.
+    pub fn keep_warm(app: &Arc<App>) {
+        let Some(service) = app.snapshots.get() else { return };
+        let now = app.host.now();
+        let mut s = service.state.lock();
+        if s.stopping || s.building.is_some() || now < s.retry_at {
+            return;
+        }
+        if s.good.as_ref().is_none_or(|good| now - good.built_at >= REFRESH_INTERVAL_MS) {
+            service.refresh(app, &mut s, now);
+        }
+    }
+
+    /// Spawns a background task polling `keep_warm` every `REFRESH_INTERVAL_MS / 2` (60 s) until `stop` signals.
+    pub fn spawn_refresher(app: Arc<App>, stop: crate::http_client::Stop) -> tokio::task::JoinHandle<()> {
+        let tick = Duration::from_millis((REFRESH_INTERVAL_MS / 2) as u64);
+        tokio::spawn(async move {
+            let mut due = tokio::time::Instant::now() + tick;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.wait() => return,
+                    () = tokio::time::sleep_until(due) => {}
+                }
+                Self::keep_warm(&app);
+                due = tokio::time::Instant::now() + tick;
+            }
+        })
     }
     /// For tests: as before the first build.
     pub fn forget(&self) {
@@ -344,5 +378,88 @@ mod tests {
         for (h, want) in [("", false), ("br, gzip", true), ("GZIP;q=0", false), ("gzip;q=0.1", true), ("*", true), ("*;q=0, gzip", true), ("*, gzip;q=0.0", false), ("gzip; x=1; q=0", false), ("gzip;q=.", false), ("br", false)] {
             assert_eq!(accepts_gzip(h), want, "{h}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proactive_refresher_keeps_snapshot_warm_and_patience_extends_for_snapshot_routes() {
+        static NOW: AtomicI64 = AtomicI64::new(1_797_300_000_000);
+        struct Clock;
+        impl Host for Clock {
+            fn now(&self) -> i64 { NOW.load(SeqCst) }
+            fn random(&self) -> f64 { 0.0 }
+            fn random_bytes(&self, n: usize) -> Vec<u8> { vec![0; n] }
+        }
+        impl Outbound for Clock {
+            fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let governance = loader::load_governance(root).unwrap();
+        let repo = crate::checker::model::RepoContent { governance: governance.clone(), ..Default::default() };
+        let content = Content { policy: loader::load_policy(root).unwrap().into(), governance: governance.into(), repo: Some(repo.into()), repo_root: "".into() };
+        let app = Arc::new(App::new(Box::new(Clock), Box::new(Clock), Box::new(DiskLoader), Default::default(), Default::default(), Default::default(), content));
+        let file = std::env::temp_dir().join(format!("shrincs-warm-{}", std::process::id()));
+        let writer = open_db(Some(&file)).unwrap();
+        let own = open_reader(&file).unwrap();
+
+        let call_for = |path: &str| {
+            let raw = RawRequest { method: "GET".into(), path: path.into(), query: String::new(), headers: vec![], body: vec![] };
+            let Ok(call) = app.begin(app.route("GET", path), raw) else { panic!("a route") };
+            call
+        };
+        // Without SnapshotService (`READ_WORKERS=0`), snapshot routes keep standard `turns::PATIENCE`.
+        assert_eq!(crate::app::patience(&app, &call_for("/api/v1/snapshot/site")), crate::turns::PATIENCE);
+
+        let w = writer.clone();
+        let service = SnapshotService::new(Box::new(move || Db::hold_reader(&own)), Box::new(move || Db::hold(&w)), vec![]);
+        assert!(app.snapshots.set(service).is_ok());
+        assert_eq!(crate::app::patience(&app, &call_for("/api/v1/snapshot")), crate::app::SNAPSHOT_PATIENCE);
+        assert_eq!(crate::app::patience(&app, &call_for("/api/v1/snapshot/site")), crate::app::SNAPSHOT_PATIENCE);
+        assert_eq!(crate::app::patience(&app, &call_for("/api/v1/status")), crate::turns::PATIENCE);
+
+        let stop = crate::http_client::Stop::default();
+        let handle = SnapshotService::spawn_refresher(app.clone(), stop.clone());
+        tokio::task::yield_now().await;
+        let wait_build = || async {
+            for _ in 0..400 {
+                if !app.snapshots.get().unwrap().is_building() && app.snapshots.get().unwrap().state.lock().good.is_some() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("snapshot build did not complete");
+        };
+
+        // First tick at ~60 s finds `good == None` and builds it proactively without any HTTP request.
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+        wait_build().await;
+        let first_built = app.snapshots.get().unwrap().state.lock().good.as_ref().unwrap().built_at;
+        assert_eq!(first_built, NOW.load(SeqCst));
+
+        // At +60 s (< REFRESH_INTERVAL_MS = 120 s), `keep_warm` leaves `first_built` untouched.
+        NOW.fetch_add(60_000, SeqCst);
+        SnapshotService::keep_warm(&app);
+        assert!(!app.snapshots.get().unwrap().is_building());
+
+        // At +120 s (>= REFRESH_INTERVAL_MS, still < TTL = 180 s), the background tick refreshes `good` before TTL expires.
+        NOW.fetch_add(60_000, SeqCst);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+        for _ in 0..400 {
+            if app.snapshots.get().unwrap().state.lock().good.as_ref().is_some_and(|g| g.built_at > first_built) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let refreshed_built = app.snapshots.get().unwrap().state.lock().good.as_ref().unwrap().built_at;
+        assert_eq!(refreshed_built, first_built + REFRESH_INTERVAL_MS);
+
+        stop.stop();
+        handle.await.unwrap();
+        app.snapshots.get().unwrap().stop();
+        drop((app, writer));
+        for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", file.display())); }
     }
 }

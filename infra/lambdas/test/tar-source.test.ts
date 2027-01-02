@@ -1,9 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
+import { ArchiveCheckout, OverlayArchiveCheckout } from "../hygiene/archive-checkout.ts";
+import { HeadTrees, HYGIENE_SPOOL_TAR_LIMITS, makeGithubPort, type TrustedConfig } from "../hygiene/adapters.ts";
+import type { GitHubClient } from "../lib/github.ts";
 import { DEFAULT_TAR_LIMITS, extractTarGz } from "../lib/tar.ts";
 
 const dirs: string[] = [];
@@ -65,20 +68,20 @@ describe("extractTarGz stops reading its source after a failure", () => {
 describe("default limits (2026-12-24: main passed 2 GiB unpacked / ~312k tar entries / 422 MiB compressed)", () => {
   it("leave the content repository room to grow, and fit the disk of the Lambdas that unpack it", () => {
     const MiB = 1024 * 1024;
-    expect(DEFAULT_TAR_LIMITS.maxCompressedBytes).toBe(1024 * MiB);
+    expect(DEFAULT_TAR_LIMITS.maxCompressedBytes).toBe(2 * 1024 * MiB);
     expect(DEFAULT_TAR_LIMITS.maxTotalBytes).toBe(4 * 1024 * MiB);
-    expect(DEFAULT_TAR_LIMITS.maxEntries).toBe(2_000_000);
+    expect(DEFAULT_TAR_LIMITS.maxEntries).toBe(4_000_000);
     expect(DEFAULT_TAR_LIMITS.maxFileBytes).toBe(20 * MiB);
     // Room to grow over main on 2026-12-24 (e402017: 2,149,611,520 bytes unpacked, 442,798,264 compressed, ~312k entries).
     expect(DEFAULT_TAR_LIMITS.maxTotalBytes).toBeGreaterThanOrEqual(1.8 * 2_149_611_520);
-    expect(DEFAULT_TAR_LIMITS.maxCompressedBytes).toBeGreaterThanOrEqual(2 * 442_798_264);
-    expect(DEFAULT_TAR_LIMITS.maxEntries).toBeGreaterThanOrEqual(2.5 * 312_000);
+    expect(DEFAULT_TAR_LIMITS.maxCompressedBytes).toBeGreaterThanOrEqual(4 * 442_798_264);
+    expect(DEFAULT_TAR_LIMITS.maxEntries).toBeGreaterThanOrEqual(10 * 312_000);
 
     const tf = readFileSync(new URL("../../modules/github-app-broker/main.tf", import.meta.url), "utf8");
     const m = /lookup\(\{ hygiene = (\d+), sweeper = (\d+) \}, each\.key, 512\)/.exec(tf);
     expect(m, "ephemeral_storage sizes").not.toBeNull();
     const [hygieneMiB, sweeperMiB] = m!.slice(1).map(Number);
-    // hygiene can spill a full tree to /tmp; sweeper uses a selective path filter (skipping tasks/ and non-record dirs).
+    // hygiene streams full trees into a zstd block-compressed spool; sweeper uses a selective disk path filter.
     expect(hygieneMiB! * MiB).toBeGreaterThanOrEqual(2 * DEFAULT_TAR_LIMITS.maxTotalBytes);
     expect(sweeperMiB! * MiB).toBeGreaterThanOrEqual(DEFAULT_TAR_LIMITS.maxTotalBytes);
   });
@@ -183,5 +186,118 @@ describe("extractTarGz charges maxTotalBytes only to kept files", () => {
   it("honours an explicit maxStreamBytes", async () => {
     const archive = makeTgz(tarEntry("repo/tasks/a.bin", Buffer.alloc(100_000)));
     await expect(extractTarGz([archive], scratch(), { ...limits, maxStreamBytes: 50_000 }, () => false)).rejects.toThrow(/decompressed stream limit/);
+  });
+});
+
+describe("spool-backed ArchiveCheckout and conflict-PR head extraction", () => {
+  it("streams multi-megabyte tarballs into an unlinked zstd block spool with zero loose files and COW ref-counting", async () => {
+    expect(HYGIENE_SPOOL_TAR_LIMITS.maxTotalBytes).toBe(16 * 1024 * 1024 * 1024);
+    const root = scratch();
+    const spoolDir = scratch();
+    // 70 files x 48 KiB = 3.36 MiB (> 6 x 512 KiB blocks, exercising LRU eviction past 4 blocks) + 1 x 700 KiB file.
+    const entries: Buffer[] = [];
+    const expected = new Map<string, string>();
+    for (let i = 0; i < 70; i++) {
+      const rel = `tasks/TASK-${String(i + 1).padStart(6, "0")}.md`;
+      const body = `---\nid: TASK-${String(i + 1).padStart(6, "0")}\n---\n` + `line-${i}-content-padding\n`.repeat(2000);
+      expected.set(rel, body);
+      entries.push(tarEntry(`repo/${rel}`, body));
+    }
+    const largeRel = "findings/FND-000001/finding.md";
+    const largeBody = "---\nid: FND-000001\n---\n" + "large-finding-paragraph-text\n".repeat(26_000);
+    expected.set(largeRel, largeBody);
+    entries.push(tarEntry(`repo/${largeRel}`, largeBody));
+    entries.push(tarEntry("repo/findings/FND-000001/evidence/blob.bin", Buffer.alloc(32_000, 7)));
+
+    const archive = makeTgz(...entries);
+    const base = new ArchiveCheckout(root, 512 * 1024 * 1024, 4_000_000, spoolDir);
+    await extractTarGz([archive], root, HYGIENE_SPOOL_TAR_LIMITS, undefined, base.add.bind(base));
+    // Unlinked spool leaves zero visible entries in both `root` and `spoolDir`.
+    expect(readdirSync(root)).toEqual([]);
+    expect(readdirSync(spoolDir)).toEqual([]);
+    // Read an unsealed pending slice before seal(), then seal() and verify compression ratio.
+    expect(base.read(join(root, "tasks/TASK-000070.md"))).toBe(expected.get("tasks/TASK-000070.md"));
+    base.seal();
+    const rawTotal = [...expected.values()].reduce((acc, s) => acc + Buffer.byteLength(s), 0);
+    expect(base.spooledCompressedBytes).toBeGreaterThan(0);
+    expect(base.spooledCompressedBytes).toBeLessThan(rawTotal / 4);
+
+    // Random-access across all 7+ blocks to exercise readCache hits and evictions, plus non-needsBytes evidence.
+    for (const i of [1, 15, 30, 45, 60, 70, 2, 16, 31, 46, 61]) {
+      const rel = `tasks/TASK-${String(i).padStart(6, "0")}.md`;
+      expect(base.read(join(root, rel))).toBe(expected.get(rel));
+    }
+    expect(base.read(join(root, largeRel))).toBe(largeBody);
+    expect(base.readBytes(join(root, "findings/FND-000001/evidence/blob.bin")).length).toBe(0);
+
+    // forkWithDelta retains the shared spool even after `base.close()` releases the parent handle.
+    const addedPath = join(root, "tasks/TASK-999999.md");
+    const deletedPath = join(root, "tasks/TASK-000001.md");
+    const forked = base.forkWithDelta(new Map([[addedPath, Buffer.from("added-task", "utf8")]]), new Set([deletedPath]));
+    expect(forked).toBeDefined();
+    const overlay = new OverlayArchiveCheckout(
+      forked!,
+      new Map([[join(root, "tasks/TASK-888888.md"), Buffer.from("overlay-task", "utf8")]]),
+      new Set([join(root, "tasks/TASK-000002.md")]),
+    );
+    base.close();
+
+    expect(forked!.exists(deletedPath)).toBe(false);
+    expect(forked!.read(addedPath)).toBe("added-task");
+    expect(forked!.read(join(root, "tasks/TASK-000050.md"))).toBe(expected.get("tasks/TASK-000050.md"));
+    expect(forked!.read(join(root, largeRel))).toBe(largeBody);
+    expect(overlay.exists(join(root, "tasks/TASK-000002.md"))).toBe(false);
+    expect(overlay.read(join(root, "tasks/TASK-888888.md"))).toBe("overlay-task");
+    expect(overlay.read(join(root, "tasks/TASK-000035.md"))).toBe(expected.get("tasks/TASK-000035.md"));
+    forked!.close();
+  });
+
+  it("extracts only changed head files on mergeable=false conflict PRs without unpacking the whole repository", async () => {
+    const sha = "c".repeat(40);
+    const archive = makeTgz(
+      tarEntry("repo/tasks/TASK-000001.md", "changed-on-conflict-pr"),
+      tarEntry("repo/graveyard/GRV-000001.md", "unrelated-huge-corpus-file"),
+    );
+    let downloads = 0;
+    const gh = {
+      repo: "shrincsnet/shrincs.review",
+      getPr: async () => ({
+        number: 77,
+        state: "open",
+        draft: false,
+        mergeable: false,
+        title: "TASK-000001: test",
+        body: "",
+        changed_files: 1,
+        user: { id: 1, login: "alice" },
+        head: { sha, ref: "t/TASK-000001", repo: { full_name: "shrincsnet/shrincs.review" } },
+        base: { sha: "b".repeat(40), ref: "main" },
+      }),
+      listPrFiles: async () => [{ filename: "tasks/TASK-000001.md", status: "added" }],
+      downloadArchive: async () => {
+        downloads++;
+        return { body: new Response(new Uint8Array(archive)).body };
+      },
+    } as unknown as GitHubClient;
+
+    const headScratch = scratch();
+    const trees = new HeadTrees(gh, headScratch);
+    try {
+      const trusted = { sha: "b".repeat(40), policy: {} as never, governance: { maintainers: [] } as never } as TrustedConfig;
+      const port = makeGithubPort(gh, trees, trusted, { kind: "pull_request.opened", delivery: "d1", repo: "shrincsnet/shrincs.review", pr: 77 } as never);
+      const files = await port.listFiles(77);
+      expect(files).toEqual([{ path: "tasks/TASK-000001.md", status: "added", bytes: "changed-on-conflict-pr".length, binary: false }]);
+      expect(await port.readFile(sha, "tasks/TASK-000001.md")).toBe("changed-on-conflict-pr");
+      // Subsequent head-tree validation reuses the spooled checkout from that single tarball download.
+      await trees.loadValidationRepo(sha, []);
+      expect(downloads).toBe(1);
+      // Only the single changed file was written under headScratch, never graveyard/GRV-000001.md.
+      const subdirs = readdirSync(headScratch);
+      expect(subdirs).toHaveLength(1);
+      expect(existsSync(join(headScratch, subdirs[0]!, "tasks/TASK-000001.md"))).toBe(true);
+      expect(existsSync(join(headScratch, subdirs[0]!, "graveyard/GRV-000001.md"))).toBe(false);
+    } finally {
+      trees.cleanup();
+    }
   });
 });

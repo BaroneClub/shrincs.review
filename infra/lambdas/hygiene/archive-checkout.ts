@@ -1,8 +1,215 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, normalize, sep } from "node:path";
+import * as zlib from "node:zlib";
 import type { RecordCheckout } from "../../../checker/src/loader.ts";
 
 const EMPTY = Buffer.alloc(0);
+const SPOOL_BLOCK_BYTES = 512 * 1024;
+const SPOOL_READ_CACHE_BLOCKS = 4;
+const SPOOL_MAX_CACHED_BLOCK_BYTES = 1024 * 1024;
+const SPOOL_MODE_THRESHOLD_BYTES = 64 * 1024 * 1024;
+const SPOOL_IO_BYTES = 1 << 30;
+export const DEFAULT_ARCHIVE_ENTRY_LIMIT = 4_000_000;
+
+const hasZstd = typeof zlib.zstdCompressSync === "function" && typeof zlib.zstdDecompressSync === "function";
+const ZSTD_LEVEL_1: zlib.ZstdOptions | undefined = hasZstd
+  ? { params: { [zlib.constants.ZSTD_c_compressionLevel]: 1 } }
+  : undefined;
+
+function compressSpoolBlock(raw: Buffer): Buffer {
+  const out: Uint8Array = hasZstd ? zlib.zstdCompressSync(raw, ZSTD_LEVEL_1) : zlib.deflateRawSync(raw, { level: 1 });
+  return Buffer.isBuffer(out) ? out : Buffer.from(out.buffer, out.byteOffset, out.byteLength);
+}
+
+function decompressSpoolBlock(compressed: Buffer): Buffer {
+  const out: Uint8Array = hasZstd ? zlib.zstdDecompressSync(compressed) : zlib.inflateRawSync(compressed);
+  return Buffer.isBuffer(out) ? out : Buffer.from(out.buffer, out.byteOffset, out.byteLength);
+}
+
+const unreachableArchiveSpools = new FinalizationRegistry<number>((fd) => {
+  try {
+    closeSync(fd);
+  } catch {
+    // Already closed.
+  }
+});
+
+/**
+ * Block-compressed, unlinked single-file byte store for `ArchiveCheckout`.
+ * Packs streamed file texts into 512 KiB blocks compressed with zstd level 1 (or raw deflate level 1 fallback) inside
+ * an unlinked `/tmp` file descriptor, keeping multi-gigabyte validation trees out of V8 heap and eliminating 400k+
+ * loose-file spills onto `/tmp`.
+ */
+export class ArchiveByteSpool {
+  private readonly fd: number;
+  private diskBytes = 0;
+  private rawTotalBytes = 0;
+  private readonly blockOffsets: number[] = [];
+  private readonly blockLengths: number[] = [];
+  private readonly blockRawLengths: number[] = [];
+  private pendingBuf: Buffer | null = null;
+  private pendingLen = 0;
+  private readCache: { block: number; raw: Buffer }[] = [];
+  private refs = 1;
+  private closed = false;
+
+  constructor(dir = tmpdir()) {
+    const tmp = mkdtempSync(join(dir, ".archive-spool-"));
+    try {
+      this.fd = openSync(join(tmp, "spool"), "wx+", 0o600);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+    unreachableArchiveSpools.register(this, this.fd, this);
+  }
+
+  get compressedBytes(): number {
+    return this.diskBytes;
+  }
+
+  get rawBytes(): number {
+    return this.rawTotalBytes;
+  }
+
+  retain(): void {
+    if (this.closed) throw new Error("archive byte spool: closed");
+    this.refs++;
+  }
+
+  release(): void {
+    if (this.closed) return;
+    this.refs = Math.max(0, this.refs - 1);
+    if (this.refs === 0) this.forceClose();
+  }
+
+  private forceClose(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.pendingBuf = null;
+    this.pendingLen = 0;
+    this.readCache = [];
+    unreachableArchiveSpools.unregister(this);
+    closeSync(this.fd);
+  }
+
+  private writeCompressedBlock(raw: Buffer): number {
+    const compressed = compressSpoolBlock(raw);
+    const start = this.diskBytes;
+    for (let done = 0; done < compressed.length; ) {
+      done += writeSync(
+        this.fd,
+        compressed,
+        done,
+        Math.min(SPOOL_IO_BYTES, compressed.length - done),
+        start + done,
+      );
+    }
+    const index = this.blockOffsets.length;
+    this.blockOffsets.push(start);
+    this.blockLengths.push(compressed.length);
+    this.blockRawLengths.push(raw.length);
+    this.diskBytes += compressed.length;
+    return index;
+  }
+
+  flush(): void {
+    if (this.pendingLen > 0 && this.pendingBuf) {
+      this.writeCompressedBlock(this.pendingBuf.subarray(0, this.pendingLen));
+    }
+    this.pendingBuf = null;
+    this.pendingLen = 0;
+  }
+
+  append(data: Buffer): SpoolSlice {
+    if (this.closed) throw new Error("archive byte spool: closed");
+    const length = data.length;
+    this.rawTotalBytes += length;
+    if (this.pendingLen > 0 && this.pendingLen + length > SPOOL_BLOCK_BYTES) {
+      this.flush();
+    }
+    if (length >= SPOOL_BLOCK_BYTES) {
+      const block = this.writeCompressedBlock(data);
+      return { spool: this, block, offset: 0, length };
+    }
+    if (!this.pendingBuf) {
+      this.pendingBuf = Buffer.allocUnsafe(SPOOL_BLOCK_BYTES);
+    }
+    const offset = this.pendingLen;
+    const block = this.blockOffsets.length;
+    data.copy(this.pendingBuf, offset);
+    this.pendingLen += length;
+    if (this.pendingLen === SPOOL_BLOCK_BYTES) {
+      this.flush();
+    }
+    return { spool: this, block, offset, length };
+  }
+
+  readSlice(block: number, offset: number, length: number): Buffer {
+    if (length === 0) return EMPTY;
+    if (this.closed) throw new Error("archive byte spool: closed");
+    if (block === this.blockOffsets.length) {
+      if (!this.pendingBuf || offset + length > this.pendingLen) {
+        throw new Error(`archive byte spool: invalid pending slice (${offset}+${length})`);
+      }
+      return Buffer.from(this.pendingBuf.subarray(offset, offset + length));
+    }
+    for (let i = 0; i < this.readCache.length; i++) {
+      const hit = this.readCache[i]!;
+      if (hit.block === block) {
+        if (i > 0) {
+          this.readCache.splice(i, 1);
+          this.readCache.unshift(hit);
+        }
+        return hit.raw.subarray(offset, offset + length);
+      }
+    }
+    const diskPos = this.blockOffsets[block];
+    const compLen = this.blockLengths[block];
+    const expectedRawLen = this.blockRawLengths[block];
+    if (diskPos === undefined || compLen === undefined || expectedRawLen === undefined) {
+      throw new Error(`archive byte spool: unknown block ${block}`);
+    }
+    const compBuf = Buffer.allocUnsafe(compLen);
+    for (let done = 0; done < compLen; ) {
+      const n = readSync(this.fd, compBuf, done, Math.min(SPOOL_IO_BYTES, compLen - done), diskPos + done);
+      if (n === 0) throw new Error(`archive byte spool ended at ${diskPos + done}, expected ${diskPos + compLen}`);
+      done += n;
+    }
+    const raw = decompressSpoolBlock(compBuf);
+    if (raw.length !== expectedRawLen) {
+      throw new Error(`archive byte spool: block ${block} decoded ${raw.length} bytes, expected ${expectedRawLen}`);
+    }
+    if (raw.length <= SPOOL_MAX_CACHED_BLOCK_BYTES) {
+      this.readCache.unshift({ block, raw });
+      if (this.readCache.length > SPOOL_READ_CACHE_BLOCKS) this.readCache.pop();
+    }
+    return raw.subarray(offset, offset + length);
+  }
+}
+
+interface SpoolSlice {
+  readonly spool: ArchiveByteSpool;
+  readonly block: number;
+  readonly offset: number;
+  readonly length: number;
+  cached?: WeakRef<Buffer>;
+}
+
+type StoredFile = Buffer | SpoolSlice;
+
+function isSpoolSlice(v: StoredFile): v is SpoolSlice {
+  return !Buffer.isBuffer(v);
+}
+
+function readStoredBytes(v: StoredFile): Buffer {
+  if (!isSpoolSlice(v)) return v;
+  const hit = v.cached?.deref();
+  if (hit) return hit;
+  const buf = v.spool.readSlice(v.block, v.offset, v.length);
+  v.cached = new WeakRef(buf);
+  return buf;
+}
 
 /** Paths `loadRepo` actually reads; evidence and platform files only need their paths for `walk`/`exists` (witness.json is read too). */
 export function needsBytes(path: string): boolean {
@@ -11,27 +218,57 @@ export function needsBytes(path: string): boolean {
   return norm.endsWith(".md") || norm.endsWith(".yaml") || norm.endsWith("/baseline/CURRENT");
 }
 
-/** One complete validation archive. Spill to the ordinary disk loader before large trees crowd out the checker. */
+/** One complete validation archive. Streams file texts into an unlinked block-compressed spool when `byteLimit >= 64 MiB` (or `spoolDir` is set); small test budgets still exercise disk spill. */
 export class ArchiveCheckout implements RecordCheckout {
-  private files = new Map<string, Buffer>();
+  private files = new Map<string, StoredFile>();
   private dirs = new Map<string, Set<string>>();
+  /** In-memory V8 heap bytes held directly as `Buffer`s (excludes spooled bytes). */
   private bytes = 0;
   private spilled = false;
   private sealed = false;
+  private closed = false;
+  private ownSpool: ArchiveByteSpool | undefined;
+  private readonly retainedSpools = new Set<ArchiveByteSpool>();
+  private readonly resolvedSpoolDir: string | undefined;
 
   constructor(
     public readonly root: string,
     private readonly byteLimit = 512 * 1024 * 1024,
-    private readonly entryLimit = 1_000_000,
-  ) {}
+    private readonly entryLimit = DEFAULT_ARCHIVE_ENTRY_LIMIT,
+    spoolDir?: string | null,
+  ) {
+    if (spoolDir === null) {
+      this.resolvedSpoolDir = undefined;
+    } else if (typeof spoolDir === "string") {
+      this.resolvedSpoolDir = spoolDir;
+    } else if (this.byteLimit >= SPOOL_MODE_THRESHOLD_BYTES) {
+      this.resolvedSpoolDir = tmpdir();
+    }
+  }
 
   get source(): RecordCheckout | undefined {
     return this.spilled ? undefined : this;
   }
 
-  /** Freeze this snapshot so its directory sets and buffers can be shared by `forkWithDelta`. */
+  /** Compressed bytes currently written to this checkout's own spool file (0 when empty or unspooled). */
+  get spooledCompressedBytes(): number {
+    return this.ownSpool?.compressedBytes ?? 0;
+  }
+
+  /** Freeze this snapshot, flushing any open spool block so buffers/spools can be shared by `forkWithDelta`. */
   seal(): void {
+    this.ownSpool?.flush();
     this.sealed = true;
+  }
+
+  /** Release retained spool file descriptors once this checkout is no longer used. Safe to call repeatedly. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.ownSpool?.flush();
+    this.ownSpool = undefined;
+    for (const s of this.retainedSpools) s.release();
+    this.retainedSpools.clear();
   }
 
   /** Empty again, as if new: for a load that failed part way and starts over from another source. */
@@ -40,8 +277,20 @@ export class ArchiveCheckout implements RecordCheckout {
     this.files.clear();
     this.dirs.clear();
     this.bytes = 0;
+    this.ownSpool = undefined;
+    for (const s of this.retainedSpools) s.release();
+    this.retainedSpools.clear();
     if (this.spilled) rmSync(this.root, { recursive: true, force: true });
     this.spilled = false;
+  }
+
+  private ensureOwnSpool(): ArchiveByteSpool | undefined {
+    if (!this.resolvedSpoolDir) return undefined;
+    if (!this.ownSpool) {
+      this.ownSpool = new ArchiveByteSpool(this.resolvedSpoolDir);
+      this.retainedSpools.add(this.ownSpool);
+    }
+    return this.ownSpool;
   }
 
   private writeDisk(path: string, data: Buffer) {
@@ -53,16 +302,22 @@ export class ArchiveCheckout implements RecordCheckout {
   add(path: string, data: Buffer): void {
     if (this.sealed) throw new Error("archive checkout: sealed");
     const keep = needsBytes(path);
-    const stored = keep ? data : EMPTY;
-    this.bytes += stored.length;
+    const raw = keep && data.length > 0 ? data : EMPTY;
+    const spool = raw.length > 0 && !this.spilled ? this.ensureOwnSpool() : undefined;
+    const heapCost = spool ? 0 : raw.length;
+    this.bytes += heapCost;
     if (!this.spilled && (this.bytes > this.byteLimit || this.files.size + this.dirs.size >= this.entryLimit || path.length > 512)) {
-      for (const [p, bytes] of this.files) this.writeDisk(p, bytes);
+      for (const [p, stored] of this.files) this.writeDisk(p, readStoredBytes(stored));
       this.files.clear();
       this.dirs.clear();
+      this.ownSpool = undefined;
+      for (const s of this.retainedSpools) s.release();
+      this.retainedSpools.clear();
       this.spilled = true;
     }
-    if (this.spilled) return this.writeDisk(path, stored);
+    if (this.spilled) return this.writeDisk(path, raw);
     if (this.dirs.has(path)) throw new Error("archive checkout: file replaces directory");
+    const stored: StoredFile = spool ? spool.append(raw) : raw;
     this.files.set(path, stored);
     for (let child = path; child !== this.root; ) {
       const parent = dirname(child);
@@ -79,16 +334,16 @@ export class ArchiveCheckout implements RecordCheckout {
 
   /**
    * Seal this checkout and return a new sealed snapshot with `addedOrModified` files and `deleted` paths applied.
-   * Unchanged buffers and untouched directory sets are shared with this checkout; a mutated directory set is cloned
-   * once (copy-on-write). Keys are normalized absolute paths under `this.root`. Returns undefined (never spills) when
-   * this checkout already spilled, a path is invalid, a file/directory replacement conflicts, or a limit would be
-   * exceeded, so the caller can fall back to a full tarball load.
+   * Unchanged buffers/spool slices and untouched directory sets are shared with this checkout; a mutated directory set
+   * is cloned once (copy-on-write). Keys are normalized absolute paths under `this.root`. Returns undefined (never
+   * spills) when this checkout already spilled, a path is invalid, a file/directory replacement conflicts, or a limit
+   * would be exceeded, so the caller can fall back to a full tarball load.
    */
   forkWithDelta(
     addedOrModified: ReadonlyMap<string, Buffer>,
     deleted: ReadonlySet<string>,
   ): ArchiveCheckout | undefined {
-    if (this.spilled) return undefined;
+    if (this.spilled || this.closed) return undefined;
     this.seal();
     const validPath = (raw: string): raw is string =>
       typeof raw === "string"
@@ -101,7 +356,12 @@ export class ArchiveCheckout implements RecordCheckout {
     for (const raw of deleted) if (!validPath(raw)) return undefined;
     for (const raw of addedOrModified.keys()) if (!validPath(raw)) return undefined;
 
-    const candidate = new ArchiveCheckout(this.root, this.byteLimit, this.entryLimit);
+    const candidate = new ArchiveCheckout(
+      this.root,
+      this.byteLimit,
+      this.entryLimit,
+      this.resolvedSpoolDir ?? null,
+    );
     candidate.files = new Map(this.files);
     candidate.dirs = new Map(this.dirs);
     candidate.bytes = this.bytes;
@@ -125,7 +385,7 @@ export class ArchiveCheckout implements RecordCheckout {
       if (candidate.dirs.has(delPath)) return undefined;
       const old = candidate.files.get(delPath);
       if (!old) continue;
-      candidate.bytes -= old.length;
+      if (Buffer.isBuffer(old)) candidate.bytes -= old.length;
       candidate.files.delete(delPath);
       for (let child = delPath; child !== this.root; ) {
         const parent = dirname(child);
@@ -147,11 +407,11 @@ export class ArchiveCheckout implements RecordCheckout {
         if (parent === ancestor) return undefined;
         ancestor = parent;
       }
-      const stored = needsBytes(addPath) ? rawBytes : EMPTY;
+      const raw = needsBytes(addPath) && rawBytes.length > 0 ? rawBytes : EMPTY;
       const previous = candidate.files.get(addPath);
-      if (previous) candidate.bytes -= previous.length;
-      candidate.bytes += stored.length;
-      candidate.files.set(addPath, stored);
+      if (previous && Buffer.isBuffer(previous)) candidate.bytes -= previous.length;
+      candidate.bytes += raw.length;
+      candidate.files.set(addPath, raw);
       for (let child = addPath; child !== this.root; ) {
         const parent = dirname(child);
         if (parent === child) return undefined;
@@ -160,7 +420,25 @@ export class ArchiveCheckout implements RecordCheckout {
       }
     }
 
-    if (candidate.bytes > this.byteLimit || candidate.files.size + candidate.dirs.size > this.entryLimit) return undefined;
+    // If repeated COW advances accumulated > 32 MiB of inline delta buffers in spooled mode, pack them into a delta spool.
+    if (candidate.resolvedSpoolDir && candidate.bytes > 32 * 1024 * 1024) {
+      const deltaSpool = candidate.ensureOwnSpool()!;
+      for (const [p, v] of candidate.files) {
+        if (Buffer.isBuffer(v) && v.length > 0) {
+          candidate.files.set(p, deltaSpool.append(v));
+        }
+      }
+      candidate.bytes = 0;
+    }
+
+    if (candidate.bytes > this.byteLimit || candidate.files.size + candidate.dirs.size > this.entryLimit) {
+      candidate.close();
+      return undefined;
+    }
+    for (const s of this.retainedSpools) {
+      s.retain();
+      candidate.retainedSpools.add(s);
+    }
     candidate.seal();
     return candidate;
   }
@@ -177,14 +455,14 @@ export class ArchiveCheckout implements RecordCheckout {
   read(path: string): string {
     const data = this.files.get(path);
     if (!data) throw new Error(`archive checkout: expected file at ${path}`);
-    return data.toString("utf8");
+    return readStoredBytes(data).toString("utf8");
   }
 
   /** Shared read-only view of the stored bytes (zero-copy across COW forks; callers must not mutate). */
   readBytes(path: string): Buffer {
     const data = this.files.get(path);
     if (!data) throw new Error(`archive checkout: expected file at ${path}`);
-    return data;
+    return readStoredBytes(data);
   }
 
   list(dir: string): string[] {

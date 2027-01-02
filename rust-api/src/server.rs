@@ -586,7 +586,7 @@ impl Server {
             };
         }
         // Single request-level pre-execution wait budget shared across door check, idempotency wait, and all write/prepare rounds (#59497).
-        let until = tokio::time::Instant::now() + turns::PATIENCE;
+        let until = tokio::time::Instant::now() + app::patience(&self.app, &call);
         if let Err(e) = app::check_signed(&self.app, &call) {
             return sent(refusal(&call.c, e));
         }
@@ -1021,13 +1021,19 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     if let Some(source) = ssr_assets {
         crate::node_ssr::spawn_ssr_assets_poller(server.app.clone(), source, ssr_assets_proxy, log.clone(), stop.clone());
     }
+    let snapshot_stop = stop.clone();
     let workers = start_api_workers(jobs, listener.clone(), (hooks, kicks), stop);
     log(&format!("task api listening on {}:{}", s.hostname, listener.addr.port()));
     (parts.listening)(listener.addr, &server);
-    // The first build takes longest: nobody should wait for it.
+    // The first build takes longest: nobody should wait for it. Keep it warm in the background thereafter.
     SnapshotService::begin(&server.app);
+    let snapshot_refresher = server.app.snapshots.get().map(|_| SnapshotService::spawn_refresher(server.app.clone(), snapshot_stop));
     let name = signal_seen.wait_for(Option::is_some).await.ok().and_then(|s| *s).unwrap_or("closed");
     watching.abort();
+    if let Some(refresher) = snapshot_refresher {
+        refresher.abort();
+        let _ = refresher.await;
+    }
     bye(name);
     let clean = workers.shutdown().await;
     if clean {

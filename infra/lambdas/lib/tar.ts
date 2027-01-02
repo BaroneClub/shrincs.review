@@ -36,9 +36,9 @@ export const STREAM_BYTES_FACTOR = 4;
 // ran, and the merge train merged nothing while 8,000 PRs waited. 4 GiB is the most the hygiene disk allows (it can
 // spill two full trees to its 10 GiB /tmp); past that, Lambdas must stop unpacking the whole repository.
 export const DEFAULT_TAR_LIMITS: TarLimits = {
-  maxCompressedBytes: 1024 * 1024 * 1024,
+  maxCompressedBytes: 2 * 1024 * 1024 * 1024,
   maxTotalBytes: 4 * 1024 * 1024 * 1024,
-  maxEntries: 2_000_000,
+  maxEntries: 4_000_000,
   maxFileBytes: 20 * 1024 * 1024,
 };
 

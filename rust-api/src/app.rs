@@ -401,9 +401,21 @@ pub fn lane(app: &App, call: &Call) -> Lane {
 }
 const SNAPSHOT_PATH: &str = "/api/v1/snapshot";
 const SNAPSHOT_SITE_PATH: &str = "/api/v1/snapshot/site";
+/// Cold snapshot wait budget: safely inside CloudFront's 60 s VPC-origin read timeout while giving a ~22 s first build
+/// time to finish instead of cutting off at the 20 s write-queue `PATIENCE`.
+pub const SNAPSHOT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(45);
 
 fn is_snapshot_path(path: &str) -> bool {
     matches!(path, SNAPSHOT_PATH | SNAPSHOT_SITE_PATH)
+}
+
+/// Request wait budget (`until`): background-built snapshot reads get `SNAPSHOT_PATIENCE`, all others `turns::PATIENCE`.
+pub fn patience(app: &App, call: &Call) -> std::time::Duration {
+    if is_snapshot_path(call.route.path) && app.snapshots.get().is_some() {
+        SNAPSHOT_PATIENCE
+    } else {
+        crate::turns::PATIENCE
+    }
 }
 
 // ---- who is calling -----------------------------------------------------------------------------------------------

@@ -6,7 +6,7 @@
 // - Labels are differential and never touch `triage:` or `gate:` (01 §7.4); no PR comments are ever posted.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, normalize, sep } from "node:path";
+import { dirname, join, normalize, resolve, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -37,10 +37,10 @@ import { BudgetExhaustedError, GitHubClient, GitHubError, RateLimitedError, effe
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { HttpAttemptTimeout, retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
-import { extractTarGz, safeRelative, type TarLimits, type TarPathFilter, type TarResult } from "../lib/tar.ts";
+import { DEFAULT_TAR_LIMITS, extractTarGz, safeRelative, type TarLimits, type TarPathFilter, type TarResult } from "../lib/tar.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
-import { ArchiveCheckout, OverlayArchiveCheckout } from "./archive-checkout.ts";
+import { ArchiveCheckout, DEFAULT_ARCHIVE_ENTRY_LIMIT, OverlayArchiveCheckout } from "./archive-checkout.ts";
 import { advanceBaseCheckoutEffect, type AdvanceBaseResult } from "./base-archive-advance.ts";
 import { snapshotFailureReason, WRITER_LIMITS, type BaseSnapshotKeyParts, type BaseSnapshots } from "./base-snapshots.ts";
 import { queuedHead } from "./queue-head.ts";
@@ -303,12 +303,21 @@ export function downloadArchiveWithRetryEffect(
 }
 
 /**
- * In-memory byte cap for `ArchiveCheckout` during merged-tree validation.
- * `hygiene` runs with 10 GiB RAM (and `TreeValidation` keeps bodies off-heap in `LeanRecordCache`),
- * while `.md`/`.yaml` content on `main` passed 1.15 GiB on 2026-12-19. Keeping the cap at 3 GiB avoids
- * synchronous ~180k-file spills to `/tmp` (which take ~40s and risk `/tmp` ENOSPC on timed-out containers).
+ * In-memory delta byte cap for `ArchiveCheckout` during merged-tree validation.
+ * Full tarball file texts stream into `ArchiveCheckout`'s block-compressed unlinked `/tmp` spool (`ArchiveByteSpool`),
+ * keeping V8 heap free of raw file buffers and eliminating ~400k-file loose `/tmp` spills.
  */
 export const VALIDATION_ARCHIVE_BYTE_LIMIT = 3 * 1024 * 1024 * 1024;
+
+/**
+ * Tarball limits for spool-backed (`ArchiveCheckout`) and changed-path (`paths`) extractions in `hygiene`.
+ * Because `ArchiveCheckout` compresses kept record texts ~4.5x into a single unlinked spool file (zero loose `/tmp`
+ * files or 4 KiB block slack), 16 GiB of kept source text uses ~3.5 GiB of `hygiene`'s 10 GiB `/tmp` disk.
+ */
+export const HYGIENE_SPOOL_TAR_LIMITS: TarLimits = {
+  ...DEFAULT_TAR_LIMITS,
+  maxTotalBytes: 16 * 1024 * 1024 * 1024,
+};
 
 /**
  * Remove leaked `/tmp/validation-*`, `/tmp/tree-*`, and `/tmp/base-*` directories left behind if a previous Lambda
@@ -529,6 +538,7 @@ export function graphqlMergeFiles(
 export class HeadTrees {
   private readonly roots = new Map<string, Promise<string>>();
   private readonly heads = new Map<string, { paths: ReadonlySet<string>; root: Promise<string> }>();
+  private readonly conflictCheckouts = new Map<string, Promise<ArchiveCheckout>>();
   /** Per validation SHA: one in-flight load shared by concurrent callers, cleared on settle. */
   private readonly validationLoads = new Map<string, Promise<{ repo: ReturnType<typeof loadRepo>; issues: Issue[] }>>();
   /** Per head SHA: paths the tarball held as symlinks, hard links or other non-regular entries (never extracted). */
@@ -616,8 +626,9 @@ export class HeadTrees {
         }
         // Includes streamed transfer and decompression even when we only write changed files.
         const filter: TarPathFilter | undefined = paths ?? (checkout ? shouldKeepValidationPath : undefined);
+        const effectiveLimits = this.limits ?? (checkout || paths ? HYGIENE_SPOOL_TAR_LIMITS : DEFAULT_TAR_LIMITS);
         const unpackFrom = (body: Download["body"] | AsyncIterable<Uint8Array>) =>
-          port(() => extractTarGz(body, targetDir, this.limits, filter, checkout?.add.bind(checkout)));
+          port(() => extractTarGz(body, targetDir, effectiveLimits, filter, checkout?.add.bind(checkout)));
         // A base checkout reads the copy another instance uploaded, and uploads its own when there is none.
         const store = shared && checkout && !paths && /^[a-f0-9]{40}$/.test(sha) ? this.sharedArchives : undefined;
         let r: TarResult | undefined;
@@ -693,15 +704,22 @@ export class HeadTrees {
 
   private async loadValidationFresh(sha: string, cache?: RecordCache): Promise<{ repo: ReturnType<typeof loadRepo>; issues: Issue[] }> {
     const targetDir = join(this.scratch, `validation-${randomUUID()}`);
-    const checkout = new ArchiveCheckout(targetDir, this.validationByteLimit);
+    const checkout = new ArchiveCheckout(
+      targetDir,
+      this.validationByteLimit,
+      DEFAULT_ARCHIVE_ENTRY_LIMIT,
+      this.validationByteLimit >= 64 * 1024 * 1024 ? this.scratch : null,
+    );
     const localIssues: Issue[] = [];
     try {
       await Effect.runPromise(this.extractEffect(sha, undefined, targetDir, checkout));
+      checkout.seal();
       this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
       const load = () => loadRepo(targetDir, localIssues, cache, undefined, checkout.source);
       const repo = this.times ? this.times.timeSync("load", load) : load();
       return { repo, issues: localIssues };
     } finally {
+      checkout.close();
       rmSync(targetDir, { recursive: true, force: true });
     }
   }
@@ -714,6 +732,16 @@ export class HeadTrees {
       issues: Issue[],
       cache?: RecordCache,
     ): Effect.fn.Return<ReturnType<typeof loadRepo>, unknown> {
+      const preparedConflict = this.conflictCheckouts.get(sha);
+      if (preparedConflict) {
+        const checkout = yield* port(() => preparedConflict);
+        this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
+        const load = () => loadRepo(checkout.root, issues, cache, undefined, checkout.source);
+        return yield* Effect.try({
+          try: () => (this.times ? this.times.timeSync("load", load) : load()),
+          catch: (e) => e,
+        });
+      }
       const existing = this.roots.get(sha);
       if (existing) {
         const dir = yield* port(() => existing);
@@ -742,10 +770,17 @@ export class HeadTrees {
     { self: this },
     function* (this: HeadTrees, sha: string): Effect.fn.Return<ArchiveCheckout, unknown> {
       const targetDir = join(this.scratch, `base-${sha.slice(0, 12)}-${randomUUID()}`);
-      const checkout = new ArchiveCheckout(targetDir, this.validationByteLimit);
-      yield* this.runExtract(sha, undefined, targetDir, checkout, true);
+      const checkout = new ArchiveCheckout(
+        targetDir,
+        this.validationByteLimit,
+        DEFAULT_ARCHIVE_ENTRY_LIMIT,
+        this.validationByteLimit >= 64 * 1024 * 1024 ? this.scratch : null,
+      );
+      yield* this.runExtract(sha, undefined, targetDir, checkout, true).pipe(
+        Effect.onError(() => Effect.sync(() => checkout.close())),
+      );
       this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
-      // An unspilled ArchiveCheckout lives purely in RAM; remove the empty scratch dir immediately so it cannot leak.
+      // An unspilled ArchiveCheckout writes no loose files under targetDir; remove the empty scratch dir immediately.
       if (checkout.source) rmSync(targetDir, { recursive: true, force: true });
       return checkout;
     },
@@ -807,6 +842,76 @@ export class HeadTrees {
     }
   }
 
+  /**
+   * Known conflict PR (`mergeable === false`): a single streaming pass over the head tarball writes only `paths` to
+   * `targetDir` for `file()`/`isBinary()` inspection while feeding `shouldKeepValidationPath` entries into a
+   * spool-backed `ArchiveCheckout` reused by `loadValidationRepo`, avoiding both a second tarball download and a
+   * 400k-file loose `/tmp` unpack.
+   */
+  async prepareConflictHead(sha: string, paths: ReadonlySet<string>): Promise<void> {
+    if (this.roots.has(sha) || this.heads.has(sha) || this.conflictCheckouts.has(sha)) return;
+    const targetDir = resolve(join(this.scratch, `tree-${sha}-${randomUUID()}`));
+    const checkout = new ArchiveCheckout(
+      targetDir,
+      this.validationByteLimit,
+      DEFAULT_ARCHIVE_ENTRY_LIMIT,
+      this.validationByteLimit >= 64 * 1024 * 1024 ? this.scratch : null,
+    );
+    const effectiveLimits = this.limits ?? HYGIENE_SPOOL_TAR_LIMITS;
+    const rootPrefix = targetDir + sep;
+    const work = Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        yield* Effect.try({ try: () => mkdirSync(targetDir, { recursive: true }), catch: (e) => e });
+        const t = this.times;
+        t?.count("archives");
+        const download = downloadArchiveWithRetryEffect(this.gh, sha, this.downloadRetry);
+        const a = yield* (t ? t.timeEffect("archive", download) : download);
+        const unpack = port(() =>
+          extractTarGz(
+            a.body,
+            targetDir,
+            effectiveLimits,
+            (rel) => paths.has(rel) || shouldKeepValidationPath(rel),
+            (abs, data) => {
+              const rel = abs.startsWith(rootPrefix) ? abs.slice(rootPrefix.length).replaceAll("\\", "/") : "";
+              if (paths.has(rel)) {
+                mkdirSync(dirname(abs), { recursive: true });
+                writeFileSync(abs, data);
+              }
+              if (shouldKeepValidationPath(rel)) {
+                checkout.add(abs, data);
+              }
+            },
+          ),
+        );
+        const r = yield* (t ? t.timeEffect("extract", unpack) : unpack);
+        checkout.seal();
+        this.specials.set(sha, new Set(r.special));
+        this.executables.set(sha, new Set(r.executable ?? []));
+        return { targetDir, checkout };
+      }).pipe(
+        Effect.onError(() =>
+          Effect.sync(() => {
+            checkout.close();
+            rmSync(targetDir, { recursive: true, force: true });
+          }),
+        ),
+      ),
+    );
+    const rootPromise = work.then((x) => x.targetDir);
+    const checkoutPromise = work.then((x) => x.checkout);
+    checkoutPromise.catch(() => {});
+    if (paths.size > 0) this.heads.set(sha, { paths, root: rootPromise });
+    this.conflictCheckouts.set(sha, checkoutPromise);
+    try {
+      await work;
+    } catch (e) {
+      if (this.heads.get(sha)?.root === rootPromise) this.heads.delete(sha);
+      if (this.conflictCheckouts.get(sha) === checkoutPromise) this.conflictCheckouts.delete(sha);
+      throw e;
+    }
+  }
+
   async file(sha: string, path: string): Promise<{ abs: string; size: number } | undefined> {
     const head = this.heads.get(sha);
     const root = normalize(await (head?.paths.has(path) ? head.root : this.root(sha)));
@@ -833,8 +938,15 @@ export class HeadTrees {
   cleanup(): void {
     const all = [...this.roots.values(), ...Array.from(this.heads.values(), (h) => h.root)];
     for (const p of all) void p.then((d) => rmSync(d, { recursive: true, force: true })).catch(() => {});
+    for (const c of this.conflictCheckouts.values()) {
+      void c.then((checkout) => {
+        checkout.close();
+        rmSync(checkout.root, { recursive: true, force: true });
+      }).catch(() => {});
+    }
     this.heads.clear();
     this.roots.clear();
+    this.conflictCheckouts.clear();
     this.validationLoads.clear();
     this.specials.clear();
     this.executables.clear();
@@ -1139,6 +1251,9 @@ export class BaseArchiveCache {
           if (!this.closed) {
             const nextEntry: BaseArchiveEntry = { sha, checkout: advanced.checkout, snapshot: nextSnapshot, baseIndex: nextIndex };
             if (opts.policy) this.ensurePrepared(nextEntry, opts, times);
+            if (previous.checkout !== advanced.checkout && this.inFlight.size <= 1) {
+              previous.checkout.close();
+            }
             this.entry = nextEntry;
             this.pendingWrite = undefined;
             return this.view(nextEntry);
@@ -1158,12 +1273,14 @@ export class BaseArchiveCache {
       if (previous) {
         this.entry = undefined;
         this.pendingWrite = undefined;
+        if (this.inFlight.size <= 1) previous.checkout.close();
         rmSync(previous.checkout.root, { recursive: true, force: true });
         previous = undefined;
         this.reclaimMemory(times);
       }
       const checkout = await Effect.runPromise(trees.loadBaseCheckoutEffect(sha));
       if (!checkout.source || this.closed) {
+        if (this.closed) checkout.close();
         rmSync(checkout.root, { recursive: true, force: true });
         return { checkout };
       }
@@ -1201,10 +1318,12 @@ export class BaseArchiveCache {
           }));
         }
       } catch (e) {
+        checkout.close();
         rmSync(checkout.root, { recursive: true, force: true });
         throw e;
       }
       if (this.closed) {
+        checkout.close();
         rmSync(checkout.root, { recursive: true, force: true });
         return { checkout: entry.checkout, snapshot: entry.snapshot, baseIndex: entry.baseIndex };
       }
@@ -1393,9 +1512,10 @@ export class BaseArchiveCache {
       }
       const base = { sha: e.sha, snapshot: e.snapshot, baseIndex: e.baseIndex };
       const table = pending.table;
-      // The graph holds the checkout root as a string only, never the checkout: let go of its file buffers (up to
-      // 512 MB) before the write allocates. The instance is cold afterwards, like any instance after a release.
+      // The graph holds the checkout root as a string only, never the checkout: let go of its spool/buffers
+      // before the write allocates. The instance is cold afterwards, like any instance after a release.
       this.entry = undefined;
+      e.checkout.close();
       rmSync(e.checkout.root, { recursive: true, force: true });
       e = undefined;
       pending = undefined;
@@ -1427,11 +1547,12 @@ export class BaseArchiveCache {
    */
   release(times?: StepTimes): Promise<boolean> {
     return this.serialize(async () => {
-      const root = this.entry?.checkout.root;
-      if (root === undefined) return false;
+      const current = this.entry;
+      if (current === undefined) return false;
       this.entry = undefined;
       this.pendingWrite = undefined;
-      rmSync(root, { recursive: true, force: true });
+      if (this.inFlight.size === 0) current.checkout.close();
+      rmSync(current.checkout.root, { recursive: true, force: true });
       this.reclaimMemory(times);
       return true;
     });
@@ -1452,7 +1573,10 @@ export class BaseArchiveCache {
     this.closed = true;
     this.inFlight.clear();
     this.pendingWrite = undefined;
-    if (this.entry) rmSync(this.entry.checkout.root, { recursive: true, force: true });
+    if (this.entry) {
+      this.entry.checkout.close();
+      rmSync(this.entry.checkout.root, { recursive: true, force: true });
+    }
     this.entry = undefined;
   }
 }
@@ -2014,10 +2138,14 @@ export function makeGithubPort(
   const listFilesEffect = Effect.fn("hygiene.github.listFiles")(function* (n: number): Effect.fn.Return<PrFile[], unknown> {
     const p = yield* pullEffect(n);
     const files = yield* port(() => gh.listPrFiles(n));
-    // Only a known conflict needs the complete head tree for validation; unresolved PRs
-    // usually resolve to a test merge, and fall back to loadValidationRepo if they conflict.
-    if (event.merge_group || p.mergeable !== false) {
-      yield* port(() => trees.prepareHead(p.head.sha, new Set(files.filter((f) => f.status !== "removed").map((f) => f.filename))));
+    // On known conflicts (`mergeable === false`), stream one head tarball that writes only changed files to disk and
+    // spools validation records into `ArchiveCheckout` so full head validation needs neither a second download nor a
+    // 400k-file loose `/tmp` unpack.
+    const changedPaths = new Set(files.filter((f) => f.status !== "removed").map((f) => f.filename));
+    if (!event.merge_group && p.mergeable === false) {
+      yield* port(() => trees.prepareConflictHead(p.head.sha, changedPaths));
+    } else {
+      yield* port(() => trees.prepareHead(p.head.sha, changedPaths));
     }
     const out: PrFile[] = [];
     for (const f of files) {
