@@ -773,6 +773,7 @@ pub fn handle_event(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
         }
         Some("mirror.published") => record_mirror_published(ctx, ev, request_id),
         Some("mirror.feedback") => record_mirror_feedback(ctx, ev, request_id),
+        Some(kind @ ("ops.alarm" | "ops.remediation" | "ops.limits")) => crate::ops_live::handle_ops_event(ctx, kind, ev),
         _ => invalid(format!("unknown event type {}", text("type"))),
     }
 }

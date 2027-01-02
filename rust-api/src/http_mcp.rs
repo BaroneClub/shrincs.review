@@ -1,7 +1,7 @@
 //! The MCP endpoint (ADRs 0029, 0041): public reads and bearer-only questions and bug filing.
 use crate::{
     app::{Lane, Route, addr_key, charge_public_read, plain}, auth::{Auth, authenticate}, context::Ctx, http_boundary::{Reply, TaskRequest, attempt, read_body}, js,
-    mcp::server::{McpAuth, handle_mcp}, people::{is_maintainer, person_row}, ratelimit::WorkBudgets, throughput::is_schnitzel, util::{Error, Res},
+    mcp::server::{McpAuth, handle_mcp}, ops_telemetry::{self, McpCallerTier, McpOutcome, McpRateLimitKind}, people::{is_maintainer, person_row}, ratelimit::WorkBudgets, throughput::is_schnitzel, util::{Error, Res},
 };
 use parking_lot::Mutex;
 use serde_json::json;
@@ -83,17 +83,30 @@ pub fn limits_auth(ctx: &Ctx, c: &TaskRequest) -> Res<Option<Auth>> {
         };
         if let Some(id) = trusted_person {
             // Check per-person first so a single noisy contributor cannot drain the shared NAT backstop for peers.
-            ctx.app.limiter.lock().take(&format!("mcp_person:{id}"), burst, per_min / 60_000.0, now, "mcp-calls-per-person")?;
-            ctx.app.ip_limiter.lock().take(
+            if let Err(e) = ctx.app.limiter.lock().take(&format!("mcp_person:{id}"), burst, per_min / 60_000.0, now, "mcp-calls-per-person") {
+                ops_telemetry::record_mcp_rate_limit(&ctx.app, now, McpRateLimitKind::PerPerson, McpCallerTier::T1Plus);
+                return Err(e);
+            }
+            if let Err(e) = ctx.app.ip_limiter.lock().take(
                 &format!("mcp_auth_ip:{}", addr_key(ctx, c)),
                 burst * AUTH_IP_BACKSTOP_MULTIPLIER,
                 (per_min * AUTH_IP_BACKSTOP_MULTIPLIER) / 60_000.0,
                 now,
                 "mcp-calls-per-address",
-            )?;
+            ) {
+                ops_telemetry::record_mcp_rate_limit(&ctx.app, now, McpRateLimitKind::PerAddress, McpCallerTier::T1Plus);
+                return Err(e);
+            }
         } else {
-            charge_public_read(ctx, c)?;
-            ctx.app.ip_limiter.lock().take(&format!("mcp:{}", addr_key(ctx, c)), burst, per_min / 60_000.0, now, "mcp-calls-per-address")?;
+            let tier = if auth.is_some() { McpCallerTier::T0OrAsk } else { McpCallerTier::Anonymous };
+            if let Err(e) = charge_public_read(ctx, c) {
+                ops_telemetry::record_mcp_rate_limit(&ctx.app, now, McpRateLimitKind::PublicReads, tier);
+                return Err(e);
+            }
+            if let Err(e) = ctx.app.ip_limiter.lock().take(&format!("mcp:{}", addr_key(ctx, c)), burst, per_min / 60_000.0, now, "mcp-calls-per-address") {
+                ops_telemetry::record_mcp_rate_limit(&ctx.app, now, McpRateLimitKind::PerAddress, tier);
+                return Err(e);
+            }
         }
     }
     Ok(auth)
@@ -120,6 +133,9 @@ fn mcp(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     let now: fn() -> f64 = || START.elapsed().as_secs_f64() * 1000.0;
     let started = now();
+    let telem = ops_telemetry::telemetry(&ctx.app);
+    let _in_flight = ops_telemetry::enter_mcp(&telem);
+    let mut caller_tier = McpCallerTier::Anonymous;
 
     let _work_guard = match auth.as_ref() {
         None => {
@@ -131,6 +147,7 @@ fn mcp(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
             let key = addr_key(ctx, c);
             let wait = ctx.app.mcp_work.lock().try_acquire(&key, burst, share, started, reserve_ms, max_in_flight, max_entries, idle_ms);
             if let Err(wait) = wait {
+                ops_telemetry::record_mcp_rate_limit(&ctx.app, ctx.now(), McpRateLimitKind::AnonymousWork, McpCallerTier::Anonymous);
                 return Ok(rpc_error(429, -32000, "rate-limited: mcp-anonymous-work (sign in for your own allowance; bearer tokens on read calls bypass the anonymous budget)", Some(wait)));
             }
             Some(McpWorkGuard { budgets: &ctx.app.mcp_work, key, started, reserve_ms, burst, share, max_entries, idle_ms, now })
@@ -146,6 +163,7 @@ fn mcp(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
                 false
             };
             if schnitzel {
+                caller_tier = McpCallerTier::Schnitzel;
                 None
             } else {
                 let is_t1_full = a.session.channel != crate::auth::ASK_ONLY_CHANNEL
@@ -156,6 +174,13 @@ fn mcp(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
                             Err(Error::Api(e)) => return Ok(rpc_error(e.status, -32000, &e.message(), e.retry_after)),
                             Err(e) => return Err(e),
                         });
+                caller_tier = if a.session.channel == crate::auth::PATRON_BOT_CHANNEL {
+                    McpCallerTier::PatronBot
+                } else if is_t1_full {
+                    McpCallerTier::T1Plus
+                } else {
+                    McpCallerTier::T0OrAsk
+                };
                 let (burst, share, max_in_flight) = if is_t1_full {
                     (
                         ctx.policy.rate("mcp_auth_work_burst_ms", 30_000.0),
@@ -179,6 +204,7 @@ fn mcp(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
                 };
                 let wait = ctx.app.mcp_auth_work.lock().try_acquire(&key, burst, share, started, reserve_ms, max_in_flight, max_entries, idle_ms);
                 if let Err(wait) = wait {
+                    ops_telemetry::record_mcp_rate_limit(&ctx.app, ctx.now(), McpRateLimitKind::AuthWork, caller_tier);
                     return Ok(rpc_error(429, -32000, "rate-limited: mcp-authenticated-work", Some(wait)));
                 }
                 Some(McpWorkGuard { budgets: &ctx.app.mcp_auth_work, key, started, reserve_ms, burst, share, max_entries, idle_ms, now })
@@ -191,9 +217,47 @@ fn mcp(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
         patron_bot: auth.as_ref().is_some_and(|a| a.session.channel == crate::auth::PATRON_BOT_CHANNEL),
         request_id: c.request_id.clone(),
     };
+    let method = parsed.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+    let tool_name = parsed.get("params").and_then(|p| p.get("name")).and_then(serde_json::Value::as_str);
+    let slot = ops_telemetry::mcp_slot_index(method, tool_name);
     let reply = handle_mcp(ctx, c, &parsed, &caller);
+    let elapsed_ms = (now() - started).max(0.0).round() as u64;
     drop(_work_guard);
+    match &reply {
+        Ok(r) => {
+            let outcome = classify_mcp_reply_outcome(r);
+            ops_telemetry::record_mcp_call(&ctx.app, ctx.now(), slot, caller_tier, elapsed_ms, r.body.len(), outcome);
+        }
+        Err(_) => {
+            ops_telemetry::record_mcp_call(&ctx.app, ctx.now(), slot, caller_tier, elapsed_ms, 0, McpOutcome::Error);
+        }
+    }
     Ok(reply?.header("cache-control", "no-store"))
+}
+
+fn classify_mcp_reply_outcome(r: &Reply) -> McpOutcome {
+    if r.status >= 400 {
+        return McpOutcome::Error;
+    }
+    if !r.body.windows(8).any(|w| w == b"\"error\":") {
+        return McpOutcome::Ok;
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r.body) else {
+        return McpOutcome::Ok;
+    };
+    let Some(err) = v.get("error") else { return McpOutcome::Ok };
+    let code = err.get("code").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let msg = err.get("message").and_then(serde_json::Value::as_str).unwrap_or("");
+    let reason = err.get("data").and_then(|d| d.get("reason")).and_then(serde_json::Value::as_str).unwrap_or("");
+    if code == -32602 {
+        McpOutcome::InvalidParams
+    } else if reason == "still-building" || msg.contains("still-building") {
+        McpOutcome::StillBuilding
+    } else if msg.contains("exceeds") || msg.contains("narrow") || msg.contains("200000") || msg.contains("too large") {
+        McpOutcome::TooLarge
+    } else {
+        McpOutcome::Error
+    }
 }
 
 /// 405 per the Streamable HTTP transport.

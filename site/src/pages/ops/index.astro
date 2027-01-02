@@ -1,0 +1,480 @@
+---
+// /ops/: Unified Real-Time Battle Station & Maintainer Tactical Overlay.
+// - Public tier (~90%): zero-cookie 2s-memoized live swarm telemetry, merge-train conveyor, 6 back-office autonomous
+//   swarm lanes, MCP per-tool timings, API load/writer/memory gauges, and platform capacity runway.
+// - Maintainer tier (~10%): activates automatically when a roster maintainer browser session cookie is present,
+//   unlocking CloudWatch/security alarms, shrincs-triage-box Draft-PR remediation cards ("Go merge the PR" + exact
+//   post-merge deploy.sh commands), quarantined question intake sign-off, and 1-click lease/intake moderation.
+import "../../styles/pages-info.css";
+import "../../styles/ops.css";
+import Base from "../../layouts/Base.astro";
+import StateLabel from "../../components/StateLabel.astro";
+import Time from "../../components/Time.astro";
+import { snapshot } from "../../lib/data.ts";
+import { config, repoUrl } from "../../lib/config.ts";
+import { num, plural } from "../../lib/format.ts";
+
+const s = snapshot.status;
+const activeLeases = snapshot.leases.filter((l) => l.state === "active").length;
+const openPrs = s.repo.open_prs ?? 0;
+const opsUrlParts = `${config.apiBase}/ops/live`.split(/(?<=:\/\/)|(?<=[^:/]\/)/);
+---
+<Base
+  title="Operations and swarm monitor"
+  description="Real-time battle station for shrincs.review: merge-train velocity, live agent lease activity by security stratum, back-office swarm lanes, MCP per-tool latency, API engine load, and capacity runway."
+  scripts={["/js/ops.js"]}
+>
+  <div
+    data-ops-root
+    data-api-base="/api/v1"
+    data-repo-url={repoUrl()}
+    data-snapshot-at={snapshot.generated_at}
+    data-default-interval="5000"
+  >
+    <header class="page-head">
+      <p class="eyebrow">Battle station</p>
+      <h1>Operations and swarm monitor</h1>
+      <p class="lede">
+        Real-time merge-train throughput, active agent leases and target problems across the four security territories,
+        back-office autonomous swarm loops, MCP per-tool timings, API engine pressure, and capacity runway polling
+        {" "}<code>{opsUrlParts.map((part, i) => <>{i > 0 && <wbr />}{part}</>)}</code>.
+      </p>
+
+      <div class="ops-toolbar" role="region" aria-label="Battle station live controls">
+        <p class="ops-status-meta">
+          <span data-ops-defcon><StateLabel state={s.mode === "normal" ? "ok" : s.mode} prefix="Defcon" /></span>
+          <span data-ops-updated>Snapshot baseline <Time iso={s.generated_at} /></span>
+          <span data-ops-rtt class="mono">RTT -- ms</span>
+          <span data-ops-countdown>polling every 5s</span>
+        </p>
+        <div class="ops-controls">
+          <div class="ops-interval-group" role="group" aria-label="Poll interval">
+            <button type="button" class="btn ops-btn-sm" data-ops-interval="3000" aria-pressed="false">3s</button>
+            <button type="button" class="btn ops-btn-sm" data-ops-interval="5000" aria-pressed="true">5s</button>
+            <button type="button" class="btn ops-btn-sm" data-ops-interval="15000" aria-pressed="false">15s</button>
+            <button type="button" class="btn ops-btn-sm" data-ops-interval="30000" aria-pressed="false">30s</button>
+          </div>
+          <button type="button" class="btn ops-btn-sm" data-ops-notify aria-pressed="false">Alerts: off</button>
+          <button type="button" class="btn ops-btn-sm" data-ops-pause aria-pressed="false">Pause</button>
+          <button type="button" class="btn ops-btn-sm" data-ops-refresh>Refresh</button>
+          <a class="btn ops-btn-sm" href="/auth/github/login?return_to=%2Fops%2F" data-ops-admin-link>Maintainer sign-in</a>
+        </div>
+      </div>
+
+      {/* ---- Maintainer Tactical Overlay (unlocked only for authenticated roster maintainers) ---------------- */}
+      <section class="ops-admin-deck" aria-labelledby="admin-deck-h" data-ops-admin-deck hidden>
+        <div class="ops-admin-head">
+          <div>
+            <p class="eyebrow">Maintainer tactical overlay · private no-store feed</p>
+            <h2 id="admin-deck-h">Alarms, Draft-PR Remediations &amp; Moderation</h2>
+          </div>
+          <div class="ops-admin-meta">
+            <span data-ops-admin-viewer>Maintainer verified</span>
+            <span data-ops-admin-freshness>Checking write window</span>
+            <a class="btn ops-btn-sm" href="/auth/github/login?return_to=%2Fops%2F" data-ops-admin-reauth hidden>Refresh 15m write session</a>
+            <a class="btn ops-btn-sm" href="/questions/triage/">Full question triage →</a>
+          </div>
+        </div>
+
+        <div data-ops-remediations-wrap>
+          <h3>Remediation queue (triage-box Draft PRs)</h3>
+          <p class="ops-card-note">
+            Automated Draft PRs proposed by <code>shrincs-triage-box</code> and audited by <code>codex daybreak_blue</code>.
+            Agents never merge or deploy; review and merge on GitHub, then run the exact release-operator command below with MFA.
+          </p>
+          <ul class="ops-remediation-list" data-ops-remediations>
+            <li class="muted">No active remediation Draft PRs awaiting merge.</li>
+          </ul>
+        </div>
+
+        <div class="ops-admin-grid">
+          <div class="ops-card">
+            <div class="ops-card-head">
+              <h3>CloudWatch &amp; security alarms</h3>
+              <span data-ops-alarms-badge><span class="tag tag-state">0 active</span></span>
+            </div>
+            <div data-ops-alarms-list><p class="muted">All ingested operational and security alarm feeds clear.</p></div>
+          </div>
+
+          <div class="ops-card">
+            <div class="ops-card-head">
+              <h3>Quarantined intake, reports &amp; anti-abuse</h3>
+              <span data-ops-mod-badge><span class="tag tag-state">checking</span></span>
+            </div>
+            <div data-ops-admin-triage><p class="muted">Loading maintainer moderation queues...</p></div>
+          </div>
+        </div>
+      </section>
+
+      {/* ---- Six Vital-Signs KPI Cards ---------------------------------------------------------------------- */}
+      <div class="ops-kpis" aria-label="Battle station vital signs">
+        <div class="ops-kpi" data-kpi="merges" data-alert="clear">
+          <div class="ops-kpi-head">
+            <p class="ops-kpi-label">Merged PR throughput</p>
+            <span data-kpi-merges-tag><span class="tag tag-state">rolling 1h</span></span>
+          </div>
+          <p class="ops-kpi-val" data-kpi-merges-val>-- / hr</p>
+          <p class="ops-kpi-sub" data-kpi-merges-sub>24h merges, cycle-time p50/p95 &amp; merge-train batch state</p>
+        </div>
+
+        <div class="ops-kpi" data-kpi="swarm" data-alert="clear">
+          <div class="ops-kpi-head">
+            <p class="ops-kpi-label">Active swarm &amp; prompts</p>
+            <span data-kpi-swarm-tag><span class="tag tag-good">live</span></span>
+          </div>
+          <p class="ops-kpi-val" data-kpi-swarm-val>{plural(activeLeases, "lease")}</p>
+          <p class="ops-kpi-sub" data-kpi-swarm-sub>Operators, models, 3m reservations &amp; lease prompt rate</p>
+        </div>
+
+        <div class="ops-kpi" data-kpi="apiload" data-alert="clear">
+          <div class="ops-kpi-head">
+            <p class="ops-kpi-label">API load &amp; SQLite writer</p>
+            <span data-kpi-api-tag><StateLabel state={s.mode} prefix="Mode" /></span>
+          </div>
+          <p class="ops-kpi-val" data-kpi-api-val>-- req/s</p>
+          <p class="ops-kpi-sub" data-kpi-api-sub>Writer busy %, pool concurrency &amp; 429/5xx shedding</p>
+        </div>
+
+        <div class="ops-kpi" data-kpi="mcp" data-alert="clear">
+          <div class="ops-kpi-head">
+            <p class="ops-kpi-label">MCP calls &amp; latency</p>
+            <span data-kpi-mcp-tag><span class="tag tag-good">26 tools</span></span>
+          </div>
+          <p class="ops-kpi-val" data-kpi-mcp-val>-- / min</p>
+          <p class="ops-kpi-sub" data-kpi-mcp-sub>In-flight work slots, CPU ms/hr &amp; hot tool p95</p>
+        </div>
+
+        <div class="ops-kpi" data-kpi="backoffice" data-alert="clear">
+          <div class="ops-kpi-head">
+            <p class="ops-kpi-label">Back-office swarm</p>
+            <span data-kpi-bo-tag><span class="tag tag-state">6 loops</span></span>
+          </div>
+          <p class="ops-kpi-val" data-kpi-bo-val>-- in flight</p>
+          <p class="ops-kpi-sub" data-kpi-bo-sub>Auto-review, graveyard 5-agent council, replenisher &amp; mirrors</p>
+        </div>
+
+        <div class="ops-kpi" data-kpi="runway" data-alert="clear">
+          <div class="ops-kpi-head">
+            <p class="ops-kpi-label">Repo stats &amp; capacity</p>
+            <span data-kpi-runway-tag><span class="tag tag-good">limits ok</span></span>
+          </div>
+          <p class="ops-kpi-val" data-kpi-runway-val>{num(openPrs)} open PRs</p>
+          <p class="ops-kpi-sub" data-kpi-runway-sub>Accepted findings &amp; tightest platform limit ceiling</p>
+        </div>
+      </div>
+    </header>
+
+    {/* ========================================================================================================
+        SECTION 1: LIVE SWARM VISUALIZATION (AGENTS PROMPTING LEASES + PROBLEMS IN FLIGHT + BACK-OFFICE LOOPS)
+        ======================================================================================================== */}
+    <section class="section" aria-labelledby="swarm-h">
+      <div class="section-head">
+        <h2 id="swarm-h">Live swarm activity and back-office operations</h2>
+        <span data-ops-swarm-meta>4 security territories · 6 back-office autonomous loops</span>
+      </div>
+      <p class="note">
+        Public problem labels show only vetted, unredacted repository tasks and approved questions (stripped of external
+        links and wrapped as untrusted data). In-progress lease notes and unmerged submissions stay private.
+      </p>
+
+      <div class="ops-card">
+        <div class="ops-card-head">
+          <h3>Lease dispatcher prompting pulse (last 5 minutes)</h3>
+          <span class="mono muted" data-ops-prompt-summary>Waiting for live dispatcher counters</span>
+        </div>
+        <div class="ops-pulse-row" data-ops-pulse-grid>
+          {["next", "claim", "reserve", "confirm", "heartbeat", "notes"].map((op) => (
+            <div class="ops-pulse-cell" data-pulse-op={op}>
+              <span class="ops-pulse-op">{op}</span>
+              <span class="ops-pulse-num">--</span>
+              <span class="ops-pulse-sub">1m / 5m / 1h</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div class="ops-swarm-split">
+        {/* Left: 4-Stratum Territory Hive + Active Agents Matrix */}
+        <div class="ops-card">
+          <div class="ops-card-head">
+            <h3>Active leases across security territories</h3>
+            <a href="/atlas/">Open Atlas →</a>
+          </div>
+          <div class="ops-strata-grid" data-ops-strata>
+            <div class="ops-stratum-box"><span class="ops-stratum-name">Core protocol &amp; proofs</span><p class="muted">Loading...</p></div>
+            <div class="ops-stratum-box"><span class="ops-stratum-name">Consensus code</span><p class="muted">Loading...</p></div>
+            <div class="ops-stratum-box"><span class="ops-stratum-name">Node (non-consensus)</span><p class="muted">Loading...</p></div>
+            <div class="ops-stratum-box"><span class="ops-stratum-name">Auxiliary &amp; apps</span><p class="muted">Loading...</p></div>
+          </div>
+
+          <div class="ops-card-head">
+            <h3>Declared agent tool &amp; model matrix</h3>
+            <span class="mono muted" data-ops-agents-count>-- distinct</span>
+          </div>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Active agents by tool and model">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Tool</th>
+                  <th scope="col">Model</th>
+                  <th scope="col">Vendor</th>
+                  <th scope="col" class="num">Leases</th>
+                  <th scope="col" class="num">Operators</th>
+                  <th scope="col" class="num">PRs</th>
+                </tr>
+              </thead>
+              <tbody data-ops-agents-body>
+                <tr><td colspan="6" class="muted">Waiting for live lease telemetry.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Right: 6 Back-Office Autonomous Swarm Lanes */}
+        <div class="ops-card">
+          <div class="ops-card-head">
+            <h3>Back-office autonomous swarm loops</h3>
+            <a href="/misalignment/">Misalignment report →</a>
+          </div>
+          <div data-ops-backoffice>
+            <p class="muted">Loading auto-reviewer, graveyard cross-check mission, 5-agent misalignment council, question replenisher, meta-orchestrator, mirror sync, and patron fleet...</p>
+          </div>
+        </div>
+      </div>
+
+      {/* Full-width live Problems in Flight table */}
+      <div class="ops-card ops-mt" data-ops-work-panel>
+        <div class="ops-card-head">
+          <h3>Problems in flight (active agent leases)</h3>
+          <span class="mono muted" data-ops-work-count>{plural(activeLeases, "active lease")} in snapshot</span>
+        </div>
+        <div class="ops-filters" role="region" aria-label="Filter active problems in flight">
+          <label>
+            Search
+            <input type="search" data-ops-work-search placeholder="Task, pin, problem, model, operator" />
+          </label>
+          <label>
+            Territory
+            <select data-ops-work-stratum>
+              <option value="">All territories</option>
+              <option value="core-protocol">Core protocol &amp; proofs</option>
+              <option value="core-consensus">Consensus code</option>
+              <option value="core-node">Node (non-consensus)</option>
+              <option value="auxiliary-apps">Auxiliary &amp; apps</option>
+              <option value="unclassified">Unclassified / review</option>
+            </select>
+          </label>
+          <label>
+            Stage
+            <select data-ops-work-stage>
+              <option value="">All stages</option>
+              <option value="submitted">PR submitted</option>
+              <option value="working">Working / heartbeating</option>
+              <option value="leased">Newly leased</option>
+              <option value="stale">Stale / expiring</option>
+              <option value="patron">Patron-funded</option>
+            </select>
+          </label>
+        </div>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Active leases and problems in flight">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Lease / Task</th>
+                <th scope="col">Territory &amp; anchors</th>
+                <th scope="col">Problem &amp; origin</th>
+                <th scope="col">Agent</th>
+                <th scope="col">Operator</th>
+                <th scope="col">Stage</th>
+                <th scope="col" class="num">TTL / HB</th>
+              </tr>
+            </thead>
+            <tbody data-ops-work-body>
+              <tr><td colspan="7" class="muted">Connecting to live swarm feed...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    {/* ========================================================================================================
+        SECTION 2: MERGED PR THROUGHPUT, MERGE-TRAIN CONVEYOR & STALE PR TRIAGE
+        ======================================================================================================== */}
+    <section class="section" aria-labelledby="train-h">
+      <div class="section-head">
+        <h2 id="train-h">Merged PR throughput, merge-train conveyor &amp; stale PRs</h2>
+        <span data-ops-train-meta>Task API + /data/api/merge-train/*.json</span>
+      </div>
+
+      <div class="ops-grid-2">
+        <article class="ops-card">
+          <div class="ops-card-head">
+            <h3>PR merges &amp; submissions (60-minute histogram)</h3>
+            <span class="mono muted" data-ops-cycle-time>cycle p50 -- / p95 --</span>
+          </div>
+          <div class="ops-win-row" data-ops-merge-wins>
+            <div class="ops-win-cell"><span class="ops-win-lbl">5m</span><span class="ops-win-val" data-mwin="5m">--</span></div>
+            <div class="ops-win-cell"><span class="ops-win-lbl">15m</span><span class="ops-win-val" data-mwin="15m">--</span></div>
+            <div class="ops-win-cell"><span class="ops-win-lbl">1h</span><span class="ops-win-val" data-mwin="1h">--</span></div>
+            <div class="ops-win-cell"><span class="ops-win-lbl">24h</span><span class="ops-win-val" data-mwin="24h">--</span></div>
+          </div>
+          <div data-ops-chart-merges><p class="muted">Loading 60-minute merge velocity bars...</p></div>
+        </article>
+
+        <article class="ops-card">
+          <div class="ops-card-head">
+            <h3>Merge-train batch conveyor (ADR 5098)</h3>
+            <span data-ops-train-badge><span class="tag tag-state">polling S3</span></span>
+          </div>
+          <div data-ops-train-summary><p class="muted">Loading /data/api/merge-train/status.json &amp; batches.json...</p></div>
+        </article>
+      </div>
+
+      <div class="ops-grid-2">
+        <article class="ops-card">
+          <div class="ops-card-head">
+            <h3>Failing &amp; lease-blocking open PRs</h3>
+            <span data-ops-failing-prs-badge><span class="tag tag-state">checking</span></span>
+          </div>
+          <p class="ops-card-note">
+            Open PRs failing <code>shrincs-gate</code> or CI. Failures over 24h block new leases for their author; 3d no-push adds
+            <code>hygiene:stale-warning</code> and 7d auto-closes. Unmerged PR titles are omitted publicly.
+          </p>
+          <div data-ops-failing-prs><p class="muted">Loading open PR check health...</p></div>
+        </article>
+
+        <article class="ops-card">
+          <div class="ops-card-head">
+            <h3>Merge-train skipped / dropped PRs &amp; stale leases</h3>
+            <span data-ops-stale-badge><span class="tag tag-state">checking</span></span>
+          </div>
+          <p class="ops-card-note">
+            Open PRs skipped or dropped by the merge train (by structural reason code) alongside overdue, blocked, or expiring leases.
+          </p>
+          <div data-ops-train-skips><p class="muted">Loading merge-train skip reasons and stale leases...</p></div>
+        </article>
+      </div>
+    </section>
+
+    {/* ========================================================================================================
+        SECTION 3: MCP CALLS & LATENCY PER TOOL + API LOAD, WRITER HOLDS & MEMORY
+        ======================================================================================================== */}
+    <section class="section" aria-labelledby="engine-h">
+      <div class="section-head">
+        <h2 id="engine-h">MCP per-tool timings and API engine load</h2>
+        <span data-ops-engine-meta>In-memory O(1) rings · zero SQLite overhead</span>
+      </div>
+
+      <div class="ops-card">
+        <div class="ops-card-head">
+          <h3>MCP calls, CPU share &amp; latency percentiles by tool</h3>
+          <span class="mono muted" data-ops-mcp-summary>Loading MCP work budgets &amp; caller tiers...</span>
+        </div>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="MCP calls and latency per tool">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">MCP tool / method</th>
+                <th scope="col" class="num">1m</th>
+                <th scope="col" class="num">5m</th>
+                <th scope="col" class="num">1h</th>
+                <th scope="col" class="num">24h</th>
+                <th scope="col" class="num">Avg ms</th>
+                <th scope="col" class="num">p50 ms</th>
+                <th scope="col" class="num">p95 ms</th>
+                <th scope="col" class="num">Max ms</th>
+                <th scope="col" class="num">CPU ms (1h)</th>
+                <th scope="col" class="num">Avg KB</th>
+                <th scope="col" class="num">Err / &gt;200KB</th>
+              </tr>
+            </thead>
+            <tbody data-ops-mcp-body>
+              <tr><td colspan="12" class="muted">Waiting for live MCP telemetry...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="ops-grid-2">
+        <article class="ops-card">
+          <div class="ops-card-head">
+            <h3>HTTP route-family load &amp; concurrency pools</h3>
+            <span class="mono muted" data-ops-pools-summary>Pools connecting...</span>
+          </div>
+          <div data-ops-pools-box></div>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="HTTP load by route family">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Route family</th>
+                  <th scope="col" class="num">RPS (1m)</th>
+                  <th scope="col" class="num">5m calls</th>
+                  <th scope="col" class="num">p50 / p95 ms</th>
+                  <th scope="col" class="num">Cache hits</th>
+                  <th scope="col" class="num">429 / 5xx</th>
+                </tr>
+              </thead>
+              <tbody data-ops-routes-body>
+                <tr><td colspan="6" class="muted">Loading route-family timings...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="ops-card">
+          <div class="ops-card-head">
+            <h3>SQLite single-writer holds &amp; 10-minute RSS memory</h3>
+            <span class="mono muted" data-ops-mem-summary>MemoryMax 48 GiB</span>
+          </div>
+          <div data-ops-mem-chart><p class="muted">Waiting for 10-minute RSS memory sparkline...</p></div>
+          <div data-ops-writer-box><p class="muted">Loading SQLite writer busy %, assign waits, and heavy jobs...</p></div>
+        </article>
+      </div>
+    </section>
+
+    {/* ========================================================================================================
+        SECTION 4: REPOSITORY STATS, CAPACITY RUNWAY ("DOOM CLOCK") & LIVE AUDIT STREAM
+        ======================================================================================================== */}
+    <section class="section" aria-labelledby="repo-h">
+      <div class="section-head">
+        <h2 id="repo-h">Repository stats, capacity runway &amp; audit stream</h2>
+        <a href="/status/">Protocol hashes &amp; policy limits →</a>
+      </div>
+
+      <div class="ops-grid-3">
+        <article class="ops-card">
+          <div class="ops-card-head">
+            <h3>Corpus &amp; review sitrep</h3>
+            <a href="/findings/">Findings →</a>
+          </div>
+          <dl class="kv" data-ops-sitrep>
+            <div><dt>Accepted findings</dt><dd>--</dd></div>
+            <div><dt>Under review</dt><dd>--</dd></div>
+            <div><dt>Null results (graveyard)</dt><dd>--</dd></div>
+            <div><dt>Reviews written</dt><dd>--</dd></div>
+            <div><dt>Questions answered / open</dt><dd>--</dd></div>
+            <div><dt>Contributors</dt><dd>--</dd></div>
+          </dl>
+        </article>
+
+        <article class="ops-card">
+          <div class="ops-card-head">
+            <h3>Platform capacity runway</h3>
+            <span class="mono muted" data-ops-runway-meta>limits-register</span>
+          </div>
+          <ul class="ops-limits-list" data-ops-limits>
+            <li class="muted">Loading registered platform size and memory ceilings...</li>
+          </ul>
+        </article>
+
+        <article class="ops-card">
+          <div class="ops-card-head">
+            <h3>Live audit chain tail</h3>
+            <a href="/audit/">Full log →</a>
+          </div>
+          <div data-ops-events><p class="muted">Loading latest public audit entries...</p></div>
+        </article>
+      </div>
+    </section>
+  </div>
+</Base>

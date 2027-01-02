@@ -192,6 +192,7 @@ pub struct Server {
     at_doors: Semaphore,
     writes: Semaphore,
     pub turns: Arc<Turns>,
+    max_connections: usize,
     /// One at a time prepares what assignments need.
     preparing: tokio::sync::Mutex<()>,
     active: Arc<watch::Sender<usize>>,
@@ -242,7 +243,38 @@ impl Server {
         let (reads, at_doors) = (Semaphore::new(readers.len()), Semaphore::new(doors.len()));
         let turns = Turns::new(connections);
         app.attach_turns(&turns);
-        Server { app, writer, readers, doors, health, next: AtomicUsize::new(0), reads, at_doors, writes: Semaphore::new(WRITES), turns, preparing: Default::default(), active: Arc::new(watch::channel(0).0), stop }
+        Server { app, writer, readers, doors, health, next: AtomicUsize::new(0), reads, at_doors, writes: Semaphore::new(WRITES), turns, max_connections: connections, preparing: Default::default(), active: Arc::new(watch::channel(0).0), stop }
+    }
+
+    pub fn attach_ops_telemetry(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        crate::ops_telemetry::attach_pool_sampler(
+            &self.app,
+            Arc::new(move || {
+                let s = weak.upgrade()?;
+                let active = *s.active.borrow();
+                let reads_total = s.readers.len();
+                let reads_in_use = reads_total.saturating_sub(s.reads.available_permits());
+                let doors_in_use = DOORS.saturating_sub(s.at_doors.available_permits());
+                let writes_in_use = WRITES.saturating_sub(s.writes.available_permits());
+                let p = s.turns.pressure();
+                Some(json!({
+                    "attached": true,
+                    "active_requests": active,
+                    "max_connections": s.max_connections,
+                    "reads": { "in_use": reads_in_use, "total": reads_total },
+                    "doors": { "in_use": doors_in_use, "total": DOORS },
+                    "writes": { "in_use": writes_in_use, "total": WRITES },
+                    "turns": {
+                        "saturated": p.saturated,
+                        "waiting_total": p.waiting,
+                        "quick": { "inside": p.inside[0], "waiting": p.waiting_by_class[0], "bound": p.bounds[0] },
+                        "assign": { "inside": p.inside[1], "waiting": p.waiting_by_class[1], "bound": p.bounds[1] },
+                        "other": { "inside": p.inside[2], "waiting": p.waiting_by_class[2], "bound": p.bounds[2] },
+                    },
+                }))
+            }),
+        );
     }
 
     /// A free reader. There is one for whoever holds a permit of `reads`.
@@ -553,19 +585,37 @@ impl Server {
             r.headers_mut().insert("connection", hyper::header::HeaderValue::from_static("close"));
             return r;
         }
+        let req_started = Instant::now();
+        let req_method = parts.method.as_str().to_owned();
+        let req_path = http::request_path(parts.uri.path());
         let has_body = parts.method != hyper::Method::GET && parts.method != hyper::Method::HEAD;
         let raw = RawRequest {
-            method: parts.method.as_str().to_owned(), path: parts.uri.path().to_owned(), query: parts.uri.query().unwrap_or("").to_owned(), headers: headers(&parts.headers), body: vec![],
+            method: req_method.clone(), path: parts.uri.path().to_owned(), query: parts.uri.query().unwrap_or("").to_owned(), headers: headers(&parts.headers), body: vec![],
         };
         if raw.path == "/healthz" && !has_body {
             let this = self.clone();
             if let Some(refusal) = self.healthz(&raw, true) {
+                crate::ops_telemetry::record_http_call(&self.app, self.app.host.now(), &req_method, &req_path, refusal.status, req_started.elapsed().as_millis() as u64, false);
                 return respond(refusal);
             }
-            return respond(spawn_blocking(move || this.healthz(&raw, false)).await.ok().flatten().unwrap_or_else(failed));
+            let rep = spawn_blocking(move || this.healthz(&raw, false)).await.ok().flatten().unwrap_or_else(failed);
+            crate::ops_telemetry::record_http_call(&self.app, self.app.host.now(), &req_method, &req_path, rep.status, req_started.elapsed().as_millis() as u64, false);
+            return respond(rep);
         }
         let head = raw.method == "HEAD";
-        let sent = |reply: Reply| respond(if head && !reply.headers.iter().any(|h| h.0 == "content-length") { reply.header("content-length", "0") } else { reply });
+        let record_and_send = |reply: Reply, cache_hit: bool| {
+            crate::ops_telemetry::record_http_call(
+                &self.app,
+                self.app.host.now(),
+                &req_method,
+                &req_path,
+                reply.status,
+                req_started.elapsed().as_millis() as u64,
+                cache_hit,
+            );
+            respond(if head && !reply.headers.iter().any(|h| h.0 == "content-length") { reply.header("content-length", "0") } else { reply })
+        };
+        let sent = |reply: Reply| record_and_send(reply, false);
         // What can be refused without the body is refused before it is read, and what can be refused without the writer before it waits
         // for that: see "before a request may cost something" in app.rs.
         let matched = self.app.route(&raw.method, &raw.path);
@@ -573,7 +623,7 @@ impl Server {
         if let Err(e) = app::front_headers(&self.app, &call) {
             return sent(refusal(&call.c, e));
         }
-        match app::from_cache(&self.app, &mut call) { Ok(None) => {} Ok(Some(reply)) => return sent(reply), Err(e) => return sent(refusal(&call.c, e)) }
+        match app::from_cache(&self.app, &mut call) { Ok(None) => {} Ok(Some(reply)) => return record_and_send(reply, true), Err(e) => return sent(refusal(&call.c, e)) }
         if app::has_front(call.route) {
             (call, active) = match self.at_the_door(call, active, app::front, None).await { Ok(next) => next, Err(reply) => return sent(reply) };
         }
@@ -949,6 +999,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             crate::node_ssr::load_ssr_assets_from_file(&app, path);
         }
         links::watch(&app, &writer, |_| {});
+        crate::ops_telemetry::attach_db_path(&app, s.db_path.clone());
         crate::memory_watch::start(&app, Some(s.db_path.with_file_name("memory-trail.json")));
         let startup = app.heavy_job("startup-import");
         let repo = load(root, None)?;
@@ -968,7 +1019,9 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             let writer = move || Db::hold(&of.upgrade().expect("the server has closed the database"));
             let _ = app.snapshots.set(SnapshotService::new(Box::new(move || Db::hold_reader(&own)), Box::new(writer), beside));
         }
-        Ok(Arc::new(Server::new(app, writer, readers, doors, reader()?, server_stop, s.max_connections)))
+        let srv = Arc::new(Server::new(app, writer, readers, doors, reader()?, server_stop, s.max_connections));
+        srv.attach_ops_telemetry();
+        Ok(srv)
     }).await.map_err(|_| "startup panicked")??;
 
     // A signal during startup must end it without listening or polling.

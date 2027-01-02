@@ -1,7 +1,7 @@
 //! Public reads with a form of their own: live status, the snapshot and the intake page.
 //! Its other routes are in http_issue_map.rs, http_community.rs and http_mcp.rs.
 use crate::{
-    app::{Lane, Route, cached, plain, public_read, still_building}, context::Ctx, http_boundary::{Reply, TaskRequest, log_failure}, live_status::live_status_bytes, snapshot::{INTAKE_CSP, build_site_snapshot, build_snapshot, render_asked_question, render_intake}, snapshot_service::writer_ctx,
+    app::{Lane, Route, cached, plain, public_read, still_building}, context::Ctx, http_boundary::{Reply, TaskRequest, log_failure}, live_status::live_status_bytes, ops_live::ops_live_bytes, snapshot::{INTAKE_CSP, build_site_snapshot, build_snapshot, render_asked_question, render_intake}, snapshot_service::writer_ctx,
     people::record_throughput_changes, util::{Error, Res},
 };
 
@@ -10,6 +10,7 @@ pub const ROUTES: &[Route] = &[
     cached("/api/v1/snapshot", Lane::Write, snapshot),
     cached("/api/v1/snapshot/site", Lane::Write, snapshot_site),
     plain("GET", "/api/v1/status/live", Lane::Read, live_status),
+    plain("GET", "/api/v1/ops/live", Lane::Read, ops_live),
     plain("GET", "/findings/:id", Lane::Read, intake),
     plain("GET", "/findings/:id/", Lane::Read, intake),
     plain("GET", "/findings/:id/index.html", Lane::Read, intake),
@@ -50,6 +51,11 @@ fn snapshot_view(ctx: &Ctx, site: bool) -> Res<Reply> {
 fn live_status(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     public_read(ctx, c)?;
     Ok(Reply { body: live_status_bytes(ctx)?, ..Reply::new(200, "application/json", "") }.header("cache-control", "no-store"))
+}
+
+fn ops_live(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    public_read(ctx, c)?;
+    Ok(Reply { body: ops_live_bytes(ctx)?, ..Reply::new(200, "application/json", "") }.header("cache-control", "no-store"))
 }
 
 /// Intake HTML fallback (REQ-1211). CloudFront's origin-group fallback forwards the URI its viewer function already rewrote

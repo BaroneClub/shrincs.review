@@ -69,6 +69,8 @@ pub mod node_ssr;
 pub mod onboarding;
 pub mod ops;
 pub mod ops_community;
+pub mod ops_live;
+pub mod ops_telemetry;
 pub mod people;
 pub mod pr_reconcile;
 pub mod packed;

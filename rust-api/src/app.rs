@@ -130,7 +130,24 @@ impl App {
 
     /// Answers one request. `db` must match its lane.
     pub fn run(self: &Arc<App>, matched: Option<Matched>, raw: RawRequest, db: Db) -> Reply {
-        match self.enter(matched, raw, db) { Ok((call, db)) => self.answer(call, db), Err(reply) => reply }
+        let started = std::time::Instant::now();
+        let method = raw.method.clone();
+        let path = http::request_path(&raw.path);
+        let reply = match self.enter(matched, raw, db) {
+            Ok((call, db)) => self.answer(call, db),
+            Err(reply) => reply,
+        };
+        let cache_hit = reply.headers.iter().any(|(k, v)| k == "x-snapshot-cache" && v == "hit");
+        crate::ops_telemetry::record_http_call(
+            self,
+            self.host.now(),
+            &method,
+            &path,
+            reply.status,
+            started.elapsed().as_millis() as u64,
+            cache_hit,
+        );
+        reply
     }
 
     /// A request with its body, as far as `front` and `check` let it. The server takes the same steps one by one.
@@ -240,6 +257,7 @@ fn needs_session(route: &Route) -> bool {
         || matches!(
             route.path,
             "/api/v1/admin/controls"
+                | "/api/v1/admin/ops/live"
                 | "/api/v1/admin/questions/intake"
                 | "/api/v1/questions/precheck"
                 | "/api/v1/questions/draft"

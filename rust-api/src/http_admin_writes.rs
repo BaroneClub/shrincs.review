@@ -14,6 +14,7 @@ pub const ROUTES: &[Route] = &[
     plain("GET", "/api/v1/admin/questions/intake", Lane::Try, list_question_intake),
     mutation("POST", "/api/v1/admin/questions/intake/review", Maintainer, review_question_intake),
     mutation("POST", "/api/v1/admin/prs/:pr/approve-runner", Maintainer, approve),
+    plain("GET", "/api/v1/admin/ops/live", Lane::Try, admin_ops_live),
     mutation("POST", "/api/v1/admin/control", Maintainer, control),
     plain("GET", "/api/v1/admin/controls", Lane::Write, list),
 ];
@@ -66,4 +67,12 @@ fn list(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     let a = attempt(app::require_auth(ctx, c))?;
     attempt(check_maintainer_fresh(ctx, &a))?;
     Ok(Reply::json_reply(&attempt(ops::list_controls(ctx))?))
+}
+
+/// Read-only Maintainer Tactical Overlay feed: accepts a 24h maintainer browser session and reports remaining 15m write freshness.
+fn admin_ops_live(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    let a = attempt(app::require_auth(ctx, c))?;
+    let viewer = attempt(crate::ops_live::check_maintainer_browser_read(ctx, &a))?;
+    Ok(Reply::json_reply(&attempt(crate::ops_live::build_admin_ops_live(ctx, viewer))?)
+        .header("x-robots-tag", "noindex, nofollow"))
 }

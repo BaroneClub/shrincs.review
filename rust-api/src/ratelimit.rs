@@ -71,6 +71,15 @@ impl RateLimiter {
             self.buckets.remove(&oldest);
         }
     }
+
+    /// Number of resident token buckets currently tracked (capped at `MAX_BUCKETS`).
+    pub fn resident_buckets(&self) -> usize {
+        self.buckets.len()
+    }
+    /// Maximum resident bucket capacity.
+    pub const fn max_buckets() -> usize {
+        MAX_BUCKETS
+    }
 }
 
 /// An allowance of working time, for callers whose calls cost very different amounts (anonymous MCP searches scan the
@@ -211,6 +220,18 @@ impl WorkBudgets {
     }
     pub fn is_empty(&self) -> bool {
         self.budgets.is_empty()
+    }
+    /// Returns `(resident_entries, active_keys_in_flight, total_in_flight_calls)`.
+    pub fn active_summary(&self) -> (usize, usize, usize) {
+        let mut keys = 0usize;
+        let mut calls = 0usize;
+        for b in self.budgets.values() {
+            if b.in_flight > 0 {
+                keys += 1;
+                calls += usize::from(b.in_flight);
+            }
+        }
+        (self.budgets.len(), keys, calls)
     }
 }
 

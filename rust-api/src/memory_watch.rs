@@ -240,6 +240,28 @@ pub fn status(app: &App) -> Option<Value> {
     Some(out)
 }
 
+/// Downsampled recent RSS history (in MB, oldest first, at most `max_points` points) from the 10-minute 1 Hz buffer.
+pub fn recent_samples_downsampled(app: &App, max_points: usize) -> Vec<u32> {
+    let Some(watch) = app.memory_watch.get() else { return vec![] };
+    let max_points = max_points.max(1);
+    let samples = watch.samples.lock();
+    if samples.is_empty() {
+        return vec![];
+    }
+    let len = samples.len();
+    if len <= max_points {
+        return samples.iter().map(|s| s.rss_mb).collect();
+    }
+    let step = len as f64 / max_points as f64;
+    (0..max_points)
+        .map(|i| {
+            let start = (i as f64 * step).floor() as usize;
+            let end = (((i + 1) as f64 * step).ceil() as usize).min(len).max(start + 1);
+            samples.range(start..end).map(|s| s.rss_mb).max().unwrap_or(0)
+        })
+        .collect()
+}
+
 /// Records one heavy job from its start to its drop. Does nothing when the watch is not started.
 #[must_use = "the job is recorded until the guard is dropped"]
 pub struct HeavyJob {
