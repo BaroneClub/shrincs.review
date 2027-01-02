@@ -57,6 +57,7 @@ describe("prize shortlist mission board", () => {
       writeFileSync(snapshotPath, JSON.stringify(snapshot));
       process.env.SHRINCS_PRELOADED_REPO_JSON = repoPath;
       process.env.API_SNAPSHOT = snapshotPath;
+      vi.resetModules();
       const site = await import("../src/lib/data.ts");
       const records = site.prizeFindingCandidates(Date.parse("2026-12-15T14:00Z"), Date.parse("2026-12-22T14:00Z"));
       expect(records.map((r) => r.id)).toEqual(["FND-900002", "FND-900001"]);
